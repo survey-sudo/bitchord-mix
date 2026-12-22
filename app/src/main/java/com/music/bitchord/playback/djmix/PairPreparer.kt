@@ -506,6 +506,7 @@ class PairPreparer(
     private val pcmRetryLock = Any()
     private var pcmRetryJob: Job? = null
     private val historyLock = Any()
+    private val readinessRefusalsLogged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val recentRecipeIds = ArrayDeque<String>()
     private var transitionsSinceLastAbrupt: Int = 999
     private var lastRecordedDoneGen: Long = -1L
@@ -1829,16 +1830,36 @@ class PairPreparer(
             floorFrom = request.floorFrom,
             previousHandoff = previousHandoffFor(request.outTrack.id),
             exactStemInputs = exact@{ selected ->
-                val plan = selected.v2Prep?.plan ?: selected.plan ?: return@exact false
-                if (current.outRegion == null || current.inRegion == null ||
-                    current.outPcmVersion != pcmAssetVersion(request.outTrack) ||
-                    current.inPcmVersion != pcmAssetVersion(request.inTrack) ||
-                    LoopMixSession.preparedCoverageRefusal(plan, current.sampleRate, current.outRegion, current.inRegion,
-                        outA, inA, selected.straightRateMode, request.djLevel) != null) return@exact false
-                StemWindowPlanner.attachFrozenCache(current.copy(
+                fun refuse(reason: String): Boolean {
+                    val v1 = selected.transitionPlanV1
+                    if (v1 != null && v1.requiredStems.isNotEmpty()) {
+                        val key = "${current.generation}|${v1.planId}|$reason"
+                        if (readinessRefusalsLogged.size > 1024) readinessRefusalsLogged.clear()
+                        if (readinessRefusalsLogged.add(key)) {
+                            telemetryEvent("mix.stems.readiness", mapOf(
+                                "generation" to current.generation, "outId" to request.outTrack.id,
+                                "inId" to request.inTrack.id, "planId" to v1.planId,
+                                "recipeId" to v1.recipeId, "reason" to reason))
+                        }
+                    }
+                    return false
+                }
+                val plan = selected.v2Prep?.plan ?: selected.plan ?: return@exact refuse("no_concrete_plan")
+                if (current.outRegion == null) return@exact refuse("out_region_null")
+                if (current.inRegion == null) return@exact refuse("in_region_null")
+                if (current.outPcmVersion != pcmAssetVersion(request.outTrack)) return@exact refuse("out_pcm_version_mismatch")
+                if (current.inPcmVersion != pcmAssetVersion(request.inTrack)) return@exact refuse("in_pcm_version_mismatch")
+                LoopMixSession.preparedCoverageRefusal(plan, current.sampleRate, current.outRegion, current.inRegion,
+                    outA, inA, selected.straightRateMode, request.djLevel)?.let { return@exact refuse("coverage:$it") }
+                val staged = current.copy(
                     plan = plan, transitionPlanV1 = selected.transitionPlanV1,
                     frozenRecipe = selected.frozenRecipe, straightRateMode = selected.straightRateMode,
-                ), ::lookupExactStems) != null
+                )
+                StemWindowPlanner.attachFrozenCacheRefusal(staged, ::lookupExactStems)?.let {
+                    return@exact refuse("attach:$it")
+                }
+                if (StemWindowPlanner.attachFrozenCache(staged, ::lookupExactStems) != null) true
+                else refuse("attach_null_after_refusal_null")
             },
         )
     }

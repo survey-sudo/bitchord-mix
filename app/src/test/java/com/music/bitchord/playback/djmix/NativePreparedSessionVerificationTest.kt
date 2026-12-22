@@ -122,6 +122,55 @@ class NativePreparedSessionVerificationTest {
         assertFalse(target.accepts(wet.copy(frozenExitMs = dry.frozenExitMs + 1)))
     }
 
+    @Test fun stemTargetRefusalNamesTheFirstFailedAcceptanceCondition() {
+        val vocals = DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS)
+        val drums = DeckStemRequirement(DeckTarget.IN, StemKind.DRUMS)
+        val dry = requireNotNull(pair().transitionPlanV1).copy(requiredStems = setOf(vocals, drums),
+            attachedStems = emptySet(), candidateEvidence = null)
+        val target = requireNotNull(EngineStemTarget.from(dry, dryVariant = true))
+        val wet = dry.copy(attachedStems = dry.requiredStems)
+        assertNull(target.refusalReason(wet))
+        assertTrue(target.accepts(wet))
+        fun refused(plan: TransitionPlanV1, reason: String) {
+            assertEquals(reason, target.refusalReason(plan))
+            assertFalse(target.accepts(plan))
+        }
+        refused(wet.copy(generation = dry.generation + 1), "generation")
+        refused(wet.copy(outTrackId = "other"), "pair")
+        refused(wet.copy(inTrackId = "other"), "pair")
+        refused(wet.copy(recipeId = "other"), "recipe")
+        refused(wet.copy(frozenExitMs = dry.frozenExitMs + 1), "exit")
+        refused(wet.copy(frozenEntryMs = dry.frozenEntryMs + 1), "entry")
+        refused(wet.copy(overlapDurationMs = dry.overlapDurationMs + 1), "overlap")
+        refused(wet.copy(requiredStems = emptySet(), attachedStems = emptySet()), "no_required_stems")
+        refused(dry, "not_attached")
+        refused(wet.copy(attachedStems = null), "not_attached")
+        refused(wet.copy(planId = "other"), "plan_id")
+        refused(wet.copy(requiredStems = setOf(vocals)), "required_stems")
+        refused(wet.copy(swapDownbeatMs = dry.swapDownbeatMs + 1), "swap_downbeat")
+        refused(wet.copy(tempoKnots = dry.tempoKnots + TempoKnot(1L, 2L)), "tempo_knots")
+    }
+
+    @Test fun coldStemTargetRefusalIgnoresSamePlanIdentityFields() {
+        val vocals = DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS)
+        val dry = requireNotNull(pair().transitionPlanV1).copy(requiredStems = emptySet(), isFloor = false)
+        val hint = CandidateScoreSummary("candidate", "Mix", 1.0, exitMs = 140_000, entryMs = 8_000,
+            overlapMs = 16_000, needsStems = true, stemsReady = false,
+            requiredStemDecks = setOf(DeckTarget.OUT))
+        val target = requireNotNull(EngineStemTarget.from(
+            dry.copy(candidateEvidence = CandidateEvidence(assumed = listOf(hint))), dryVariant = false))
+        assertFalse(target.samePlan)
+        val accepted = dry.copy(recipeId = hint.recipeId, frozenExitMs = hint.exitMs,
+            frozenEntryMs = hint.entryMs, overlapDurationMs = hint.overlapMs,
+            requiredStems = setOf(vocals), attachedStems = setOf(vocals),
+            planId = "different-plan", tempoKnots = dry.tempoKnots + TempoKnot(1L, 2L))
+        assertNull(target.refusalReason(accepted))
+        assertTrue(target.accepts(accepted))
+        assertEquals("recipe", target.refusalReason(accepted.copy(recipeId = "other")))
+        assertEquals("exit", target.refusalReason(accepted.copy(frozenExitMs = hint.exitMs + 1)))
+        assertEquals("not_attached", target.refusalReason(accepted.copy(attachedStems = emptySet())))
+    }
+
     @Test fun seekReusesOnlyTheSameFuturePlacementAndBuildsFreshExecutionState() {
         fun tape(id: String) = Tape(id, id, "$id-v1", 180L * 48000)
         fun pcm(t: Tape) = LoopRegion(FloatArray(1), FloatArray(1), 0.0, t.asset)

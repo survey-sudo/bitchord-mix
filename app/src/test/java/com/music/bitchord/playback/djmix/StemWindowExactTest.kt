@@ -1,10 +1,18 @@
 package com.music.bitchord.playback.djmix
 
+import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
+import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
 import com.music.bitchord.playback.loopmix.LoopRegion
+import com.music.bitchord.playback.smart.BeatSide
+import com.music.bitchord.playback.smart.StemKind as RuntimeStemKind
+import com.music.bitchord.playback.smart.StemSet
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.choreo.DjLevel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -82,6 +90,71 @@ class StemWindowExactTest {
         val collapsed = StemWindowPlanner.exactStemWindow(0.0, tileSec, 100.0, 110.0)
         assertTrue(collapsed.second - collapsed.first <= StemWindowPlanner.STEM_WINDOW_MAX_SEC + 1e-6)
         assertTrue(collapsed.second - collapsed.first < tileSec)
+    }
+
+    private fun analysis(id: String) = TrackAnalysis(trackId = id, status = TrackAnalysis.STATUS_READY,
+        quality = TrackAnalysis.QUALITY_FULL, duration = 180.0, bpm = 120.0, beatInterval = 0.5,
+        beatConfidence = 0.99, downbeats = (0..90).map { it * 2.0 }, contentEndTime = 179.0,
+        headBeats = BeatSide((0..180).map { it * 0.5 }, (0..45).map { it * 2.0 }, 120.0, 0.99),
+        tailBeats = BeatSide((180..360).map { it * 0.5 }, (45..90).map { it * 2.0 }, 120.0, 0.99))
+
+    private fun stemPair(): PreparedPair {
+        val a = analysis("a")
+        val b = analysis("b")
+        val input = PlanInput(PrepTrack("a", 180.0), PrepTrack("b", 180.0), a, b, null, null, null, null,
+            DjLevel.CLUB, 48_000, 0.0, false, false, preferNoStemVariant = true, machineGeneration = 4)
+        val selected = requireNotNull(DefaultTransitionPlanSelector().select(input))
+        val rate = 48_000
+        val outRegion = LoopRegion(FloatArray(30 * rate), FloatArray(30 * rate), 150.0)
+        val inRegion = LoopRegion(FloatArray(30 * rate), FloatArray(30 * rate), 0.0)
+        val required = setOf(
+            DeckStemRequirement(DeckTarget.OUT, CoreStemKind.VOCALS),
+            DeckStemRequirement(DeckTarget.IN, CoreStemKind.DRUMS),
+        )
+        return PreparedPair("a", "b", djLevel = DjLevel.CLUB, state = PrepState.PREPARED,
+            plan = requireNotNull(selected.plan), v2Prep = selected.v2Prep,
+            straightRateMode = selected.straightRateMode, outAnalysis = a, inAnalysis = b, generation = 4,
+            transitionPlanV1 = requireNotNull(selected.transitionPlanV1).copy(requiredStems = required),
+            frozenRecipe = selected.frozenRecipe, frozenOutAnalysisV3 = selected.plannerOutAnalysis,
+            frozenInAnalysisV3 = selected.plannerInAnalysis, outRegion = outRegion, inRegion = inRegion)
+    }
+
+    @Test
+    fun attachRefusalNamesDeckAndSubCheckAndAgreesWithAttach() {
+        val pair = stemPair()
+        fun stems(window: LoopRegion, rate: Int, kinds: Collection<RuntimeStemKind>,
+            startSec: Double = window.start, keepKinds: Collection<RuntimeStemKind> = kinds): StemSet {
+            val channels = keepKinds.associateWith { FloatArray(window.left.size) }
+            return StemSet(rate, window.left.size, startSec, channels, channels, channels.size, 1f)
+        }
+        val missing = { _: String, _: LoopRegion, _: Int, _: Collection<RuntimeStemKind> -> null as StemSet? }
+        assertEquals("out:lookup_null", StemWindowPlanner.attachFrozenCacheRefusal(pair, missing))
+        assertNull(StemWindowPlanner.attachFrozenCache(pair, missing))
+
+        val wrongKinds = { _: String, w: LoopRegion, r: Int, k: Collection<RuntimeStemKind> ->
+            stems(w, r, k, keepKinds = k.drop(1))
+        }
+        assertTrue(StemWindowPlanner.attachFrozenCacheRefusal(pair, wrongKinds).orEmpty()
+            .startsWith("out:kinds_missing:"))
+        assertNull(StemWindowPlanner.attachFrozenCache(pair, wrongKinds))
+
+        val misaligned = { _: String, w: LoopRegion, r: Int, k: Collection<RuntimeStemKind> ->
+            stems(w, r, k, startSec = w.start + 1.0)
+        }
+        assertEquals("out:misaligned", StemWindowPlanner.attachFrozenCacheRefusal(pair, misaligned))
+        assertNull(StemWindowPlanner.attachFrozenCache(pair, misaligned))
+
+        val exact = { _: String, w: LoopRegion, r: Int, k: Collection<RuntimeStemKind> -> stems(w, r, k) }
+        assertNull(StemWindowPlanner.attachFrozenCacheRefusal(pair, exact))
+        val attached = requireNotNull(StemWindowPlanner.attachFrozenCache(pair, exact))
+        assertNotNull(attached.outStems)
+        assertNotNull(attached.inStems)
+
+        assertEquals("out:no_region",
+            StemWindowPlanner.attachFrozenCacheRefusal(pair.copy(outRegion = null), exact))
+        assertNull(StemWindowPlanner.attachFrozenCache(pair.copy(outRegion = null), exact))
+        assertEquals("no_frozen_plan",
+            StemWindowPlanner.attachFrozenCacheRefusal(pair.copy(transitionPlanV1 = null), exact))
     }
 
     @Test
