@@ -567,7 +567,15 @@ internal object MaestroJointRanker {
         // An ordinary blend that plays 8 bars on each side of a landing on a phrase of B is the blend a DJ would make.
         val sixteen = (score.parts["beforeBars"] ?: 0.0) >= 8.0 && (score.parts["afterBars"] ?: 0.0) >= 8.0 &&
             (score.parts["incomingLandingFit"] ?: 0.0) >= 1.0
-        val replaceable = move.longSweep || plainBlend &&
+        // A muffle-in exists to keep a second lead vocal from fighting the first. When the
+        // clean married floor carries the vocal-clash mask, its curves already dip the
+        // secondary vocal band that the mask was resolved for, so the muffle has nothing
+        // left to protect that the floor does not: the floor is the universal blend and
+        // the muffle must not shield itself from it.
+        val muffleVsMaskedFloor = move.technique == DjTechnique.MUFFLE_FILTER_OPEN &&
+            replacement?.choreography?.craft?.move == CraftMove.MARRIED &&
+            replacement.choreography?.craft?.mask?.vocalClash == true
+        val replaceable = move.longSweep || muffleVsMaskedFloor || plainBlend &&
             (score.parts["stitch"] == 1.0 || move.outgoingLoopStartSec != null || !sixteen)
         if (!replaceable) return false
         // A full-length clean blend is not given up for a shorter arrangement that collapses the overlap.

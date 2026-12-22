@@ -33,6 +33,6 @@ object CraftMeasure {
                 else -> null
             }, span.confidence * .5f)
         }
-        CraftFeatureExtractor.extract(pcm, rate, grid.beatsMs, grid.downbeatsMs, beatsPerBar, grid.chroma, vocal, marks)
+        CraftFeatureExtractor.extract(pcm, rate, grid.beatsMs, grid.downbeatsMs, beatsPerBar, grid.chroma, vocal, marks, grid.craftFrames)
     }.getOrNull()
 }

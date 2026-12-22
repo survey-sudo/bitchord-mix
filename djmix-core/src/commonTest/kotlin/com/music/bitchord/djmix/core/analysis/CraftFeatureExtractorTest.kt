@@ -43,12 +43,60 @@ class CraftFeatureExtractorTest {
 
     private fun extract(
         pcm: FloatArray, vocal: FloatArray = FloatArray(0), marks: List<CraftFeatureExtractor.Mark> = emptyList(),
-        beatsPerBar: Int = 4,
+        beatsPerBar: Int = 4, frames: CraftFeatureExtractor.BandFrames? = null,
     ) = CraftFeatureExtractor.extract(
         pcm, rate, beatsMs = (0 until pcm.size / (rate / 2)).map { it * 500L },
         downbeatsMs = (0 until pcm.size / barSamples).map { it * 2000L },
-        beatsPerBar = beatsPerBar, perBeatChroma = emptyList(), vocal50 = vocal, marks = marks,
+        beatsPerBar = beatsPerBar, perBeatChroma = emptyList(), vocal50 = vocal, marks = marks, frames = frames,
     )
+
+    @Test
+    fun suppliedFramesGiveIdenticalFeatures() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = if (bar >= 16) .6 else .1, hats = .2) }
+        val pcm = render(song)
+        val computed = assertNotNull(extract(pcm))
+        val supplied = assertNotNull(extract(pcm, frames = CraftFeatureExtractor.computeBandFrames(pcm, rate)))
+        assertEquals(computed, supplied)
+    }
+
+    @Test
+    fun storedFramesRoundTripIdentical() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = if (bar >= 16) .6 else .1, hats = .2) }
+        val pcm = render(song)
+        val computed = assertNotNull(extract(pcm))
+        val frames = CraftFeatureExtractor.computeBandFrames(pcm, rate)
+        val sentinel = if (computed.percussive == 1f) 0f else 1f
+        val live = CraftFeatureExtractor.BandFrames(
+            frames.size, frames.ms, frames.ssq, frames.flux, nativePercussiveShare = sentinel,
+        )
+        assertEquals(sentinel, assertNotNull(extract(pcm, frames = live)).percussive)
+        val stored = live.toV3().toBandFrames()
+        assertNull(stored.nativePercussiveShare)
+        assertTrue(frames.ms.contentEquals(stored.ms))
+        assertTrue(frames.ssq.contentEquals(stored.ssq))
+        assertTrue(frames.flux.contentEquals(stored.flux))
+        assertEquals(computed, assertNotNull(extract(pcm, frames = stored)))
+    }
+
+    @Test
+    fun malformedStoredFramesRejected() {
+        val bad = com.music.bitchord.djmix.core.contracts.CraftBandFramesV3(
+            frameSize = 1024, bands = 17, msB64 = "!!!not-base64!!!", ssqB64 = "", fluxB64 = "",
+        )
+        kotlin.test.assertFailsWith<IllegalArgumentException> { bad.toBandFrames() }
+    }
+
+    @Test
+    fun mismatchedFramesAreIgnored() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = .3, hats = .2) }
+        val pcm = render(song)
+        val computed = assertNotNull(extract(pcm))
+        val bogus = CraftFeatureExtractor.BandFrames(
+            512, FloatArray(3), FloatArray(1), FloatArray(1),
+            nativePercussiveShare = if (computed.percussive == 1f) 0f else 1f,
+        )
+        assertEquals(computed, assertNotNull(extract(pcm, frames = bogus)))
+    }
 
     @Test
     fun phrasePhaseAndDropLandOnTheBarLine() {
@@ -82,6 +130,27 @@ class CraftFeatureExtractorTest {
         val vocal = FloatArray(pcm.size * 50 / rate) { if (it * 20L in (best.endMs - 400)..(best.endMs + 400)) .9f else 0f }
         val sung = assertNotNull(extract(pcm, vocal)).loops
         assertTrue(sung.none { it.endMs == best.endMs })
+    }
+
+    @Test
+    fun vocalReleaseScoresFullClosureAndSubFloorClosureIsNotStored() {
+        val song = List(48) { bar -> Bar(chord = 0, kick = if (bar >= 24) .5 else 0.0, hats = if (bar >= 24) .2 else .02) }
+        val pcm = render(song)
+        val best = assertNotNull(extract(pcm)).loops.first()
+        fun vocalOf(edgeMs: (Long) -> Float): FloatArray =
+            FloatArray(pcm.size * 50 / rate) { i ->
+                val t = i * 20L
+                if (t in best.startMs until best.endMs) edgeMs(t) else 0f
+            }
+        // The voice releases before the bar line: edge .3 is under 55% of the .8 peak.
+        val released = assertNotNull(extract(pcm, vocalOf { t -> if (t >= best.endMs - 150) .3f else .8f })).loops
+        val kept = released.firstOrNull { it.endMs == best.endMs }
+        assertNotNull(kept, "a cleanly releasing vocal loop is stored: $released")
+        assertEquals(1f, kept.vocalClosure)
+        // The edge stays at .5 against a .85 peak: neither a release nor a hard cut, and
+        // 1 - .5 lands under the .65 floor every consumer enforces, so nothing is stored.
+        val stuck = assertNotNull(extract(pcm, vocalOf { t -> if (t >= best.endMs - 150) .5f else .85f })).loops
+        assertTrue(stuck.none { it.endMs == best.endMs }, "sub-floor closure loops are not stored: $stuck")
     }
 
     @Test

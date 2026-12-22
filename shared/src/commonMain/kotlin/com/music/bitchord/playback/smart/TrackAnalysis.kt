@@ -191,6 +191,11 @@ data class TrackAnalysis(
     val shortTermLufsCurve: List<Float> = emptyList(),
     /** Bar-level landing, loop and groove evidence of a 4/4 song; null when it could not be measured. */
     val craft: com.music.bitchord.djmix.core.contracts.CraftFeaturesV1? = null,
+    /**
+     * The extractor's exact precomputed spectral frames over the model-rate PCM; null when not measured.
+     * In-memory hand-off on the phone (never persisted there); persisted only in host-exported V3 JSON.
+     */
+    val craftBandFrames: com.music.bitchord.djmix.core.analysis.CraftFeatureExtractor.BandFrames? = null,
 ) {
     /**
      * Whether this analysis actually describes a track, as opposed to standing

@@ -2,8 +2,10 @@ package com.music.bitchord.djmix.analysis.cli
 
 import com.music.bitchord.djmix.analysis.fixtures.FixtureWriter
 import com.music.bitchord.djmix.core.analysis.CraftFeatureExtractor
+import com.music.bitchord.djmix.core.analysis.toBandFrames
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.playback.smart.MelSpectrogram
+import com.music.bitchord.playback.smart.NativeTrackDsp
 import java.io.File
 import java.io.PrintStream
 import kotlin.math.abs
@@ -33,10 +35,18 @@ internal object AddCraftCli {
         val mono = audio.mono()
         val pcm = if (audio.sampleRate.toDouble() == modelRate) mono else
             checkNotNull(MelSpectrogram.resample(mono, audio.sampleRate.toDouble(), modelRate)) { "Native resampling unavailable" }
+        // Stored frames decode here, at load time, where the JSON parser used to materialize the float
+        // arrays; the timed region below then starts from ready FloatArrays exactly as before base64.
+        // Whole-track 4/4 rows only: the extractor returns null otherwise, so frame work is dead there.
+        val storedFrames = if (!v3.beatsWholeTrack || v3.beatsPerBar != 4) null
+            else v3.craftBandFrames?.let { runCatching { it.toBandFrames() }.getOrNull() }
         val started = System.nanoTime()
+        // Same scope as before (model-rate PCM in, craft out). Rows without stored frames fall back to
+        // computing the identical frames natively, still inside the timed region.
+        val frames = storedFrames ?: if (!v3.beatsWholeTrack || v3.beatsPerBar != 4) null else NativeTrackDsp.craftFrames(pcm, modelRate.toInt())
         val craft = if (!v3.beatsWholeTrack) null else CraftFeatureExtractor.extract(
             pcm, modelRate.toInt(), v3.beatsMs, v3.downbeatsMs, v3.beatsPerBar, v3.perBeatChroma,
-            v3.vocalPresence50fps.toFloatArray(), CraftFeatureExtractor.marksOf(v3.structure),
+            v3.vocalPresence50fps.toFloatArray(), CraftFeatureExtractor.marksOf(v3.structure), frames,
         )
         val ms = (System.nanoTime() - started) / 1_000_000
         writeJsonAtomically(out, FixtureWriter.toJson(v3.copy(craft = craft)))

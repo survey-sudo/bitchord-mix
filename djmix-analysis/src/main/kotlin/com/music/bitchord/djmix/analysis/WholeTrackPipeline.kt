@@ -222,6 +222,7 @@ class WholeTrackPipeline(
             recommendedCueInMs = structure?.recommendedCueInMs ?: 0L,
             breathPocketsMs = breathPockets,
             craft = craft,
+            craftBandFrames = refined.craftFrames.takeIf { craft != null },
         )
         val vocalSource = measured?.execution?.modelTag ?: "syvenu-fallback"
         logSink?.info("analysis.ms=${nowMs() - started} model=nirovi vocals=$vocalSource vocalFrames=${presence?.size ?: 0} track=$trackId")

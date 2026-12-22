@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
+import com.music.bitchord.djmix.core.analysis.toBandFrames
 import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.playback.smart.CurveWindow
@@ -198,6 +199,7 @@ object TrackAnalysisV3Mapper {
                 ?.let { (it * 1000.0).roundToLong() },
             beatsWholeTrack = wholeTrackBeatsOf(analysis).isNotEmpty(),
             craft = analysis.craft,
+            craftBandFrames = analysis.craftBandFrames?.toV3(),
         )
     }
 
@@ -335,6 +337,7 @@ object TrackAnalysisV3Mapper {
                 if (it.isFinite() || provenance.boundedHeadTail && it.isNaN()) it else -70f
             },
             craft = v3.craft,
+            craftBandFrames = v3.craftBandFrames?.let { runCatching { it.toBandFrames() }.getOrNull() },
         )
     }
 

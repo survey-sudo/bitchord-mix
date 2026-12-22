@@ -30,4 +30,23 @@ struct BeatChromas {
 BeatChromas ComputeBeatChromas(const float* pcm, size_t samples, int rate,
                                const std::vector<int64_t>& beats, bool contiguous_grid = true);
 
+// CraftFeatureExtractor's exact spectral frames (see CraftFeatureExtractor.kt):
+// non-overlapping Tukey-windowed frames, one FFT per frame, fine-band mean
+// squares with the extractor's bin rounding and scale, per-frame sum of
+// squares, per-frame positive band-dB flux, and the third-difference groove
+// envelope. Computed once by the analysis stage so the extractor consumes
+// them instead of re-deriving a spectral pass from PCM.
+struct CraftBandFrames {
+  int frame_size = 0;
+  int bands = 0;
+  std::vector<float> ms;         // [frame][band] mean-square contribution
+  std::vector<float> ssq;        // [frame] sum of squares (unwindowed)
+  std::vector<float> flux;       // [frame] positive fine-band dB flux
+  std::vector<float> groove_env;  // [block] third-difference RMS envelope
+  float percussive_share = 0.0f;  // CraftFeatureExtractor.percussiveShare over ms
+};
+
+CraftBandFrames ComputeCraftBandFrames(const float* pcm, size_t samples, int rate,
+                                       const std::vector<double>& band_edges, int groove_block);
+
 }  // namespace bitchord::smart

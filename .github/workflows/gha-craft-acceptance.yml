@@ -1,0 +1,131 @@
+name: GHA Craft Acceptance (branch-only, craft-accept-fixes)
+
+# Branch-only Craft 1-3,5,6 host acceptance for test/craft-accept-fixes,
+# mirroring scratch/craft-host-acceptance-run/run_craft_acceptance.sh.
+# Verification-only workflow for the fixes branch; drop it on integration
+# (the gate-data analyses are fetched read-only from test/gha-craft-accept).
+# --real-data holds ONLY the non-audio an-craft JSON analyses (reg + holdout);
+# gate-data/wav/ is intentionally EMPTY (no song audio in git or artifacts):
+#  - craft3, craft6: synthetic fixtures only -> fully runnable here.
+#  - craft5: real-loop audit over the JSON analyses + synthetic fixture -> runnable.
+#  - craft1: synthetic 4-min fixture measured; real-track part has no WAVs ->
+#    script status FAIL (real_summary empty); fixture numbers reported separately.
+#  - craft2: needs real WAV pairs -> script status MISSING_INPUT (0 pairs).
+# Thresholds unchanged. Work dir (synthesised fixture WAVs/renders) is NEVER uploaded.
+
+on:
+  push:
+    branches: [test/craft-accept-fixes]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dorg.gradle.daemon=false"
+
+jobs:
+  acceptance:
+    name: Craft 1-3,5,6 host acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install numpy (craft_acceptance.py imports it)
+        run: python3 -m pip install --quiet numpy
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-craftaccept-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', '**/*.gradle.kts', 'gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-craftaccept-
+
+      - name: Build host CLI + native + renderer
+        run: |
+          set -uo pipefail
+          mkdir -p out
+          {
+            echo "=== preconfigure host-native $(date -u +%FT%TZ) JAVA_HOME=$JAVA_HOME ==="
+            cmake -S djmix-analysis/native -B djmix-analysis/build/host-native -DCMAKE_BUILD_TYPE=Release
+            echo "=== gradle installDist + buildHostAnalysis $(date -u +%FT%TZ) ==="
+            ./gradlew --console=plain :djmix-analysis:installDist :djmix-analysis:buildHostAnalysis
+            echo "=== host renderer $(date -u +%FT%TZ) ==="
+            bash tools/audition/build_host_renderer.sh "$GITHUB_WORKSPACE/out/renderer"
+          } >> out/build.log 2>&1
+          tail -30 out/build.log
+          test -x djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis
+          test -f djmix-analysis/build/host-native/libbitchord_analysis.so
+          test -x out/renderer
+
+      - name: Fetch non-audio gate analyses (no WAVs)
+        run: |
+          git fetch --depth=1 origin test/gha-craft-accept
+          git checkout FETCH_HEAD -- gate-data
+          ls gate-data/reg/an-craft | head -5
+          ls gate-data/wav
+
+      - name: Run Craft acceptance (craft1,craft2,craft3,craft5,craft6)
+        env:
+          JAVA_OPTS: "-Djava.library.path=${{ github.workspace }}/djmix-analysis/build/host-native -Xmx1500m"
+        run: |
+          set -uo pipefail
+          BIN="$PWD/djmix-analysis/build/install/djmix-analysis/bin/djmix-analysis"
+          NATIVE="$PWD/djmix-analysis/build/host-native"
+          printf 'ref\t%s\nsha\t%s\nhost\t%s\nnote\twav dir intentionally empty (no audio on Actions); craft2 MISSING_INPUT and craft1 real-track part blocked expected\n' "${{ github.ref_name }}" "${{ github.sha }}" "$(hostname)" > out/meta.tsv
+          # GHA run steps execute under `bash -e`: a bare `cmd; ec=$?` aborts
+          # the step on the acceptance script's expected exit 1 before the
+          # capture runs (run 50820957534). Capture via || instead.
+          ec=0
+          python3 tools/craft-acceptance/craft_acceptance.py \
+            --bin "$BIN" --native-lib "$NATIVE" --renderer "$PWD/out/renderer" \
+            --real-data "$PWD/gate-data" --work "$PWD/out/work" --out "$PWD/out/report" \
+            --base-commit "${{ github.sha }}" --only craft1,craft2,craft3,craft5,craft6 > out/run.out 2> out/run.err || ec=$?
+          echo "$ec" > out/accept-exit.txt
+          printf 'accept_exit\t%s\n' "$ec" >> out/meta.tsv
+          tail -40 out/run.out
+          if [ "$ec" -ne 0 ]; then echo "--- run.err ---"; tail -40 out/run.err; fi
+          exit 0
+
+      - name: Upload acceptance report (no audio, no work dir)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: craft-acceptance-results
+          retention-days: 30
+          path: |
+            out/report/report.json
+            out/report/report.md
+            out/run.out
+            out/run.err
+            out/accept-exit.txt
+            out/build.log
+            out/meta.tsv
+
+      - name: Verdict
+        if: always()
+        run: |
+          test -f out/accept-exit.txt || { echo "accept-exit.txt missing: acceptance step aborted before exit capture (see run.out/run.err artifact)"; exit 1; }
+          ec=$(cat out/accept-exit.txt)
+          echo "accept_exit=$ec (expected nonzero while craft1-real/craft2 are BLOCKED_NO_WAV; see report.json statuses)"
+          test -f out/report/report.json
+          python3 -c "import json; d=json.load(open('out/report/report.json')); print({k:(d.get(k) or {}).get('status') for k in ('craft1_extractor','craft2_pairs','craft3_masks','craft5_loops','craft6_hook_drop') if k in d}); f=(d.get('craft1_extractor') or {}).get('fixture_4min') or {}; print('craft1 fixture warmed median ms:', f.get('warmed_median_extract_ms'), 'cost_pass:', f.get('cost_pass'), 'drop_bar_pass:', f.get('drop_bar_pass'))"
+          # The script exits 1 while craft1-real / craft2 are BLOCKED_NO_WAV (no audio
+          # on Actions by design); the per-section statuses in the artifact are the verdict.
+          echo "report.json present; per-section statuses above are the verdict (craft2/craft1-real BLOCKED_NO_WAV expected)"

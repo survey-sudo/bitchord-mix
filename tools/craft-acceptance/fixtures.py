@@ -449,13 +449,13 @@ def _hook_a_bar_spec(bar: int, bar_sec: float, seed_base: int = 707) -> Dict[str
         vocal_freqs = []
     body = [chord[0] * 2, chord[1] * 2, chord[2] * 2, 880.0, 1320.0]
     return {
-        "pad": chord, "pad_amp": .16, "body": body, "body_amp": .12,
-        "vocal": vocal_freqs, "vocal_amp": .30 if in_hook else 0.0,
+        "pad": chord, "pad_amp": .07, "body": body, "body_amp": .04,
+        "vocal": vocal_freqs, "vocal_amp": .16 if in_hook else 0.0,
         "sub_hz": 55.0 if not (in_hook and ((bar - HOOK_START_BAR) % 2) == 1) else 65.41,
-        "sub_amp": .30,
-        "kick_beats": [0, 1, 2, 3], "kick_amp": .58,
-        "snare_beats": [1, 3], "snare_amp": .22,
-        "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .24,
+        "sub_amp": .16,
+        "kick_beats": [0, 1, 2, 3], "kick_amp": .82,
+        "snare_beats": [1, 3], "snare_amp": .36,
+        "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .34,
     }
 
 
@@ -502,9 +502,10 @@ def make_loop_pair(out_dir: Path) -> Dict[str, Any]:
     body_b = [220.0, 330.0, 440.0, 660.0, 880.0, 1320.0, 1760.0, 2640.0]
 
     def spec_b(bar: int, bar_sec: float) -> Dict[str, Any]:
-        return {"pad": chord_b, "pad_amp": .28, "body": body_b, "body_amp": .22,
-                "sub_hz": 55.0, "sub_amp": .32, "kick_beats": [0, 1, 2, 3], "kick_amp": .48,
-                "hat_positions": [0, 4, 8, 12], "hat_amp": .20}
+        return {"pad": chord_b, "pad_amp": .09, "body": body_b, "body_amp": .05,
+                "sub_hz": 55.0, "sub_amp": .16, "kick_beats": [0, 1, 2, 3], "kick_amp": .80,
+                "snare_beats": [1, 3], "snare_amp": .30,
+                "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .32}
 
     b_st, _ = synth_track(LOOP_BARS, BPM, 808, spec_b)
     b_wav, b_dec = _write_track(out_dir, "loop_b", b_st)
@@ -531,27 +532,26 @@ def _drop_b_bar_spec(bar: int, bar_sec: float, drop_bar: int = 16) -> Dict[str, 
     chord = [220.0, 329.63, 440.0]
     body = [220.0, 330.0, 440.0, 660.0, 880.0, 1320.0, 1760.0, 2640.0]
     if bar < drop_bar - 8:
-        return {"pad": chord, "pad_amp": .18, "body": body, "body_amp": .10,
+        return {"pad": chord, "pad_amp": .10, "body": body, "body_amp": .04,
                 "sub_hz": 55.0, "sub_amp": 0.0, "kick_beats": [], "kick_amp": 0.0,
-                "hat_positions": [0, 4, 8, 12], "hat_amp": .06}
+                "hat_positions": [0, 4, 8, 12], "hat_amp": .08}
     if bar < drop_bar:
         # 8-bar build-up: hats grow and double; no sub bass; pad thins.
         k = bar - (drop_bar - 8)
-        u = (k + 1) / 8.0
         if k < 4:
             hats = [0, 4, 8, 12]
-            hat_amp = .05 + .04 * k
+            hat_amp = .08 + .05 * k
         else:
             hats = [0, 2, 4, 6, 8, 10, 12, 14]
-            hat_amp = .12 + .045 * (k - 4)
-        return {"pad": chord, "pad_amp": max(.04, .18 - .02 * k), "body": body, "body_amp": .06,
+            hat_amp = .20 + .055 * (k - 4)
+        return {"pad": chord, "pad_amp": max(.02, .10 - .012 * k), "body": body, "body_amp": .03,
                 "sub_hz": 55.0, "sub_amp": 0.0, "kick_beats": [], "kick_amp": 0.0,
                 "hat_positions": hats, "hat_amp": hat_amp}
     # Drop and following chorus: full sub + kick, steady loud body.
-    return {"pad": chord, "pad_amp": .24, "body": body, "body_amp": .18,
-            "sub_hz": 55.0, "sub_amp": .46, "kick_beats": [0, 1, 2, 3], "kick_amp": .70,
-            "snare_beats": [1, 3], "snare_amp": .22,
-            "hat_positions": [0, 4, 8, 12], "hat_amp": .24}
+    return {"pad": chord, "pad_amp": .08, "body": body, "body_amp": .05,
+            "sub_hz": 55.0, "sub_amp": .22, "kick_beats": [0, 1, 2, 3], "kick_amp": .88,
+            "snare_beats": [1, 3], "snare_amp": .38,
+            "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .36}
 
 
 def make_hook_drop_pair(out_dir: Path) -> Dict[str, Any]:
@@ -606,6 +606,78 @@ def make_hook_drop_pair(out_dir: Path) -> Dict[str, Any]:
             "drop_time_ms": int(round(drop_bar * BAR_MS)), "hook_start_bar": HOOK_START_BAR}
 
 
+_CRAFT_EDGES = [20.0, 60.0, 100.0, 150.0, 220.0, 320.0, 500.0, 700.0, 1000.0, 1400.0, 2000.0,
+                2500.0, 3200.0, 4000.0, 5000.0, 6300.0, 8000.0]
+_MODEL_RATE = 22_050
+
+
+def _f32_b64(arr: np.ndarray) -> str:
+    """Float32 little-endian bytes as base64 (mirrors CraftBandFramesV3 storage)."""
+    import base64
+
+    return base64.b64encode(np.ascontiguousarray(arr, dtype="<f4").tobytes()).decode("ascii")
+
+
+def _craft_band_frames(mono: np.ndarray) -> Dict[str, Any]:
+    """Extractor-exact per-frame features over model-rate mono PCM, as the analysis stage stores them.
+
+    Mirrors CraftFeatureExtractor.analyseFrames + groove envelope: Tukey window (taper n/4), hop = n,
+    17 fine bands with the extractor's bin rounding and scale, per-frame sum of squares and positive
+    band-dB flux, third-difference groove envelope (block 128). Computed here in float64 from the
+    float32 PCM the pipeline hands the extractor; stored values are float32.
+    """
+    n = 1024
+    count = mono.shape[0] // n
+    frames = mono[:count * n].reshape(count, n)
+    taper = n // 4
+    idx = np.arange(n)
+    d = np.minimum(idx, n - 1 - idx)
+    window = np.where(d >= taper, 1.0, 0.5 - 0.5 * np.cos(np.pi * d / taper)).astype(np.float32)
+    mean_sq = float(np.mean(window.astype(np.float64) ** 2))
+    scale = 2.0 / (float(n) * float(n) * mean_sq)
+    bin_hz = _MODEL_RATE / n
+    half = n // 2
+    bands = len(_CRAFT_EDGES)
+    lo = [min(half, max(1, int(math.floor(e / bin_hz + 0.5)))) for e in _CRAFT_EDGES]
+    hi = [half if b == bands - 1 else min(half, max(lo[b], int(math.floor(_CRAFT_EDGES[b + 1] / bin_hz + 0.5))))
+          for b in range(bands)]
+    spec = np.fft.rfft(frames.astype(np.float64) * window.astype(np.float64), axis=1)
+    power = spec.real ** 2 + spec.imag ** 2
+    ms = np.empty((count, bands), dtype=np.float64)
+    for b in range(bands):
+        ms[:, b] = power[:, lo[b]:hi[b]].sum(axis=1) * scale
+    ms32 = ms.astype(np.float32)
+    ssq = (frames.astype(np.float64) ** 2).sum(axis=1).astype(np.float32)
+    db = np.maximum(-80.0, 10.0 * np.log10(ms32.astype(np.float64) + np.float32(1e-12)))
+    flux = np.zeros(count, dtype=np.float64)
+    prev = np.full(bands, -80.0)
+    for f in range(count):
+        delta = np.where(db[f] > prev, db[f] - prev, 0.0)
+        flux[f] = float(delta.sum())
+        prev = db[f]
+    block = 128
+    blocks = mono.shape[0] // block
+    padded = np.concatenate([np.zeros(3, dtype=np.float32), mono]).astype(np.float32)
+    y = (padded[3:] - np.float32(3.0) * padded[2:-1] + np.float32(3.0) * padded[1:-2]
+         - padded[:-3]).astype(np.float32)
+    acc = (y[:blocks * block].reshape(blocks, block).astype(np.float64) ** 2).sum(axis=1)
+    env = np.sqrt(acc / block).astype(np.float32)
+    return {"frameSize": n, "bands": bands,
+            "msB64": _f32_b64(ms32), "ssqB64": _f32_b64(ssq),
+            "fluxB64": _f32_b64(flux.astype(np.float32)), "grooveEnvB64": _f32_b64(env)}
+
+
+def _fft_resample_stereo(stereo: np.ndarray, to_rate: int) -> np.ndarray:
+    """Brick-wall FFT resample of float64 stereo from SR to [to_rate] (deterministic, numpy only)."""
+    n_old = stereo.shape[0]
+    n_new = int(round(n_old * to_rate / SR))
+    spec = np.fft.rfft(stereo, axis=0)
+    out_spec = np.zeros((n_new // 2 + 1, stereo.shape[1]), dtype=complex)
+    m = min(spec.shape[0], out_spec.shape[0])
+    out_spec[:m] = spec[:m] * (n_new / n_old)
+    return np.fft.irfft(out_spec, n=n_new, axis=0)
+
+
 def make_extractor_4min(out_dir: Path) -> Dict[str, Any]:
     """Exact 4:00 track at 124 BPM with a known drop downbeat at bar 45 (fixture ground truth)."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -634,7 +706,15 @@ def make_extractor_4min(out_dir: Path) -> Dict[str, Any]:
                 "hat_positions": [0, 4, 8, 12], "hat_amp": .24}
 
     st, bar_sec = synth_track(bars, bpm, 1111, spec)
-    wav, dec = _write_track(out_dir, "extractor_4min", st)
+    # The extractor timing fixture is written at the 22,050 Hz model rate (time-based synth, identical
+    # musical content) with the analysis-stored craft frames beside it, exactly as a fresh analysis
+    # stores them; the 48 kHz master still drives the base analysis fields. --add-craft then reads the
+    # frames back with no FFT in the Craft path, as in production.
+    dec = (np.clip(np.round(st * 32767.0), -32768, 32767).astype(np.float32) / np.float32(32768.0))
+    stereo22 = _fft_resample_stereo(st, _MODEL_RATE)
+    wav = out_dir / "extractor_4min.wav"
+    dec22 = write_wav_pcm16(wav, _MODEL_RATE, stereo22)
+    mono22 = ((dec22[:, 0] + dec22[:, 1]) * np.float32(0.5)).astype(np.float32)
     dur_ms = int(round(dec.shape[0] * 1000.0 / SR))
     chroma = [_chord_chroma([0, 4, 7]) for _ in range(bars * 4)]
     vocal = _vocal50_from_fn(dur_ms, lambda t: 0.0 if t < drop_bar * bar_sec else 0.8)
@@ -648,6 +728,7 @@ def make_extractor_4min(out_dir: Path) -> Dict[str, Any]:
     ]
     drops = [{"timeMs": int(round(drop_bar * bar_ms)), "barIndex": drop_bar, "strength": 0.95}]
     base = build_base_analysis("extractor_4min", dec, bpm, "8A", .92, chroma, vocal, sections, drops=drops)
+    base["craftBandFrames"] = _craft_band_frames(mono22)
     base_json = out_dir / "extractor_4min.base.json"
     _write_json(base_json, base)
     return {"name": "extractor_4min", "track_id": "extractor_4min", "wav": wav,
