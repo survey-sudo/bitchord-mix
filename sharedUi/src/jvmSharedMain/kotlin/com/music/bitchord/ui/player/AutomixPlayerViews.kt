@@ -194,7 +194,8 @@ internal fun UpcomingTransitionChip(mixing: Boolean) {
         status?.state == "mixing" ||
         status?.state == "echo" ||
         inspector?.phase == MixInspectorPhase.RUNNING
-    val inactiveInspector = !isMixing && inspector != null && inspector?.phase in INACTIVE_CHIP_PHASES
+    val livePill = automixStatusPillLabel(status)
+    val inactiveInspector = livePill == null && !isMixing && inspector != null && inspector?.phase in INACTIVE_CHIP_PHASES
     val activeView = mixView ?: mixPreview
     val liveMoveName = preferredAutomixMove(
         mixView?.vc105RackProfile,
@@ -212,6 +213,7 @@ internal fun UpcomingTransitionChip(mixing: Boolean) {
 
     val fallbackChip = rememberAutomixChipLabel(status, inspector)
     val label = when {
+        livePill != null -> livePill
         inactiveInspector -> null
         isMixing -> when {
             status?.state == "echo" -> "Ending with echo-out"
@@ -265,7 +267,7 @@ internal fun UpcomingTransitionChip(mixing: Boolean) {
     val recent = recentMix.takeIf {
         !isMixing && !samePairUpcoming && it?.endedAtMs?.let { ended -> System.currentTimeMillis() - ended < RECENT_MIX_FLAG_WINDOW_MS } != false
     }
-    val shownLabel = if (isMixing) label else recent?.let { r -> r.move?.let { "Mixed · $it" } ?: "Mixed" } ?: label
+    val shownLabel = if (isMixing || livePill != null) label else recent?.let { r -> r.move?.let { "Mixed · $it" } ?: "Mixed" } ?: label
     val flagHandler = rememberMixFlagAction()
     val flagAction: (() -> Unit)? = flagHandler?.let { handler ->
         when {
@@ -298,9 +300,7 @@ internal fun UpcomingTransitionChip(mixing: Boolean) {
         contentAlignment = Alignment.Center,
     ) {
         if (shownLabel == null) return@Box
-        val openLabel = stringResource(
-            if (isMixing) Res.string.mix_inspector_open else Res.string.mix_inspector_upcoming_open,
-        )
+        val openLabel = stringResource(Res.string.mix_receipt_open)
         val dotColor = if (isMixing) automixStyleColor(status?.style) else Color.White.copy(alpha = 0.6f)
         // A quiet caption, not a pill: no fill, no border, the scrubber labels' own small type.
         Row(
@@ -316,7 +316,7 @@ internal fun UpcomingTransitionChip(mixing: Boolean) {
                     interactionSource = remember { MutableInteractionSource() },
                     onLongClickLabel = flagAction?.let { FLAG_MIX_LABEL },
                     onLongClick = flagAction,
-                    onClick = { MixViewRequest.open = true },
+                    onClick = { EngineMixReceiptRequest.open = true },
                 )
                 .graphicsLayer {
                     alpha = mixingPulseAlpha?.value ?: 1f
@@ -421,11 +421,13 @@ internal fun AutomixStatusLine(
     // or "locked" tag on the headline. The rung/reason line survives only in
     // the expanded diagnostics below (behind the tap).
     val chip = rememberAutomixChipLabel(status, inspector)
+    val livePill = automixStatusPillLabel(status)
+    val shownChip = livePill ?: chip
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .semantics {
-                val visibleLabel = chip ?: status?.headline ?: fallback
+                val visibleLabel = shownChip ?: status?.headline ?: fallback
                 contentDescription = status?.let {
                     val progress = it.progress.takeIf { value -> value.isFinite() && value >= 0f }
                         ?.coerceIn(0f, 1f)?.let { value -> " Progress ${(value * 100f).roundToInt()}%." }.orEmpty()
@@ -445,7 +447,7 @@ internal fun AutomixStatusLine(
             AutomixMark(color = color, progress = status?.progress ?: -1f)
             Spacer(Modifier.width(6.dp))
             Text(
-                text = chip ?: status?.headline ?: fallback,
+                text = shownChip ?: status?.headline ?: fallback,
                 style = textStyle,
                 color = Color.White.copy(alpha = 0.72f),
                 maxLines = 1,

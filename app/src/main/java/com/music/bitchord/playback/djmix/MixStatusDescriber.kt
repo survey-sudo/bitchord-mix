@@ -9,9 +9,12 @@ import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.djmix.core.machine.RendererTier
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.playback.engine.EnginePlayer
+import com.music.bitchord.playback.smart.AutomixReceiptUi
 import com.music.bitchord.playback.smart.AutomixStatus
 import com.music.bitchord.playback.smart.CommittedExecutionFacts
 import com.music.bitchord.playback.smart.CommittedPhase
+import com.music.bitchord.playback.smart.LastMixFeed
+import com.music.bitchord.playback.smart.automixDspAssistFor
 import com.music.bitchord.playback.smart.describeCommitted
 import com.music.bitchord.playback.smart.attachedStemKinds
 import com.music.bitchord.playback.smart.plannedStemKinds
@@ -163,6 +166,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         technicalDetail: String = "",
         honestMove: String = "",
         engineTierLabel: String = "",
+        verdict: MixVerdict? = null,
+        receipt: AutomixReceiptUi? = null,
     ): AutomixStatus = truthfulAutomixStatus(
         headline = headline,
         detail = detail,
@@ -181,6 +186,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         technicalDetail = technicalDetail,
         honestMove = honestMove,
         engineTierLabel = engineTierLabel,
+        verdict = verdict,
+        receipt = receipt,
     )
 
     /** Seconds until [startMs] on the player clock, never negative. */
@@ -217,7 +224,13 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             player.upcomingMix?.let { return engineStatus(player, it, outBpm, inBpm, tempoMatchPct) }
             // The safety-net fade has no planned mix, but the pill already says "Mixing" for it:
             // never describe the same moment as "Waiting".
-            engineSafetyNetStatus(player.automixScreen, tempoMatchPct)?.let { return it }
+            val verdict = player.verdict()
+            val safetyVerdict = verdict ?: MixVerdict.Floor(plan = null, detail = "fallback_crossfade")
+            engineSafetyNetStatus(player.automixScreen, tempoMatchPct, verdict = safetyVerdict)?.let { net ->
+                return net.copy(
+                    receipt = engineReceipt(player, null, safetyVerdict, "Crossfade", ""),
+                )
+            }
             return engineWaitingStatus(player, item, next, tempoMatchPct)
         }
         val liveSession = host.loopSession?.takeIf { it.outPort?.tookOver == true }
@@ -473,6 +486,9 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         val sec = if (mixing) null else ceil(leftSec).toInt().coerceAtLeast(1)
         val described = describeCommitted(planFacts(plan, if (mixing) CommittedPhase.RUNNING else CommittedPhase.READY,
             bars, sec, outBpm, inBpm, ""))
+        val engine = player as? EnginePlayer
+        val verdict = engine?.verdict() ?: if (plan.isFloor) MixVerdict.Floor(plan) else MixVerdict.Planned(plan)
+        val receipt = engineReceipt(engine, plan, verdict, described.honestMoveName, described.archetypeFamily)
         return status(
             headline = described.headline,
             detail = described.tempoKeyStrategy.ifBlank { described.honestMoveName },
@@ -489,6 +505,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             technicalDetail = described.technicalDiagnostics,
             honestMove = described.honestMoveName,
             engineTierLabel = described.engineTierLabel,
+            verdict = verdict,
+            receipt = receipt,
         )
     }
 
@@ -529,7 +547,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         // One exhaustive mapping from the engine's closed verdict to the three waiting labels:
         // a real crossfade (Floor, or heat-deferred) is named, gapless is only true continuity,
         // and "No mix" is reserved for an EXO_BOUNDARY source fault.
-        val (crossfadeChosen, gapChosen, exoBoundary) = when (val verdict = player.verdict()) {
+        val verdict = player.verdict()
+        val (crossfadeChosen, gapChosen, exoBoundary) = when (verdict) {
             null -> Triple(false, false, false)
             is MixVerdict.Planned -> Triple(false, false, false)
             is MixVerdict.Floor -> Triple(true, false, false)
@@ -566,6 +585,14 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             else -> ""
         }
         val preparing = prep == PrepState.BUILDING || (analysisPending && !crossfadeChosen)
+        val receiptPlan = (verdict as? MixVerdict.Planned)?.plan ?: (verdict as? MixVerdict.Floor)?.plan
+        val receipt = engineReceipt(
+            player,
+            receiptPlan,
+            verdict,
+            if (crossfadeChosen) "Crossfade" else "",
+            "",
+        )
         return status(
             headline = headline,
             detail = "This song: $thisLabel. Next: $nextLabel.",
@@ -578,6 +605,55 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             reason = noMixReason,
             technicalDetail = "engine:${prep.name}",
             honestMove = if (crossfadeChosen) "Crossfade" else "",
+            verdict = verdict,
+            receipt = receipt,
+        )
+    }
+
+    /** Builds the read-only snapshot the EngineMixReceipt sheet renders from real engine facts. */
+    private fun engineReceipt(
+        player: EnginePlayer?,
+        plan: TransitionPlanV1?,
+        verdict: MixVerdict?,
+        move: String,
+        archetype: String,
+    ): AutomixReceiptUi {
+        val heardReceipt = plan?.let { p ->
+            runCatching { host.mixExecutor.heardReceiptFor(p.planId, p.generation) }.getOrNull()
+        }
+        val last = LastMixFeed.state.value
+        val screen = player?.automixScreen
+        val lastMatches = last != null && (
+            (plan != null && last.planId == plan.planId && last.generation == plan.generation) ||
+                (plan == null && screen != null && last.planId == "fallback-${screen.run.generation}")
+            )
+        val measuredHeard = heardReceipt?.takeIf {
+            it.firstInFrame >= 0L && it.handoverFrame >= it.firstInFrame
+        }?.actualHeardOverlapMs
+        val actualHeard = measuredHeard ?: if (lastMatches) last?.durationMs else null
+        val planned = plan?.overlapDurationMs
+            ?: if (lastMatches) last?.plannedDurationMs?.takeIf { it > 0L } else null
+        val assist = automixDspAssistFor(plan, verdict)
+        val floorPlan = (verdict as? MixVerdict.Floor)?.plan
+        return AutomixReceiptUi(
+            planId = plan?.planId ?: heardReceipt?.planId ?: last?.planId.orEmpty(),
+            generation = plan?.generation ?: heardReceipt?.generation ?: last?.generation ?: 0L,
+            plannedOverlapMs = planned,
+            actualHeardOverlapMs = actualHeard,
+            move = move.trim().ifBlank { plan?.recipeName.orEmpty().ifBlank { last?.moveHeard.orEmpty() } },
+            archetype = archetype.trim(),
+            dspAssist = assist,
+            executionProvider = automixExecutionProvider(assist),
+            heard = actualHeard != null,
+            safetyNet = heardReceipt?.safetyNet == true ||
+                (verdict is MixVerdict.Floor && (floorPlan == null || floorPlan.isFloor)),
+            outcome = heardReceipt?.outcome ?: when (verdict) {
+                is MixVerdict.ThermalDeferred -> "THERMAL_DEFERRED"
+                is MixVerdict.AbstainGapless -> "ABSTAIN_GAPLESS"
+                is MixVerdict.Floor -> "FLOOR"
+                is MixVerdict.Planned -> "PLANNED"
+                null -> ""
+            },
         )
     }
 
@@ -743,6 +819,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
 internal fun engineSafetyNetStatus(
     screen: com.music.bitchord.playback.engine.AutomixScreenState?,
     tempoPct: Float = 0f,
+    verdict: MixVerdict? = null,
+    receipt: AutomixReceiptUi? = null,
 ): AutomixStatus? {
     val fade = screen?.takeIf {
         it.safetyNet && (it.phase == com.music.bitchord.playback.engine.AutomixScreenState.Phase.MIXING ||
@@ -759,6 +837,8 @@ internal fun engineSafetyNetStatus(
         rung = "Crossfade",
         honestMove = "Crossfade",
         technicalDetail = "engine:safetyNet:${fade.phase.name}",
+        verdict = verdict,
+        receipt = receipt,
     )
 }
 
@@ -780,6 +860,8 @@ internal fun truthfulAutomixStatus(
     technicalDetail: String = "",
     honestMove: String = "",
     engineTierLabel: String = "",
+    verdict: MixVerdict? = null,
+    receipt: AutomixReceiptUi? = null,
 ): AutomixStatus {
     val (rawHead, rawBody) = MixDebug.decorate(headline, detail)
     val (head, headTech) = splitUserFacingCopy(rawHead)
@@ -807,5 +889,7 @@ internal fun truthfulAutomixStatus(
         technicalDetail = technical,
         honestMove = cleanRung,
         engineTierLabel = engineTierLabel,
+        verdict = verdict,
+        receipt = receipt,
     )
 }
