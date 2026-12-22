@@ -32,16 +32,21 @@ object CraftFeatureExtractor {
     class Mark(val ms: Long, val hint: Hint? = null, val weight: Float = 1f)
 
     /** Evidence from a saved structure: section starts (with their kind), drops and phrase boundaries by confidence. */
-    fun marksOf(structure: SongStructureV3): List<Mark> =
-        structure.sections.map { section ->
-            Mark(section.startMs, when (section.type) {
+    fun marksOf(structure: SongStructureV3): List<Mark> {
+        // Same marks in the same order as the map/plus chain, built in one pass.
+        val out = ArrayList<Mark>(structure.sections.size + structure.drops.size + structure.phrases.size)
+        for (section in structure.sections) {
+            out.add(Mark(section.startMs, when (section.type) {
                 SectionType.CHORUS -> Hint.CHORUS
                 SectionType.DROP -> Hint.DROP
                 SectionType.HOOK -> Hint.HOOK
                 else -> null
-            }, 1f)
-        } + structure.drops.map { Mark(it.timeMs, Hint.DROP, 1f) } +
-            structure.phrases.map { Mark(it.timeMs, null, it.confidence * .5f) }
+            }, 1f))
+        }
+        for (drop in structure.drops) out.add(Mark(drop.timeMs, Hint.DROP, 1f))
+        for (phrase in structure.phrases) out.add(Mark(phrase.timeMs, null, phrase.confidence * .5f))
+        return out
+    }
 
     const val MIN_BARS = 16
 
@@ -411,6 +416,9 @@ object CraftFeatureExtractor {
         val ssqFrames = fr.ssq
         val fluxFrames = fr.flux
         val starts = s.start
+        val start0 = starts[0]
+        val endMsLocal = s.endMs
+        var nextStart = if (bars > 1) starts[1] else Long.MAX_VALUE
         var barStart = starts[0]
         var barLen = (s.barEnd(0) - barStart).toDouble()
         val halfFrame = fr.size / 2
@@ -423,9 +431,9 @@ object CraftFeatureExtractor {
         var hitBar = 0f
         for (f in 0 until fr.count) {
             val t = (f * fr.size + halfFrame) * 1000.0 / rate
-            if (t < starts[0]) continue
-            if (t >= s.endMs) break
-            while (bar + 1 < bars && t >= starts[bar + 1]) {
+            if (t < start0) continue
+            if (t >= endMsLocal) break
+            while (bar + 1 < bars && t >= nextStart) {
                 sub[bar] = subBar; lowMid[bar] = lowBar; mid[bar] = midBar; high[bar] = highBar
                 bright[bar] = brightBar; total[bar] = totalBar; ssq[bar] = ssqBar; flux[bar] = fluxBar
                 frameCount[bar] = countBar
@@ -437,6 +445,7 @@ object CraftFeatureExtractor {
                 q0 = 0.0; q1 = 0.0; q2 = 0.0; q3 = 0.0; hitBar = 0f
                 barStart = starts[bar]
                 barLen = (s.barEnd(bar) - barStart).toDouble()
+                nextStart = if (bar + 1 < bars) starts[bar + 1] else Long.MAX_VALUE
             }
             val row = f * BANDS
             // Band sums unrolled in the original ascending order (leading 0.0 kept).
@@ -921,19 +930,22 @@ object CraftFeatureExtractor {
             val last = min(count, (barEnd * rate / 1000 / block).toInt())
             var barTotal = 0f
             var prev1 = env[first - 1]; var prev2 = env[first - 2]
+            var samplePos = first * block + blockHalf
             for (b in first until last) {
                 val e = env[b]
-                val onset = e - max(prev1, prev2)
+                val onset = e - if (prev1 > prev2) prev1 else prev2
                 prev2 = prev1; prev1 = e
+                val phasePos = samplePos; samplePos += block
                 if (onset <= 0f) continue
-                val phase = ((b * block + blockHalf) * 1000.0 / rateD - barStart) / length * 16.0
-                perBar[phase.roundToInt().mod(16)] += onset
+                val phase = (phasePos * 1000.0 / rateD - barStart) / length * 16.0
+                perBar[phase.roundToInt() and 15] += onset
                 barTotal += onset
                 // phase.mod(2.0) without the remainder: for finite phase the exact difference
                 // below is bit-identical (halving by 2 is exact, the integer part is exact, and
                 // subtracting it is correctly rounded with a representable result) — the Double
                 // phase formula itself is unchanged, including at exact boundaries.
-                val withinEighth = phase - 2.0 * floor(phase * 0.5)
+                // floor(phase * 0.5) via truncation for phase >= 0 (identical there); rare negative phases keep floor.
+                val withinEighth = phase - 2.0 * if (phase >= 0.0) (phase * 0.5).toInt().toDouble() else floor(phase * 0.5)
                 inEighths[(withinEighth * 20).toInt().coerceIn(0, 39)] += onset
             }
             if (barTotal <= 0f) continue
@@ -993,26 +1005,47 @@ object CraftFeatureExtractor {
             val edge = col[count + 3]
             col[count + 4] = edge; col[count + 5] = edge; col[count + 6] = edge; col[count + 7] = edge
             // Sorted 9-wide window, slid by one frame at a time: remove the leaving value, insert the
-            // entering one. The multiset (hence the median) is exactly the re-sorted window's.
+            // entering one. The multiset (hence the median) is exactly the re-sorted window's. The window
+            // rides in locals t0..t8 (t0 <= ... <= t8) instead of the tmp array: same first-match removal
+            // and strict-> insertion positions, so the median value is identical every frame.
             for (i in 0 until 9) {
                 val v = col[i]
                 var j = i
                 while (j > 0 && tmp[j - 1] > v) { tmp[j] = tmp[j - 1]; j-- }
                 tmp[j] = v
             }
+            var t0 = tmp[0]; var t1 = tmp[1]; var t2 = tmp[2]; var t3 = tmp[3]; var t4 = tmp[4]
+            var t5 = tmp[5]; var t6 = tmp[6]; var t7 = tmp[7]; var t8 = tmp[8]
             for (f in 0 until count) {
                 if (f > 0) {
                     val out = col[f - 1]
-                    var idx = 0
-                    while (tmp[idx] != out) idx++
-                    while (idx < 8) { tmp[idx] = tmp[idx + 1]; idx++ }
+                    when {
+                        out == t0 -> { t0 = t1; t1 = t2; t2 = t3; t3 = t4; t4 = t5; t5 = t6; t6 = t7; t7 = t8 }
+                        out == t1 -> { t1 = t2; t2 = t3; t3 = t4; t4 = t5; t5 = t6; t6 = t7; t7 = t8 }
+                        out == t2 -> { t2 = t3; t3 = t4; t4 = t5; t5 = t6; t6 = t7; t7 = t8 }
+                        out == t3 -> { t3 = t4; t4 = t5; t5 = t6; t6 = t7; t7 = t8 }
+                        out == t4 -> { t4 = t5; t5 = t6; t6 = t7; t7 = t8 }
+                        out == t5 -> { t5 = t6; t6 = t7; t7 = t8 }
+                        out == t6 -> { t6 = t7; t7 = t8 }
+                        out == t7 -> { t7 = t8 }
+                        // out == t8 (or not found, only possible for NaN ms, which finite frames never hold).
+                        else -> { }
+                    }
                     val inn = col[f + 8]
-                    var j = 8
-                    while (j > 0 && tmp[j - 1] > inn) { tmp[j] = tmp[j - 1]; j-- }
-                    tmp[j] = inn
+                    when {
+                        inn >= t7 -> t8 = inn
+                        inn >= t6 -> { t8 = t7; t7 = inn }
+                        inn >= t5 -> { t8 = t7; t7 = t6; t6 = inn }
+                        inn >= t4 -> { t8 = t7; t7 = t6; t6 = t5; t5 = inn }
+                        inn >= t3 -> { t8 = t7; t7 = t6; t6 = t5; t5 = t4; t4 = inn }
+                        inn >= t2 -> { t8 = t7; t7 = t6; t6 = t5; t5 = t4; t4 = t3; t3 = inn }
+                        inn >= t1 -> { t8 = t7; t7 = t6; t6 = t5; t5 = t4; t4 = t3; t3 = t2; t2 = inn }
+                        inn >= t0 -> { t8 = t7; t7 = t6; t6 = t5; t5 = t4; t4 = t3; t3 = t2; t2 = t1; t1 = inn }
+                        else -> { t8 = t7; t7 = t6; t6 = t5; t5 = t4; t4 = t3; t3 = t2; t2 = t1; t1 = t0; t0 = inn }
+                    }
                 }
                 val v = col[f + 4]
-                hit += max(0f, v - tmp[4])
+                hit += max(0f, v - t4)
                 all += v
             }
         }
