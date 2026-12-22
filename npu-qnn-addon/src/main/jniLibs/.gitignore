@@ -1,0 +1,4 @@
+# Qualcomm QNN .so files are fetched at split-build time, never committed
+# (see ../../README.md). Pin their hashes in tools/apk-so-allowlist.json.
+*
+!.gitignore

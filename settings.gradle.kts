@@ -41,8 +41,21 @@ val androidSdk: String? = file("local.properties")
     ?: System.getenv("ANDROID_HOME")
     ?: System.getenv("ANDROID_SDK_ROOT")
 
+// Opt-in Play Feature Delivery split (Master Plan 3.3): included only with
+// -PenableNpuQnnSplit=true, so default prodRelease/CI builds stay 100%
+// CPU-only with zero Play Feature overhead. See npu-qnn-addon/README.md.
+val enableNpuQnnSplit = gradle.startParameter.projectProperties["enableNpuQnnSplit"] == "true"
+
 if (androidSdk != null && file(androidSdk).isDirectory) {
     include(":app")
+    if (enableNpuQnnSplit) {
+        // AGP feature names allow only letters/digits/underscores (a
+        // hyphenated feature name fails FeatureSetMetadataWriterTask), so
+        // the project path is :npu_qnn_addon while its directory — and all
+        // module contents — stay npu-qnn-addon/.
+        include(":npu_qnn_addon")
+        project(":npu_qnn_addon").projectDir = file("npu-qnn-addon")
+    }
     // FORK-HOOK(settings-modules): TV and Wear are separate products; fork ships phone APK only.
     // include(":tv")
     // include(":wearos")

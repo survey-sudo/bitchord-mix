@@ -72,6 +72,11 @@ if (addonAuthServer.isEmpty()) {
 // See the root build.gradle.kts: one version for the phone and its watch app.
 val betaSuffix = rootProject.extra["bitchordBetaSuffix"] as String
 
+// Opt-in Play Feature Delivery split (Master Plan 3.3): only with
+// -PenableNpuQnnSplit=true does the base app declare the dynamic feature,
+// so default prodRelease/CI builds stay 100% CPU-only. See npu-qnn-addon/.
+val enableNpuQnnSplit = providers.gradleProperty("enableNpuQnnSplit").orNull == "true"
+
 
 android {
     namespace = "com.music.bitchord"
@@ -125,6 +130,13 @@ android {
             include("arm64-v8a")
             isUniversalApk = false
         }
+    }
+
+    // Opt-in only (Master Plan 3.3): the QNN Play Feature Delivery split is
+    // declared solely under -PenableNpuQnnSplit=true; the default build
+    // packages no dynamic feature and stays 100% CPU-only.
+    if (enableNpuQnnSplit) {
+        dynamicFeatures.add(":npu_qnn_addon")
     }
 
     // Pinned so the native build does not go looking for a different NDK than
