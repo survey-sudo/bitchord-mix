@@ -403,9 +403,10 @@ class OrtStemEngine(
 
         /**
          * The arena-shrinkage run-config entry for [fileName]'s session, or null when that
-         * session runs without the CPU arena (stem models, see [NpuSession.useCpuArenaAllocator]):
-         * ORT may reject a shrinkage request when there is no arena to shrink, failing the run.
-         * Both the pinned and fallback run paths apply exactly this entry.
+         * session runs without the CPU arena (all sessions opened through [NpuSession], see
+         * [NpuSession.useCpuArenaAllocator]): ORT may reject a shrinkage request when there is
+         * no arena to shrink, failing the run. Both the pinned and fallback run paths apply
+         * exactly this entry.
          */
         internal fun arenaShrinkageEntry(fileName: String): Pair<String, String>? =
             if (NpuSession.useCpuArenaAllocator(fileName)) ARENA_SHRINKAGE_KEY to ARENA_SHRINKAGE_VALUE else null
