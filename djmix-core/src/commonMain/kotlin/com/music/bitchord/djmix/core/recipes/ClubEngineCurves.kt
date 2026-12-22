@@ -643,7 +643,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private fun craftRackLanes(deck: DeckTarget): List<Vc109AutomationLane> {
         val blend = craft ?: return emptyList()
         val curves = CraftCurves.bandCurves(deck, craftTiming, blend, move.vocalForeground,
-            plan.recipeParams["phraseDrumLead"] == 1.0)
+            plan.recipeParams["phraseDrumLead"] == 1.0, bassExchangeSec)
         val bands = listOf(Vc109LaneKind.LR4_LOW_GAIN, Vc109LaneKind.LR4_LOW_MID_GAIN,
             Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN).map { kind ->
             val points = curves.getValue(kind)

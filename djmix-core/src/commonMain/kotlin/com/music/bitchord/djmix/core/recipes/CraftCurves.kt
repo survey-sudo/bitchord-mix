@@ -329,13 +329,14 @@ internal object CraftCurves {
         craft: CraftBlend,
         spans: List<VocalForegroundSpan>,
         drumLead: Boolean,
+        exchangeSec: Double = t.strike,
     ): Map<Vc109LaneKind, List<Pair<Double, Float>>> {
         val fg = Foreground(spans, t.release)
         val times = sampleTimes(t, craft, fg)
         val kinds = listOf(Vc109LaneKind.LR4_LOW_GAIN, Vc109LaneKind.LR4_LOW_MID_GAIN,
             Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN)
         return kinds.associateWith { kind ->
-            if (kind == Vc109LaneKind.LR4_LOW_GAIN) low(deck, t, craft)
+            if (kind == Vc109LaneKind.LR4_LOW_GAIN) low(deck, t, craft, exchangeSec)
             else clean(times.map { time ->
                 val value = when (craft.move) {
                     CraftMove.PHRASE_LOOP_CARRY -> if (deck == DeckTarget.OUT)

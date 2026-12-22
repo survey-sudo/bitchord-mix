@@ -2,6 +2,8 @@ package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.*
 import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
+import com.music.bitchord.djmix.core.recipes.CraftCurves
+import com.music.bitchord.djmix.core.recipes.CraftTiming
 import kotlin.test.*
 
 class BassContinuityTest {
@@ -149,5 +151,19 @@ class BassContinuityTest {
         val pocket = BassContinuity.predictedSubSpanDb(request(pocketOut, steadyIn), bed)
         assertNotNull(pocket)
         assertTrue(pocket > 10.0, "pocket span=$pocket")
+    }
+
+    // The rendered craft low lane (bandCurves, the rack-lane source) must honour the
+    // stamped exchange centre, not only ClubEngineCurves.low's early return.
+    @Test fun bandCurvesLowLaneHonoursExchangeCentre() {
+        val timing = CraftTiming(strike = 12.0, release = 20.0, beat = 0.5, bar = 2.0)
+        val craft = CraftBlend(CraftMove.MARRIED, 8, 8)
+        val struck = CraftCurves.bandCurves(DeckTarget.IN, timing, craft, emptyList(), false)
+        val early = CraftCurves.bandCurves(DeckTarget.IN, timing, craft, emptyList(), false, exchangeSec = 6.0)
+        val struckTimes = struck.getValue(Vc109LaneKind.LR4_LOW_GAIN).map { it.first }
+        val earlyTimes = early.getValue(Vc109LaneKind.LR4_LOW_GAIN).map { it.first }
+        assertTrue(6.0 in earlyTimes, "early low knots=$earlyTimes")
+        assertFalse(6.0 in struckTimes, "struck low knots=$struckTimes")
+        assertTrue(12.0 in struckTimes, "struck low knots=$struckTimes")
     }
 }
