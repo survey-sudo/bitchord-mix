@@ -328,6 +328,10 @@ class PlayerSheetMotion(
         laidOut = false
         sheet = null
         window = null
+        // The sheet's window and its layer recordings are gone; let HWUI
+        // drop the freed buffers they left in its caches instead of holding
+        // them as PSS for the rest of the session.
+        GraphicsMemoryTrim.trim(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
     }
 
     private suspend fun slide(from: Float, to: Float, velocity: Float = 0f) {

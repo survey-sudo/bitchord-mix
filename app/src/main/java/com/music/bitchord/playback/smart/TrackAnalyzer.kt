@@ -483,8 +483,36 @@ class TrackAnalyzer(
     private val reaperExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "bitchord-smart-analysis-reaper").apply { isDaemon = true }
     }
-    private val reaperLock = Any()
-    private var modelReaper: java.util.concurrent.ScheduledFuture<*>? = null
+    private val idleModelRelease = IdleReleaseScheduler(
+        delayMs = MODEL_IDLE_REAP_MS,
+        executor = reaperExecutor,
+        release = {
+            try {
+                tracker.release()
+                vocalPresence.release()
+                sectionModel.release()
+                vocals.release()
+                // The beat-this verifier's private tracker session: owned by
+                // nobody else, so without this it stayed resident for the
+                // life of the process after the first consultation.
+                beatGridVerifier?.release()
+                if (structureModelDelegate.isInitialized()) structureModel.release()
+                // Playback has now been idle a full reap window — the same
+                // moment the device left ~184 MB of native alloc and ~600 MB
+                // of GL mtrack untouched. Let HWUI purge its freed layer
+                // caches here too (main thread: UI teardown work).
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    com.music.bitchord.ui.player.GraphicsMemoryTrim.trim(
+                        android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+                    )
+                }
+            } catch (error: Throwable) {
+                recordAnalysisFailure(
+                    AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_release", "", error.javaClass.name), error,
+                )
+            }
+        },
+    )
 
     /** Tracks analysing a source/playback URI as an in-memory provisional while a canonical match is pending/failed. */
     private val sourcePending = ConcurrentHashMap.newKeySet<String>()
@@ -1281,45 +1309,19 @@ class TrackAnalyzer(
 
     /** Cancels pending ORT release (a new analysis arrived). */
     private fun cancelModelReaper() {
-        synchronized(reaperLock) {
-            try {
-                modelReaper?.cancel(false)
-            } catch (error: Throwable) {
-                recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_cancel", "", error.javaClass.name), error)
-            }
-            modelReaper = null
-        }
+        idleModelRelease.cancel()
     }
 
-    /** Releases ORT sessions after [MODEL_IDLE_REAP_MS] idle (cancelled by new work). */
+    /**
+     * Releases ORT sessions after [MODEL_IDLE_REAP_MS] idle (cancelled by new
+     * work). A check that fires mid-pass reschedules itself — see
+     * [IdleReleaseScheduler] — so the release cannot be lost to one busy fire.
+     */
     private fun scheduleModelReaper() {
-        if (running.isNotEmpty()) return
-        synchronized(reaperLock) {
-            if (running.isNotEmpty()) return
-            try {
-                modelReaper?.cancel(false)
-                modelReaper = reaperExecutor.schedule(
-                    {
-                        if (running.isEmpty()) {
-                            try {
-                                tracker.release()
-                                vocalPresence.release()
-                                sectionModel.release()
-                                vocals.release()
-                                if (structureModelDelegate.isInitialized()) structureModel.release()
-                            } catch (error: Throwable) {
-                                recordAnalysisFailure(
-                                    AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_release", "", error.javaClass.name), error,
-                                )
-                            }
-                        }
-                    },
-                    MODEL_IDLE_REAP_MS,
-                    TimeUnit.MILLISECONDS,
-                )
-            } catch (error: Throwable) {
-                recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_schedule", "", error.javaClass.name), error)
-            }
+        try {
+            idleModelRelease.scheduleIfIdle { running.isEmpty() }
+        } catch (error: Throwable) {
+            recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_schedule", "", error.javaClass.name), error)
         }
     }
 
@@ -2544,6 +2546,7 @@ class TrackAnalyzer(
         vocalPresence.release()
         sectionModel.release()
         vocals.release()
+        beatGridVerifier?.release()
         if (structureModelDelegate.isInitialized()) structureModel.release()
         runCatching { stemSeparator.trim() } // AUTOMIX-V2(orch)
     }
@@ -2555,6 +2558,7 @@ class TrackAnalyzer(
         stemPrefetchJob?.cancel()
         AudioCriticalWindow.wakeWaiters()
         runCatching { loopCache.clear() }
+        runCatching { beatGridVerifier?.release() }
         runCatching { stemSeparator.trim() }
     }
 

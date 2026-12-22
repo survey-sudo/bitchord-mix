@@ -716,11 +716,23 @@ class BeatThisGridVerifier(
 ) : BeatGridVerifier {
     override val id: String = BeatGridVerifier.DEFAULT_MODEL_FILE
 
-    private val tracker by lazy {
+    private val trackerLazy = lazy {
         BeatTracker(
             modelPath = { modelPath().orEmpty() },
             inferenceThreads = inferenceThreads,
         )
+    }
+    private val tracker by trackerLazy
+
+    /**
+     * Closes the inner tracker's cached session (the beat_this weights and
+     * workspace stay resident for the process otherwise — no other holder
+     * owned it, so neither the analyzer's idle reaper nor its shutdown ever
+     * freed it). Never initializes the tracker just to release it; the next
+     * verification reopens the session on demand.
+     */
+    override fun release() {
+        if (trackerLazy.isInitialized()) tracker.release()
     }
 
     override fun isAvailable(): Boolean {
