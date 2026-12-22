@@ -131,6 +131,13 @@ object NpuSession {
         return when (AcceleratorCertifier.activeRecordFor(fileName)?.provider) {
             CertifiedProvider.CPU -> false
             CertifiedProvider.CPU_XNNPACK -> true
+            // QNN GPU/HTP and WEBGPU certifications never enable XNNPACK; this open()
+            // path only runs CPU/XNNPACK, so an accelerator-certified model still
+            // fails closed to plain CPU here until a split-backed session exists.
+            CertifiedProvider.QNN_GPU_FP16,
+            CertifiedProvider.QNN_HTP_W8A16,
+            CertifiedProvider.WEBGPU,
+            -> false
             null -> true
         }
     }
@@ -142,6 +149,70 @@ object NpuSession {
     fun configureAcceleratorCertification(fingerprint: String, storageFile: File?) {
         AcceleratorCertifier.configure(fingerprint, storageFile)
     }
+
+    /**
+     * Binds certification by multi-driver certKey (see [AcceleratorCertifier.buildCertKey]):
+     * any driver/runtime/model/version change invalidates prior decisions automatically.
+     */
+    fun configureAcceleratorCertification(certKeyInputs: CertKeyInputs, storageFile: File?) {
+        AcceleratorCertifier.configure(AcceleratorCertifier.buildCertKey(certKeyInputs), storageFile)
+    }
+
+    /**
+     * Runtime inference guard for sessions opened through this object: delegates to
+     * [AcceleratorCertifier.checkRuntimeInference], which revokes a non-CPU certification
+     * (persisted CPU + `REVOKED_RUNTIME` + listener/telemetry) on exception, non-finite
+     * output, or a >3x latency stall. Returns true when the certification was revoked.
+     */
+    fun checkRuntimeInference(
+        modelKey: String,
+        elapsedMs: Long,
+        hasNonFinite: Boolean,
+        exception: Throwable? = null,
+        baselineLatencyMs: Long? = null,
+    ): Boolean = AcceleratorCertifier.checkRuntimeInference(
+        modelKey = modelKey,
+        elapsedMs = elapsedMs,
+        hasNonFinite = hasNonFinite,
+        exception = exception,
+        baselineLatencyMs = baselineLatencyMs,
+    )
+
+    // --- optional QNN split presence (fail closed; no base-APK native dependency) -------------
+
+    /** True when `libQnnGpu.so` is present in any of [libDirs] (optional QNN split). */
+    internal fun qnnGpuLibraryPresent(libDirs: List<File>): Boolean =
+        libDirs.any { dir -> dir.isDirectory && File(dir, "libQnnGpu.so").isFile }
+
+    /**
+     * True when `libQnnHtp.so` plus at least one per-generation
+     * `libQnnHtpV{73,75,79,81}Stub.so` are present in any of [libDirs]. FastRPC/Unsigned-PD
+     * init success can only be proven by an actual probe; absence here fails closed.
+     */
+    internal fun qnnHtpLibraryPresent(libDirs: List<File>): Boolean =
+        libDirs.any { dir ->
+            dir.isDirectory && File(dir, "libQnnHtp.so").isFile &&
+                QNN_HTP_STUB_NAMES.any { name -> File(dir, name).isFile }
+        }
+
+    /**
+     * Providers available for certification given the native library dirs that actually
+     * contain the optional QNN split. XNNPACK is always offered (it ships with ORT);
+     * QNN entries appear only when their libraries are present on disk, so an absent
+     * split is never probed and never linked into the base APK.
+     */
+    internal fun availableCertificationProviders(libDirs: List<File>): Set<CertifiedProvider> = buildSet {
+        add(CertifiedProvider.CPU_XNNPACK)
+        if (qnnGpuLibraryPresent(libDirs)) add(CertifiedProvider.QNN_GPU_FP16)
+        if (qnnHtpLibraryPresent(libDirs)) add(CertifiedProvider.QNN_HTP_W8A16)
+    }
+
+    internal val QNN_HTP_STUB_NAMES: List<String> = listOf(
+        "libQnnHtpV73Stub.so",
+        "libQnnHtpV75Stub.so",
+        "libQnnHtpV79Stub.so",
+        "libQnnHtpV81Stub.so",
+    )
 
     /**
      * Records `CPU` / `xnnpack_unavailable` without touching ORT when [modelPath] is not

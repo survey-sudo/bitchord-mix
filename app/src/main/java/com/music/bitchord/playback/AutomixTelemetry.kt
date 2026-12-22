@@ -61,6 +61,23 @@ object AutomixTelemetry {
         return if (at != 0L && System.nanoTime() - at <= windowMs * 1_000_000L) seekOrigin else "unattributed"
     }
 
+    /**
+     * Batch 9B runtime revocation event: a non-CPU accelerator certification was revoked to CPU
+     * (runtime exception, non-finite output, >3x latency stall, or probe-crash blacklist).
+     * Emitted as `accel.revoked` with `kind=ACCEL_REVOKED`; best-effort like every event here.
+     */
+    fun accelRevoked(modelKey: String, provider: String, reason: String) {
+        event(
+            "accel.revoked",
+            mapOf(
+                "kind" to "ACCEL_REVOKED",
+                "model" to modelKey,
+                "provider" to provider,
+                "reason" to reason,
+            ),
+        )
+    }
+
     /** Where the JSONL lives ("" when init hasn't run). */
     fun fileLocation(): String {
         val d = dir ?: return ""

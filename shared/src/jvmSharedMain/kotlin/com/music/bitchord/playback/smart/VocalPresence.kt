@@ -63,6 +63,9 @@ class VocalPresence(
     @Volatile private var session: OpenedSession? = null
     @Volatile private var sessionThreads = 0
     @Volatile private var callThreads: Int? = null
+    /** Failure cause of the most recent [infer] call, for runtime revocation wiring. */
+    @Volatile private var lastInferException: Throwable? = null
+    @Volatile private var lastInferNonFinite: Boolean = false
     private val lock = Any()
 
     private fun session(): OpenedSession? {
@@ -172,7 +175,22 @@ class VocalPresence(
         var coveredFrames = 0
         val recordCoverage: ((Int) -> Unit)? = if (onExecution == null) null else { count -> coveredFrames = count }
         val started = System.currentTimeMillis()
-        if (!infer(active.session, spectrogram, presence, recordCoverage, shouldAbort) || shouldAbort()) return null
+        if (!infer(active.session, spectrogram, presence, recordCoverage, shouldAbort)) {
+            // Batch 9B runtime revocation: a non-CPU certified session that throws or emits
+            // non-finite output is revoked to CPU for this certKey (persisted + ACCEL_REVOKED).
+            // Latency is deliberately not passed (-1): the certification baseline is a
+            // 100-frame probe, so whole-track elapsed time is not comparable to it.
+            if (!shouldAbort()) {
+                AcceleratorCertifier.checkRuntimeInference(
+                    modelKey = File(active.modelPath).name,
+                    elapsedMs = -1L,
+                    hasNonFinite = lastInferNonFinite,
+                    exception = lastInferException,
+                )
+            }
+            return null
+        }
+        if (shouldAbort()) return null
         warnSafely(
             "syvenu.ms=${System.currentTimeMillis() - started} frames=${spectrogram.frames}",
         )
@@ -191,6 +209,8 @@ class VocalPresence(
         recordCoverage: ((Int) -> Unit)? = null,
         shouldAbort: () -> Boolean = { false },
     ): Boolean {
+        lastInferException = null
+        lastInferNonFinite = false
         return try {
         val environment = OrtEnvironment.getEnvironment()
         val mels = spectrogram.mels
@@ -253,7 +273,10 @@ class VocalPresence(
                         val target = start + index
                         if (target >= presence.size) break
                         val v = outBuf.get(index)
-                        if (!v.isFinite()) return false
+                        if (!v.isFinite()) {
+                            lastInferNonFinite = true
+                            return false
+                        }
                         presence[target] = if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
                     }
                     // Observe the contiguous validated output prefix; never count zero-filled gaps.
@@ -267,10 +290,12 @@ class VocalPresence(
             start += stride
         }
         val succeeded = presence.all { it.isFinite() }
+        if (!succeeded) lastInferNonFinite = true
         if (succeeded) recordCoverage?.invoke(coveredFrames)
         succeeded
         } catch (failure: Throwable) {
             if (failure is CancellationException) throw failure
+            lastInferException = failure
             warnSafely("Syvenu inference failed", failure)
             false
         }
