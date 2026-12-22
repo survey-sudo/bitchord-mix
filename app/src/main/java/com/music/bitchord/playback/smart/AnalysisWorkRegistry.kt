@@ -54,6 +54,66 @@ internal class AnalysisWorkRegistry {
     }
 }
 
+/**
+ * Runs [release] once the owner has been idle for [delayMs].
+ *
+ * A check that fires while work is still running reschedules itself another
+ * [delayMs] out instead of dropping the release: previously the single
+ * scheduled check was consumed by the miss, and nothing scheduled the next
+ * one, so warm native sessions stayed resident indefinitely whenever the
+ * check happened to land during a long pass. [cancel] (new work arriving)
+ * drops the pending check; the next completion schedules a fresh one.
+ */
+internal class IdleReleaseScheduler(
+    private val delayMs: Long,
+    private val executor: java.util.concurrent.ScheduledExecutorService,
+    private val release: () -> Unit,
+) {
+    private val lock = Any()
+    private var future: java.util.concurrent.ScheduledFuture<*>? = null
+
+    /** Schedules a check [delayMs] out, replacing any pending one. No-op while [isIdle] is false. */
+    fun scheduleIfIdle(isIdle: () -> Boolean) {
+        if (!isIdle()) return
+        schedule(isIdle)
+    }
+
+    /** Drops the pending check without releasing. */
+    fun cancel() {
+        synchronized(lock) {
+            try {
+                future?.cancel(false)
+            } catch (_: Throwable) {
+            }
+            future = null
+        }
+    }
+
+    private fun schedule(isIdle: () -> Boolean) {
+        synchronized(lock) {
+            try {
+                future?.cancel(false)
+            } catch (_: Throwable) {
+            }
+            future = executor.schedule(
+                {
+                    if (isIdle()) {
+                        synchronized(lock) { future = null }
+                        release()
+                    } else {
+                        // Missed the idle window: check again after another delay
+                        // rather than abandoning the release until the next
+                        // completion happens to schedule one.
+                        schedule(isIdle)
+                    }
+                },
+                delayMs,
+                java.util.concurrent.TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+}
+
 /** Bounded transient retry. Pair/occurrence changes reset it; ticks do not. */
 internal class AnalysisRetryGate {
     private data class Failure(val key: String, val count: Int, val retryAtMs: Long)
