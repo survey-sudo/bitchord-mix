@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace bitchord::loopmix {
 
@@ -116,6 +117,9 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
     munmap(ptr, mapBytes); ::close(fd); err = "evicting tape"; return false;
   }
   madvise(ptr, std::min(mapBytes, fileBytes), MADV_SEQUENTIAL);
+  // Queue readahead for the first seconds now (control thread): the first frames
+  // a deck plays are the likeliest to be touched cold on the render thread.
+  // The rest is prefetched ahead of the read position by prefetch() callers.
   fd_ = fd;
   mapped_ = ptr;
   mappedBytes_ = mapBytes;
@@ -129,6 +133,7 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
   if (!tapeHeader) decodedFrames_.store(totalFrames_, std::memory_order_release);
   sampleRate_ = sampleRate;
   id_ = path;
+  prefetch(0, int64_t(sampleRate_) * 8);
   return true;
 }
 
@@ -157,6 +162,25 @@ bool TapeSource::slicePlanar(int64_t startFrame, int count,
     }
   }
   return true;
+}
+
+void TapeSource::prefetch(int64_t fromFrame, int64_t framesAhead) const {
+  if (mapped_ == nullptr || mapped_ == MAP_FAILED || data_ == nullptr ||
+      fromFrame < 0 || framesAhead <= 0) return;
+  const int64_t next = nextPrefetchFrame_.load(std::memory_order_relaxed);
+  if (fromFrame < next) return;
+  nextPrefetchFrame_.store(fromFrame + framesAhead / 2, std::memory_order_relaxed);
+  const int64_t cov = std::min(decodedFrames(), totalFrames());
+  if (fromFrame >= cov) return;
+  const int64_t toFrame = std::min(cov, fromFrame + framesAhead);
+  if (toFrame <= fromFrame) return;
+  const auto base = static_cast<const uint8_t*>(mapped_);
+  const size_t dataOffset = static_cast<size_t>(data_ - reinterpret_cast<const float*>(base));
+  const size_t startByte = dataOffset + static_cast<size_t>(fromFrame) * 2 * sizeof(float);
+  const size_t length = static_cast<size_t>(toFrame - fromFrame) * 2 * sizeof(float);
+  if (startByte + length > mappedBytes_) return;
+  // madvise rounds the address down to a page boundary itself.
+  madvise(const_cast<uint8_t*>(base) + startByte, length, MADV_WILLNEED);
 }
 
 ContinuousEngine::ContinuousEngine(int sampleRate, float ceilingDbtp)
@@ -483,12 +507,13 @@ std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer
       script->inDeckEndGain = renderer->matchedIncomingGain(handoverSec);
     }
   }
-  std::array<float, 2048> prime{};
-  for (int64_t frame = renderer->firstFrame(); frame < 0; frame += 1024) {
-    renderer->render(frame, prime.data(), 1024);
-    if (frame + 1024 > 0) {
-      script->primedHeadFrames = int(frame + 1024);
-      script->primedHead.assign(prime.begin() + int(-frame) * 2, prime.end());
+  std::array<float, PreparedScript::kRenderChunkFrames * 2> prime{};
+  for (int64_t frame = renderer->firstFrame(); frame < 0; frame += PreparedScript::kRenderChunkFrames) {
+    renderer->render(frame, prime.data(), PreparedScript::kRenderChunkFrames);
+    if (frame + PreparedScript::kRenderChunkFrames > 0) {
+      script->primedHeadFrames = int(frame + PreparedScript::kRenderChunkFrames);
+      script->primedHead.assign(prime.begin() + int(-frame) * 2,
+                                prime.begin() + PreparedScript::kRenderChunkFrames * 2);
     }
   }
   script->timeline = readScriptTimeline(*renderer, script->handoverMixFrame, rate);
@@ -587,6 +612,22 @@ void renderFromPreparedScript(PreparedScript& s, int64_t localFrame, float* dst,
       continue;
     }
     if (s.chunkReadPos >= s.chunkValidFrames) {
+      // Readahead ahead of both decks' read positions (rate-limited inside
+      // TapeSource): deck playback reads the mmap directly, bypassing
+      // readFrame, so a cold page would fault synchronously in render().
+      for (int index = 0; index < 2; ++index) {
+        const TapeSource* tape = index == 0 ? s.outTape.get() : s.inTape.get();
+        if (!tape) continue;
+        const Deck& deck = s.renderer->deck(index);
+        const int64_t regionFrame = int64_t(std::llround(deck.regionStart * tape->sampleRate()));
+        const int64_t heard = deck.sampleAt(int64_t(std::llround(deck.heardPos)));
+        const int64_t read = deck.sampleAt(int64_t(std::llround(deck.readPos)));
+        int64_t from = std::numeric_limits<int64_t>::max();
+        if (heard >= 0) from = std::min(from, regionFrame + heard);
+        if (read >= 0) from = std::min(from, regionFrame + read);
+        if (from == std::numeric_limits<int64_t>::max()) from = regionFrame;
+        tape->prefetch(from, int64_t(tape->sampleRate()) * 4);
+      }
       s.renderer->render(s.nextRenderFrame, s.chunkBuf.data(), PreparedScript::kRenderChunkFrames);
       s.nextRenderFrame += PreparedScript::kRenderChunkFrames;
       s.chunkReadPos = 0;
@@ -847,6 +888,12 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
       renderFromPreparedScript(*fadingOutScript_, fadingOutScriptNextFrame_, scriptBuf_.data(), fadeSub);
       fadingOutScriptNextFrame_ += fadeSub;
     }
+
+    // Readahead ahead of the read position (rate-limited): a cold mmap page
+    // must not fault synchronously on this thread under memory pressure.
+    if (cur.tape) cur.tape->prefetch(cur.sourceFrame, int64_t(sampleRate_) * 4);
+    if (fallbackRunning_ && standby.tape)
+      standby.tape->prefetch(standby.sourceFrame, int64_t(sampleRate_) * 4);
 
     bool starvedBlock = false;
     int held = 0;

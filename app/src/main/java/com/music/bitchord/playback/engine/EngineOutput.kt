@@ -229,7 +229,12 @@ internal class EngineOutput(
         renderTid = 0
         val renderTidReady = CountDownLatch(1)
         renderer = thread(name = "AutoMix-render") {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            // URGENT_AUDIO (-19): this thread renders every 480-frame block the
+            // ring never waits on; at AUDIO (-16) cold-analysis worker pools
+            // (ORT intra-op, decode) could stretch a block past the G4 budget.
+            // Some OEMs refuse -19; fall back to AUDIO rather than lose playback.
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                .recoverCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
             renderTid = Process.myTid()
             renderTidReady.countDown()
             NativeEngine.run(handle)
@@ -295,7 +300,10 @@ internal class EngineOutput(
     }
 
     private fun write(start: Long) {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        // Same class as the render thread (see startOutput): the writer's
+        // per-block DSP + AudioTrack write is on the same deadline.
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            .recoverCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
         val block = AudioBlock(2, OutputBuffering.BLOCK_FRAMES)
         // The flag bundle's output meter (and its landing-window drop check) reads the sinks' meters;
         // the engine's own output is metered here, post-DSP like a sink, on this writer thread.

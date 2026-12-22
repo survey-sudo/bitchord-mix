@@ -70,6 +70,15 @@ class TapeSource {
   /** Slice planar stereo window [startFrame, startFrame + count) for a prepared script renderer. */
   bool slicePlanar(int64_t startFrame, int count, std::vector<float>& left, std::vector<float>& right) const;
 
+  /**
+   * Ask the kernel to readahead [fromFrame, fromFrame + framesAhead) of the mmap
+   * (MADV_WILLNEED), rate-limited to one window per half-window of playback.
+   * Called from the render thread ahead of the read position so a first touch
+   * (or a page evicted under memory pressure) faults on resident pages instead
+   * of blocking the audio callback on UFS I/O. No-op for owned tapes.
+   */
+  void prefetch(int64_t fromFrame, int64_t framesAhead) const;
+
  private:
   void close();
 
@@ -84,6 +93,7 @@ class TapeSource {
   std::vector<float> owned_;
   const int64_t* sharedDecoded_ = nullptr;
   const int64_t* sharedTotal_ = nullptr;
+  mutable std::atomic<int64_t> nextPrefetchFrame_{0};
 };
 
 /** Exact observed terminal state emitted by ContinuousEngine at HANDOVER. */
@@ -201,12 +211,16 @@ struct PreparedScript {
   uint64_t inToken = 0;
   ScriptTimeline timeline;
   int64_t idHash = 0;
-  // Samples [0, primedHeadFrames) already rendered by the uniform 1024-frame preroll block crossing frame 0.
+  // Samples [0, primedHeadFrames) already rendered by the uniform preroll block crossing frame 0.
   std::vector<float> primedHead;
   int primedHeadFrames = 0;
-  // Fixed 1024-frame staging buffer so Renderer::render() always sees uniform 1024-frame
-  // blocks regardless of callback buffer size or originEngineFrame alignment.
-  static constexpr int kRenderChunkFrames = 1024;
+  // Fixed staging buffer so Renderer::render() always sees uniform blocks regardless of
+  // callback buffer size or originEngineFrame alignment. 256 frames (5.33 ms) matches both
+  // OutputRing::kBlock=480 sub-blocks and Renderer::render's canonical 256-frame club slices:
+  // a 1024-frame chunk rendered inside one 480-frame callback made produce() alternate
+  // memcpy-only blocks with >2x bursts (the M6 handover-window p99 failure); 256-frame
+  // chunks spread exactly the 480 frames each callback needs, no more.
+  static constexpr int kRenderChunkFrames = 256;
   std::array<float, kRenderChunkFrames * 2> chunkBuf{};
   int64_t nextRenderFrame = 0;
   int chunkReadPos = 0;
