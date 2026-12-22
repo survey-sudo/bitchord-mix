@@ -33,17 +33,30 @@ private val DefaultOnDraw: ContentDrawScope.() -> Unit = { drawContent() }
 @Composable
 fun rememberLayerBackdrop(
     graphicsLayer: GraphicsLayer = rememberGraphicsLayer(),
-    onDraw: ContentDrawScope.() -> Unit = DefaultOnDraw
+    onDraw: ContentDrawScope.() -> Unit = DefaultOnDraw,
+    /**
+     * Wave 5 PSS: record the layer at this fraction of its layout size
+     * (0.5 = quarter the pixels). Consumers draw it back scaled up in
+     * [LayerBackdrop.drawBackdrop]; every consumer of a backdrop blurs it
+     * (DrawBackdropModifier's effect chain), so the upscaling is masked —
+     * the same trade DrawBackdropModifier already makes with its
+     * `backdropScale`. The whole-page app backdrop is the big one: at full
+     * resolution it is a second full-screen GPU target recorded on every
+     * frame, and its freed buffers ratchet HWUI's size-keyed caches.
+     */
+    resolutionScale: Float = 1f
 ): LayerBackdrop {
-    return remember(graphicsLayer, onDraw) {
-        LayerBackdrop(graphicsLayer, onDraw)
+    val scale = resolutionScale.coerceIn(0.05f, 1f)
+    return remember(graphicsLayer, onDraw, scale) {
+        LayerBackdrop(graphicsLayer, onDraw, scale)
     }
 }
 
 @Stable
 class LayerBackdrop internal constructor(
     val graphicsLayer: GraphicsLayer,
-    internal val onDraw: ContentDrawScope.() -> Unit
+    internal val onDraw: ContentDrawScope.() -> Unit,
+    val resolutionScale: Float = 1f
 ) : Backdrop {
 
     override val isCoordinatesDependent: Boolean = true
@@ -71,6 +84,14 @@ class LayerBackdrop internal constructor(
                     coordinates.positionInWindow() - layerCoordinates.positionInWindow()
                 }
             translate(-offset.x, -offset.y)
+            // Wave 5 PSS: the layer was recorded at resolutionScale of its
+            // layout size; stretch it back over the full extent. Applied
+            // after the translate, so bitmap points scale first, then land
+            // at their layout position (mirrors DrawBackdropModifier's
+            // drawRecordedBackdrop).
+            if (resolutionScale != 1f) {
+                scale(1f / resolutionScale, 1f / resolutionScale, pivot = androidx.compose.ui.geometry.Offset.Zero)
+            }
         }) {
             drawLayer(graphicsLayer)
         }

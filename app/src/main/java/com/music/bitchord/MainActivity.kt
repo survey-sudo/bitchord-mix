@@ -495,7 +495,14 @@ class MainActivity : AppCompatActivity() {
                         drawContent()
                     }
                 }
-                val appBackdrop = rememberLayerBackdrop(onDraw = paintBackdrop)
+                // Wave 5 PSS: record the whole-page backdrop at half
+                // resolution (quarter the pixels of one full-screen GPU
+                // target and of every freed buffer HWUI caches for it).
+                // Every surface sampling this layer blurs it through
+                // DrawBackdropModifier's effect chain (itself recorded at
+                // 0.33), so the upscaled sampling is masked; liquid glass
+                // stays fully enabled. Other LayerBackdrops keep scale 1.
+                val appBackdrop = rememberLayerBackdrop(onDraw = paintBackdrop, resolutionScale = 0.5f)
                 CompositionLocalProvider(
                     LocalOverscrollFactory provides iosOverscrollFactory,
                     LocalLiquidGlassEnabled provides liquidGlassEnabled,

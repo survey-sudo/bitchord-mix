@@ -90,6 +90,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -372,7 +373,10 @@ class TrackAnalyzer(
             npuCacheDir = { npuStemBridge.npuCacheDir },
         )
     }
-    val stemSeparator by lazy {
+    // Held as an explicit delegate so the idle reap can trim the separator
+    // only when stems were actually used this process — touching the lazy
+    // value just to trim it would create the StemCache/engine it then frees.
+    private val stemSeparatorDelegate = lazy {
         StemSeparator(
             engine = { stemEngines.current() },
             legacy = LegacyTwoStem { l, r, rate -> vocals.separateBothWindows(l, r, rate, legacyVocalOk = true) },
@@ -382,6 +386,7 @@ class TrackAnalyzer(
             legacyLock = vocalLock,
         )
     }
+    val stemSeparator by stemSeparatorDelegate
 
     /** The trusted add-on resolved this session, or null (M7 glue / diagnostics). */
     fun npuAddon(): NpuAddon? = npuStemBridge.npuAddon()
@@ -497,6 +502,24 @@ class TrackAnalyzer(
                 // life of the process after the first consultation.
                 beatGridVerifier?.release()
                 if (structureModelDelegate.isInitialized()) structureModel.release()
+                // Wave 5 PSS: the reap used to stop here, leaving the stem
+                // RAM cache (up to the 32 MiB StemCache budget, disk copy
+                // intact), the loop-region cache (up to 16 MiB) and every
+                // freed native page resident at idle. Trimming the stem
+                // separator also closes its open ORT sessions; the next
+                // separation reopens them lazily, outputs unchanged. The
+                // isInitialized guard keeps an unused separator uncreated.
+                runCatching { loopCache.clear() }
+                if (stemSeparatorDelegate.isInitialized()) {
+                    runCatching { stemSeparator.trim() }
+                }
+                runCatching {
+                    coil3.SingletonImageLoader.get(context).memoryCache?.clear()
+                }
+                // Return freed allocator pages (Scudo free lists held ~50 MB
+                // of Native Heap PSS at Wave 4 idle) to the OS. Only freed
+                // pages move; live allocations are untouched.
+                runCatching { NativeMemoryTrim.purgeNativeHeap() }
                 // Playback has now been idle a full reap window — the same
                 // moment the device left ~184 MB of native alloc and ~600 MB
                 // of GL mtrack untouched. Let HWUI purge its freed layer
@@ -700,6 +723,15 @@ class TrackAnalyzer(
     // Speculative tiles yield to the current renderer's specific, versioned tape spans.
     private val liveStemRequests = AtomicLong()
 
+    /**
+     * Stem separations currently executing (prefetch lane and live two-stage).
+     * The idle reap must never fire while this is non-zero: its release closes
+     * the stem engine's sessions and clears the caches a running separation
+     * is about to populate. Incremented in [runStemWindows] and around
+     * [separateTwoStage]; every exit path decrements in `finally`.
+     */
+    private val stemWorkActive = AtomicInteger(0)
+
     internal suspend fun prepareEngineStems(
         a: Tape, b: Tape, outBounds: Pair<Double, Double>?, inBounds: Pair<Double, Double>?,
         stillWanted: () -> Boolean,
@@ -870,6 +902,11 @@ class TrackAnalyzer(
         outId: String, inId: String, sampleRate: Int, pending: List<PendingStemWindow>,
         memoryGeneration: Long, requireFourStems: Boolean, stillWanted: (() -> Boolean)?, live: Boolean = false,
     ): Boolean {
+        // Wave 5 PSS: hold the idle reap off for the whole stem lane, then
+        // re-arm it on exit (below) — stem completion is a reap trigger the
+        // analysis-finish path cannot see.
+        stemWorkActive.incrementAndGet()
+        try {
         var complete = true
         fun yieldToLive() = !live && liveStemRequests.get() > 0
         for ((id, start, end, assetVersion, read) in pending) {
@@ -1008,6 +1045,10 @@ class TrackAnalyzer(
             complete = complete && windowReady.get()
         }
         return complete
+        } finally {
+            stemWorkActive.decrementAndGet()
+            if (!released) scheduleModelReaper()
+        }
     }
 
     private fun stemMemorySufficient(heapReserveBytes: Long): Boolean = runCatching {
@@ -1319,10 +1360,29 @@ class TrackAnalyzer(
      */
     private fun scheduleModelReaper() {
         try {
-            idleModelRelease.scheduleIfIdle { running.isEmpty() }
+            // Wave 5 PSS: stem work is not in the analysis registry, so the
+            // old predicate (`running.isEmpty()` alone) fired the reap in
+            // the middle of a stem separation — releasing analysis sessions
+            // early and, worse, never re-arming afterwards, so caches and
+            // sessions populated by that stem work stayed resident through
+            // the +135 s idle sample. busy=true ⇔ not idle, for stems too:
+            // a busy fire reschedules (IdleReleaseScheduler), and stem
+            // completion / playback pause re-schedule explicitly.
+            idleModelRelease.scheduleIfIdle {
+                running.isEmpty() && stemWorkActive.get() == 0 && liveStemRequests.get() == 0L
+            }
         } catch (error: Throwable) {
             recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_schedule", "", error.javaClass.name), error)
         }
+    }
+
+    /**
+     * Arms the idle reap from outside the analyzer (playback paused/stopped).
+     * Analysis completion alone could not re-arm it after a reap consumed
+     * during stem work; pause is the moment idle PSS is measured from.
+     */
+    fun scheduleIdleModelRelease() {
+        if (!released) scheduleModelReaper()
     }
 
     private fun rememberTerminal(set: MutableSet<String>, trackId: String) {
@@ -2050,6 +2110,32 @@ class TrackAnalyzer(
         cacheTrackId: String = trackId,
         onStage: (String, Long, String) -> Unit = { _, _, _ -> },
     ): StemSet? {
+        // Wave 5 PSS: count live separations so the idle reap (which closes
+        // the stem engine) cannot fire underneath this call, and re-arm the
+        // reap when the last one finishes.
+        stemWorkActive.incrementAndGet()
+        try {
+            return separateTwoStageBody(
+                trackId, left, right, sampleRate, regionStartSec,
+                shouldAbort, background, cacheTrackId, onStage,
+            )
+        } finally {
+            stemWorkActive.decrementAndGet()
+            if (!released) scheduleModelReaper()
+        }
+    }
+
+    private fun separateTwoStageBody(
+        trackId: String,
+        left: FloatArray,
+        right: FloatArray,
+        sampleRate: Int,
+        regionStartSec: Double,
+        shouldAbort: () -> Boolean = { false },
+        background: Boolean = false,
+        cacheTrackId: String = trackId,
+        onStage: (String, Long, String) -> Unit = { _, _, _ -> },
+    ): StemSet? {
         // The live gate continues to refuse fresh CPU inference. Only the queue lane opts in.
         if (!(if (background) npuStemBridge.canPrepareStems() else canUseStems()) ||
             left.isEmpty() || left.size != right.size || sampleRate <= 0) return null
@@ -2560,6 +2646,9 @@ class TrackAnalyzer(
         runCatching { loopCache.clear() }
         runCatching { beatGridVerifier?.release() }
         runCatching { stemSeparator.trim() }
+        // Wave 5 PSS: system memory pressure is the other reap trigger —
+        // return freed native pages to the OS here too, not only at idle.
+        runCatching { NativeMemoryTrim.purgeNativeHeap() }
     }
 
     private companion object {

@@ -3006,7 +3006,17 @@ class PlaybackService : MediaLibraryService() {
         crossfade,
         onUserIntent = { invalidateQueueUndo(); partySync?.onLocalIntent() },
         onQueueUndoRouteChanged = { queueUndoRouteRevision++; invalidateQueueUndo() },
-        onManualPlaybackState = { playing -> manuallyPaused = !playing },
+        onManualPlaybackState = { playing ->
+            manuallyPaused = !playing
+            // Wave 5 PSS: a manual pause/stop is where idle PSS starts being
+            // measured from. Arm the analyzer's idle reap here (SessionPlayer
+            // itself cannot see the analyzer) — analysis completion alone
+            // could not re-arm a reap consumed during stem work, so stem/
+            // loop caches and freed native pages survived the whole idle
+            // window. The reap stays predicate-guarded: no release while
+            // analysis or a separation is running.
+            if (!playing) runCatching { trackAnalyzer.scheduleIdleModelRelease() }
+        },
         deferPlayToParty = { partySync?.shouldDeferPlay() == true },
         lockedTransport = { playing -> partySync?.onLockedTransport(playing) == true },
         cast = speakers,
