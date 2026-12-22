@@ -279,6 +279,17 @@ jobs:
         with:
           cache-read-only: false
 
+      - name: Purge restored Gradle caches (Kotlin metadata guard)
+        run: |
+          # setup-gradle can restore transforms/build-cache entries produced
+          # by a different Kotlin compiler (cache keys carry no compiler
+          # version): a 2.2-compiler restore makes :app read this build's
+          # 2.4 metadata as "incompatible version of Kotlin" despite
+          # unchanged build files. Derived caches regenerate in-job; the
+          # wrapper distribution stays warm.
+          rm -rf "$HOME/.gradle/caches"
+          echo "purged restored Gradle caches; dependencies will re-resolve"
+
       - name: Install SDK packages
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
@@ -492,6 +503,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
+
+      - name: Purge restored Gradle caches (Kotlin metadata guard)
+        run: |
+          # setup-gradle can restore transforms/build-cache entries produced
+          # by a different Kotlin compiler (cache keys carry no compiler
+          # version): a 2.2-compiler restore makes :app read this build's
+          # 2.4 metadata as "incompatible version of Kotlin" despite
+          # unchanged build files. Derived caches regenerate in-job; the
+          # wrapper distribution stays warm.
+          rm -rf "$HOME/.gradle/caches"
+          echo "purged restored Gradle caches; dependencies will re-resolve"
 
       - name: Install SDK packages
         run: |
