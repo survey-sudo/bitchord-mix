@@ -10,6 +10,8 @@ internal object NativeEngine {
     external fun setLimiterCeiling(handle: Long, ceilingDbtp: Float)
     /** Sets the protective output-bus high-pass in Hz (phone speaker); <= 0 disables (bit-exact bypass). */
     external fun setTransducerHighPassHz(handle: Long, hz: Float)
+    /** Batch 10C bus trims: mono-bass <300 Hz, presence/mid-dip/high-shelf dB (0 = bypass). */
+    external fun setTransducerBusTrim(handle: Long, monoBass: Boolean, presenceDb: Float, midDipDb: Float, highShelfDb: Float)
     external fun evict(path: String): Boolean
     /** Progressive tape writer: only the decode thread that created a handle may use it. */
     external fun tapeCreate(path: String, capacityFrames: Long, key: ByteArray): Long

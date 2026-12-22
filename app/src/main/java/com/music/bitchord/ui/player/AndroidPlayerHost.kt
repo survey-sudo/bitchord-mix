@@ -147,6 +147,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         MixInspectorActions.flag = { state -> flagTransition(state) }
         MixInspectorActions.flagPill = { state, label -> flagFromPill(state, label) }
         MixInspectorActions.mixNow = { view -> triggerMixNow(view) }
+        MixInspectorActions.nudge = { nudge -> djmixServices.recordRankingNudge(nudge) }
         QueueFlowSortActions.sortUserQueue = { anchor, userSongs -> sortUserQueueByHarmonicFlow(anchor, userSongs) }
     }
 

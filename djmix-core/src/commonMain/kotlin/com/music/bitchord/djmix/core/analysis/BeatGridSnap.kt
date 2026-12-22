@@ -24,6 +24,13 @@ interface BeatGridVerifier {
     /** Verifies (and optionally refines) a candidate grid. Must never throw. */
     fun verify(request: BeatVerificationRequest): BeatVerificationResult
 
+    /**
+     * Drops any native session this verifier opened, so the analyzer's idle
+     * reaper can return its memory. The next [verify] reopens lazily. Default
+     * no-op for verifiers that hold no session.
+     */
+    fun release() {}
+
     companion object {
         /** Optional verifier weights, looked up next to the other analysis models. */
         const val DEFAULT_MODEL_FILE = "beat_this_final0_q8.onnx"

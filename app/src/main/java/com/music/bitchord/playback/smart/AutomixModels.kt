@@ -135,6 +135,20 @@ object AutomixModels : StemModelCoordinator {
      * demixr/scnet-executorch v0.1.2, constant-folded, LSTM weights in int8. A different
      * export from [SCNET], which AutoMix's own stems use. Fetched only when Karaoke is on
      * and this phone may run it, from the upstream release it shipped in, pinned by hash.
+     *
+     * Batch 8C consolidation verdict (honest check): the two checkpoints are NOT
+     * drop-in compatible, so Karaoke deliberately keeps this file. Both are STFT-CAC
+     * `[1, 4, 2049, T]` SCNet graphs, but their contracts differ in every other
+     * dimension: this export is static T=338 frames over a 343,980-sample (7.8 s)
+     * segment with whole-tensor STFT mean/std normalisation (karaoke StemSeparator),
+     * while [SCNET] / StemModels.SCNET_INT8 is static T=476 over 485,100 samples
+     * (11 s) with mono-waveform mean/std normalisation (native stem_dsp). Feeding
+     * Karaoke's [1, 4, 2049, 338] tensor to the AutoMix graph (or vice versa) violates
+     * the static shape, and the differing normalisation stats would shift every
+     * bin even if T matched. Consolidating would need a new 11 s live-segment
+     * adapter plus latency/RAM revalidation for the realtime karaoke path; until
+     * that is built and measured, preferring [SCNET] here would break Karaoke.
+     * Pinned by KaraokeScnetContractTest.
      */
     val STEMS = Model(
         "stems_scnet_q8.onnx", 26_844_182L,

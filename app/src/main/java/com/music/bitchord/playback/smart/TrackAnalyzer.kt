@@ -23,6 +23,7 @@
 
 package com.music.bitchord.playback.smart
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
@@ -43,6 +44,7 @@ import com.music.bitchord.djmix.core.analysis.BeatGridVerifier
 import com.music.bitchord.djmix.core.analysis.BeatVerificationRequest
 import com.music.bitchord.djmix.core.analysis.BeatVerificationResult
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
+import com.music.bitchord.BuildConfig
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.AutomixTelemetry
 import com.music.bitchord.playback.ProcessMemory
@@ -55,6 +57,7 @@ import com.music.bitchord.playback.djmix.StemBudgetGate
 import com.music.bitchord.playback.djmix.StemWindowPlanner
 import com.music.bitchord.playback.djmix.npu.InferenceBackend
 import com.music.bitchord.playback.djmix.npu.NpuAddon
+import com.music.bitchord.playback.djmix.npu.OrchardNpuBridge
 import com.music.bitchord.playback.djmix.npu.SelfTestRecord
 import com.music.bitchord.playback.djmix.store.TrackStoreBridge
 import com.music.bitchord.playback.djmix.work.QueuePrepDelegate
@@ -221,17 +224,23 @@ class TrackAnalyzer(
     private val acceleratorCertConfigured = AtomicBoolean(false)
 
     /**
-     * 9B: bind CPU/XNNPACK accelerator certification lazily once the Service has an attached
+     * Batch 9B: bind accelerator certification lazily once the Service has an attached
      * base context (never in `<init>`, where `context.cacheDir` is null). Latches true only
      * once a non-null `cacheDir` is observed so persisted decisions are always loaded.
+     * Certification is bound by the multi-driver certKey (see [acceleratorCertKey]), never
+     * raw `Build.FINGERPRINT` alone, and runtime revocations emit `ACCEL_REVOKED` telemetry.
      */
     internal fun ensureAcceleratorCertificationConfigured() {
         if (acceleratorCertConfigured.get()) return
         val cacheDir = runCatching { context.cacheDir }.getOrNull() ?: return
         if (!acceleratorCertConfigured.compareAndSet(false, true)) return
         runCatching {
+            AcceleratorCertifier.revocationListener = { record ->
+                AutomixTelemetry.accelRevoked(record.modelKey, record.provider.name, record.reason)
+                AnalysisLog.warn("accel_revoked model=${record.modelKey} reason=${record.reason}")
+            }
             NpuSession.configureAcceleratorCertification(
-                Build.FINGERPRINT ?: "unknown",
+                acceleratorCertKey(),
                 File(cacheDir, "ort-accelerator-cert.txt"),
             )
             AcceleratorCertifier.onCertified = { record, wallMs ->
@@ -251,10 +260,62 @@ class TrackAnalyzer(
                 }
             }
         }.onFailure {
+            AcceleratorCertifier.revocationListener = null
             acceleratorCertConfigured.set(false)
             Log.w(TAG, "accelerator certification setup skipped", it)
         }
     }
+
+    /**
+     * Multi-driver `certKey = sha256(fingerprint | socModel | glOrVulkanDriver | openClVersion |
+     * ortVersion | qnnVersion | modelSha256 | appVersionCode)` (Master Plan §3.3), so any OS OTA,
+     * GPU/OpenCL driver update, ORT/QNN runtime change, Syvenu model SHA change, or app
+     * `versionCode` bump invalidates prior certifications. Unknown fields use the spec'd
+     * `"unknown"`/`"none"` sentinels. Detection is presence-only (no QNN classes or native
+     * libraries are linked into the base APK).
+     */
+    internal fun acceleratorCertKey(): String {
+        val fingerprint = Build.FINGERPRINT ?: "unknown"
+        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL ?: Build.HARDWARE ?: "unknown"
+        } else {
+            Build.HARDWARE ?: "unknown"
+        }
+        val glEsVersion = runCatching {
+            context.getSystemService(ActivityManager::class.java)?.deviceConfigurationInfo?.glEsVersion
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "unknown"
+        val modelSha256 = runCatching {
+            val model = File(AutomixModels.path(AutomixModels.SYVENU))
+            if (model.isFile && model.length() > 0L) AcceleratorCertifier.sha256Hex(model) else "none"
+        }.getOrDefault("none")
+        return AcceleratorCertifier.buildCertKey(
+            CertKeyInputs(
+                fingerprint = fingerprint,
+                socModel = socModel,
+                glOrVulkanDriver = "gles:$glEsVersion",
+                openClVersion = "unknown",
+                ortVersion = ortRuntimeVersion(),
+                qnnVersion = qnnSplitVersion(),
+                modelSha256 = modelSha256,
+                appVersionCode = BuildConfig.VERSION_CODE.toLong(),
+            ),
+        )
+    }
+
+    /** Installed optional QNN split version for the certKey, or `"none"` when absent. */
+    private fun qnnSplitVersion(): String = runCatching {
+        OrchardNpuBridge.resolveAddon(context)?.let { "split:${it.packageName}@${it.versionCode}" } ?: "none"
+    }.getOrDefault("none")
+
+    /** ORT runtime version via reflection (no compile-time dependency beyond the shipped ORT). */
+    private fun ortRuntimeVersion(): String = runCatching {
+        val environmentClass = Class.forName("ai.onnxruntime.OrtEnvironment")
+        val environment = environmentClass.getMethod("getEnvironment").invoke(null)
+        val version = runCatching { environmentClass.getMethod("getVersion").invoke(environment) }
+            .recoverCatching { environmentClass.getMethod("version").invoke(environment) }
+            .getOrNull()
+        version?.toString()?.takeIf { it.isNotBlank() } ?: "unknown"
+    }.getOrDefault("unknown")
 
     private val overheated: Boolean
         get() {
@@ -440,8 +501,36 @@ class TrackAnalyzer(
     private val reaperExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "bitchord-smart-analysis-reaper").apply { isDaemon = true }
     }
-    private val reaperLock = Any()
-    private var modelReaper: java.util.concurrent.ScheduledFuture<*>? = null
+    private val idleModelRelease = IdleReleaseScheduler(
+        delayMs = MODEL_IDLE_REAP_MS,
+        executor = reaperExecutor,
+        release = {
+            try {
+                tracker.release()
+                vocalPresence.release()
+                sectionModel.release()
+                vocals.release()
+                // The beat-this verifier's private tracker session: owned by
+                // nobody else, so without this it stayed resident for the
+                // life of the process after the first consultation.
+                beatGridVerifier?.release()
+                if (structureModelDelegate.isInitialized()) structureModel.release()
+                // Playback has now been idle a full reap window — the same
+                // moment the device left ~184 MB of native alloc and ~600 MB
+                // of GL mtrack untouched. Let HWUI purge its freed layer
+                // caches here too (main thread: UI teardown work).
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    com.music.bitchord.ui.player.GraphicsMemoryTrim.trim(
+                        android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+                    )
+                }
+            } catch (error: Throwable) {
+                recordAnalysisFailure(
+                    AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_release", "", error.javaClass.name), error,
+                )
+            }
+        },
+    )
 
     /** Tracks analysing a source/playback URI as an in-memory provisional while a canonical match is pending/failed. */
     private val sourcePending = ConcurrentHashMap.newKeySet<String>()
@@ -1246,45 +1335,19 @@ class TrackAnalyzer(
 
     /** Cancels pending ORT release (a new analysis arrived). */
     private fun cancelModelReaper() {
-        synchronized(reaperLock) {
-            try {
-                modelReaper?.cancel(false)
-            } catch (error: Throwable) {
-                recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_cancel", "", error.javaClass.name), error)
-            }
-            modelReaper = null
-        }
+        idleModelRelease.cancel()
     }
 
-    /** Releases ORT sessions after [MODEL_IDLE_REAP_MS] idle (cancelled by new work). */
+    /**
+     * Releases ORT sessions after [MODEL_IDLE_REAP_MS] idle (cancelled by new
+     * work). A check that fires mid-pass reschedules itself — see
+     * [IdleReleaseScheduler] — so the release cannot be lost to one busy fire.
+     */
     private fun scheduleModelReaper() {
-        if (running.isNotEmpty()) return
-        synchronized(reaperLock) {
-            if (running.isNotEmpty()) return
-            try {
-                modelReaper?.cancel(false)
-                modelReaper = reaperExecutor.schedule(
-                    {
-                        if (running.isEmpty()) {
-                            try {
-                                tracker.release()
-                                vocalPresence.release()
-                                sectionModel.release()
-                                vocals.release()
-                                if (structureModelDelegate.isInitialized()) structureModel.release()
-                            } catch (error: Throwable) {
-                                recordAnalysisFailure(
-                                    AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_release", "", error.javaClass.name), error,
-                                )
-                            }
-                        }
-                    },
-                    MODEL_IDLE_REAP_MS,
-                    TimeUnit.MILLISECONDS,
-                )
-            } catch (error: Throwable) {
-                recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_schedule", "", error.javaClass.name), error)
-            }
+        try {
+            idleModelRelease.scheduleIfIdle { running.isEmpty() }
+        } catch (error: Throwable) {
+            recordAnalysisFailure(AnalysisFailure(AnalysisFailureStage.MODEL, "reaper_schedule", "", error.javaClass.name), error)
         }
     }
 
@@ -2512,6 +2575,7 @@ class TrackAnalyzer(
         vocalPresence.release()
         sectionModel.release()
         vocals.release()
+        beatGridVerifier?.release()
         if (structureModelDelegate.isInitialized()) structureModel.release()
         runCatching { stemSeparator.trim() } // AUTOMIX-V2(orch)
     }
@@ -2523,6 +2587,7 @@ class TrackAnalyzer(
         stemPrefetchJob?.cancel()
         AudioCriticalWindow.wakeWaiters()
         runCatching { loopCache.clear() }
+        runCatching { beatGridVerifier?.release() }
         runCatching { stemSeparator.trim() }
     }
 

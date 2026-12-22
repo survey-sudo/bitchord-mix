@@ -141,6 +141,20 @@ internal class EngineOutput(
         transducerHighPassHz = hz
         NativeEngine.setTransducerHighPassHz(handle, hz)
     }
+    /** Batch 10C bus trims; all-off state is the bit-exact bypass. Safe across route changes. */
+    private var busTrimMonoBass = false
+    private var busTrimPresenceDb = 0f
+    private var busTrimMidDipDb = 0f
+    private var busTrimHighShelfDb = 0f
+    fun setTransducerBusTrim(monoBass: Boolean, presenceDb: Float, midDipDb: Float, highShelfDb: Float) {
+        if (busTrimMonoBass == monoBass && busTrimPresenceDb == presenceDb &&
+            busTrimMidDipDb == midDipDb && busTrimHighShelfDb == highShelfDb) return
+        busTrimMonoBass = monoBass
+        busTrimPresenceDb = presenceDb
+        busTrimMidDipDb = midDipDb
+        busTrimHighShelfDb = highShelfDb
+        NativeEngine.setTransducerBusTrim(handle, monoBass, presenceDb, midDipDb, highShelfDb)
+    }
     /** How far the renderer may run ahead of the playhead; the device buffer and the retained window hold all of it. */
     private val ringFrames = NativeEngine.ringFrames()
     private val ledger = UnderrunLedger()

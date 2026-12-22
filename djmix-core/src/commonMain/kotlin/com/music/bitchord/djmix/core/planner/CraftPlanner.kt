@@ -30,20 +30,29 @@ internal object CraftPlanner {
             hook?.hit("percussive")
             return emptyList()
         }
-        val keys = LayeringHarmony.forPair(request)
-        val compatible = keys != null && keys.outgoing.isCompatible(keys.incoming)
+        // Key fit is not an offer-stage label test. Spec Stage 3 grants KEY_MATCH when the
+        // Camelot distance is at most 1 OR the overlap roughness R_AB is under 0.30, and
+        // disqualifies bold moves only on KEY_CLASH (distance at least 2 AND R_AB at least
+        // 0.30; unreliable labels need tritone-level roughness). Roughness exists only over a
+        // concrete tease window, so the per-plan mask in TeaseMaskResolver is the exact gate;
+        // a label-only pre-filter rejected consonant pairs whose Camelot labels were distant,
+        // missing, or under the confidence floor that native margin-scaled confidences rarely
+        // reach. The offer therefore carries tempo/percussive evidence only, like
+        // PHRASE_LOOP_CARRY below, and generation refuses any placement the mask calls a clash.
         return buildList {
-            if (compatible && gap <= MarriedTiming.TIGHT_GAP) add(CraftBlend(CraftMove.CROSSING_FILTERS, 4, 4))
+            if (gap <= MarriedTiming.TIGHT_GAP) add(CraftBlend(CraftMove.CROSSING_FILTERS, 4, 4))
             if (a.loops.isEmpty()) {
                 hook?.hit("out-loops-empty")
                 return@buildList
             }
             // The hook offer as one stepwise evaluation in its original conjunct order (negated
             // comparisons, so a NaN gap/percussive rejects exactly as the original predicate did).
+            // No incoming-percussive floor belongs here: the Stage 4 HOOK_BUILD_DROP gates are
+            // tempo, KEY_MATCH, the verified DROP, a positive build, the A-side loop and pacing.
+            // B-side salience is already enforced per landing anchor (loud, groove-or-voice
+            // carried bars), and the pair floor above rejects only non-rhythmic pairings.
             val hookRejection = when {
-                !compatible -> "keys"
                 !(gap <= MarriedTiming.TIGHT_GAP) -> "tight-gap"
-                !(b.percussive >= .45f) -> "in-percussive"
                 else -> null
             }
             if (hookRejection == null) {

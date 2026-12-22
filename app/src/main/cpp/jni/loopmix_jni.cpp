@@ -592,6 +592,18 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetBassSwapHz(
   if (handle != 0) From(handle)->setBassSwapHz(hz);
 }
 
+JNIEXPORT void JNICALL
+Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetFlangerFeedbackCap(
+    JNIEnv*, jclass, jlong handle, jfloat cap) {
+  if (handle != 0) From(handle)->setFlangerFeedbackCap(cap);
+}
+
+JNIEXPORT void JNICALL
+Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetStemGainFloor(
+    JNIEnv*, jclass, jlong handle, jint index, jfloat floor) {
+  if (handle != 0) From(handle)->setStemGainFloor(index, floor);
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc108Rack(
     JNIEnv*, jclass, jlong handle, jdouble beatSec, jfloat vocalUnmaskAmount,

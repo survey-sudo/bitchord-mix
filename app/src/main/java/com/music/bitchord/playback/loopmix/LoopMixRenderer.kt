@@ -274,6 +274,7 @@ class LoopMixRenderer internal constructor(
                 if (!bassSwapHzOverridden) {
                     nativeSetBassSwapHz(handle, AudioOutputStatus.mixTransducerTrim().bassSwapHz)
                 }
+                nativeSetFlangerFeedbackCap(handle, AudioOutputStatus.mixTransducerTrim().flangerFeedbackCap)
                 nativePrepare(handle)
             }
         }
@@ -562,6 +563,18 @@ class LoopMixRenderer internal constructor(
         if (readout == null) nativeSetBassSwapHz(handle, hz)
     }
 
+    /** Batch 10C: Deck-A flanger feedback cap for the output route (0.65 legacy BT, else 0.72). */
+    @PrepThread
+    fun setFlangerFeedbackCap(cap: Float) = withHandle { handle ->
+        if (readout == null) nativeSetFlangerFeedbackCap(handle, cap)
+    }
+
+    /** Batch 8C: STEM_CAPPED surgical floor for one deck's stem gains (0 = certified). */
+    @PrepThread
+    fun setStemGainFloor(index: Int, floor: Float) = withHandle { handle ->
+        if (readout == null) nativeSetStemGainFloor(handle, index, floor)
+    }
+
     @PrepThread
     fun setVc108Rack(rack: Vc108RackConfig): Boolean = withHandle(false) { handle ->
         synchronized(captureSetupLock) {
@@ -591,6 +604,7 @@ class LoopMixRenderer internal constructor(
             if (!bassSwapHzOverridden) {
                 nativeSetBassSwapHz(handle, AudioOutputStatus.mixTransducerTrim().bassSwapHz)
             }
+            nativeSetFlangerFeedbackCap(handle, AudioOutputStatus.mixTransducerTrim().flangerFeedbackCap)
             if (!nativeSetVc108Rack(handle, rack.beatSec, rack.vocalUnmaskAmount, rack.truePeakLimiter,
                     rack.vocalReleaseEndFrame ?: -1L, rack.unified, rack.deckBAutoTrimDb,
                     rack.postHandoverTrimGlideSec, rack.handoverFrame ?: -1L,
@@ -1038,6 +1052,8 @@ class LoopMixRenderer internal constructor(
         }
 
         @JvmStatic private external fun nativeSetBassSwapHz(handle: Long, hz: Float)
+        @JvmStatic private external fun nativeSetFlangerFeedbackCap(handle: Long, cap: Float)
+        @JvmStatic private external fun nativeSetStemGainFloor(handle: Long, index: Int, floor: Float)
         @JvmStatic private external fun nativeSetVc108Rack(
             handle: Long, beatSec: Double, vocalUnmaskAmount: Float, truePeakLimiter: Boolean, vocalReleaseEndFrame: Long,
             unified: Boolean, deckBAutoTrimDb: Float, postHandoverTrimGlideSec: Double, handoverFrame: Long,

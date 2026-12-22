@@ -465,8 +465,10 @@ void Flanger::applyLane(float inL, float inR, float wetLane, float feedbackLane,
   if (!enabled || !extended || left.empty() || !(sampleRate > 0)) return;
   const int size = int(left.size());
   const float wetTarget = std::isfinite(wetLane) ? std::clamp(wetLane, 0.f, kFlangerMaxWet) : 0.f;
+  const float cap = std::isfinite(feedbackCap)
+      ? std::clamp(feedbackCap, 0.f, kFlangerMaxFeedback) : kFlangerMaxFeedback;
   const float feedbackTarget = std::isfinite(feedbackLane)
-      ? std::clamp(feedbackLane, -kFlangerMaxFeedback, kFlangerMaxFeedback) : 0.f;
+      ? std::clamp(feedbackLane, -cap, cap) : 0.f;
   const double periodTarget = std::isfinite(periodSec)
       ? std::clamp(periodSec, kFlangerMinPeriodSec, kFlangerMaxPeriodSec) : 4.0;
   const float smoothA = float(1.0 - std::exp(-1.0 / (0.004 * sampleRate)));
@@ -1005,6 +1007,27 @@ void Renderer::setBassSwapHz(float hz) {
   if (hz < 80.f || hz > 400.f) return;
   bassSwapHz_ = hz;
   bassSwapHzSet_ = true;
+}
+
+void Renderer::setFlangerFeedbackCap(float cap) {
+  const float c = std::isfinite(cap) ? std::clamp(cap, 0.f, kFlangerMaxFeedback) : kFlangerMaxFeedback;
+  for (auto& deck : decks_) deck.flanger.feedbackCap = c;
+}
+
+float Renderer::flangerFeedbackCap(int index) const {
+  if (index < 0 || index > 1) return kFlangerMaxFeedback;
+  return decks_[index].flanger.feedbackCap;
+}
+
+void Renderer::setStemGainFloor(int index, float floor) {
+  if (index < 0 || index > 1) return;
+  decks_[index].v2.stemGainFloor =
+      std::isfinite(floor) ? std::clamp(floor, 0.f, 1.f) : 0.f;
+}
+
+float Renderer::stemGainFloor(int index) const {
+  if (index < 0 || index > 1) return 0.f;
+  return decks_[index].v2.stemGainFloor;
 }
 
 bool Renderer::clubConfigured() const {
@@ -2576,7 +2599,7 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
       vc108::Stereo voice;
       if ((probeActive_ || rack_) && n >= silentFrames && v2s.stemsOn && v2s.stemHas[0]) {
         voice = deck.stemGuide(0, guidePosition, deckSeam, tMix);
-        const float stemGain = v2s.stemGain[0].empty() ? 1.f : std::clamp(v2s.stemGain[0].at(tMix), 0.f, 4.f);
+        const float stemGain = v2s.stemGain[0].empty() ? 1.f : std::clamp(v2s.stemGain[0].at(tMix), v2s.stemGainFloor, 4.f);
         voice = voice * stemGain;
       }
       if (rack_ && phaseNudge_[index].maxSamples > 0) {
@@ -2978,6 +3001,8 @@ void Renderer::sampleDeckVarispeed(Deck& deck, double unwrapped, int seam, doubl
       float x = deck.v2.stemGain[k].empty() ? 1.f : deck.v2.stemGain[k].at(mixSec);
       if (!(x > 0.f)) x = 0.f;
       if (x > 4.f) x = 4.f;
+      // Batch 8C STEM_CAPPED: V/D/B surgical attenuation stops at the floor.
+      if (k < 3 && x < deck.v2.stemGainFloor) x = deck.v2.stemGainFloor;
       g[k] = x;
     }
   }
@@ -3067,12 +3092,28 @@ bool Renderer::setDeckStem(int index, int kind, const float* left, const float* 
   v.stemScale[kind] = peak / 32767.f;
   if (peak > 1e-9f) {
     const float inverse = 1.f / v.stemScale[kind];
+    // Batch 8C: deterministic 1-LSB TPDF dither (u1 - u2, splitmix64) before
+    // rounding, decorrelating low-level quantisation error from the signal.
+    // Seeded per (kind, channel) so the same stems always quantise identically.
+    auto nextUniform = [](uint64_t& state) {
+      state += 0x9E3779B97F4A7C15ULL;
+      uint64_t z = state;
+      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+      z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+      z ^= z >> 31;
+      return float(z >> 40) * (1.f / 16777216.f);
+    };
+    uint64_t seedL = 0xB17C0DE5ULL + uint64_t(kind) * 131ULL;
+    uint64_t seedR = seedL + 17ULL;
+    auto quantize = [&](float value, uint64_t& seed) {
+      if (!std::isfinite(value)) return int16_t(0);
+      const float dithered = std::clamp(value * inverse, -32767.f, 32767.f) +
+          (nextUniform(seed) - nextUniform(seed));
+      return int16_t(std::lround(std::clamp(dithered, -32767.f, 32767.f)));
+    };
     for (int frame = 0; frame < frames; ++frame) {
-      auto quantize = [inverse](float value) {
-        return std::isfinite(value) ? int16_t(std::lround(std::clamp(value * inverse, -32767.f, 32767.f))) : int16_t(0);
-      };
-      v.stemQL[kind][frame] = quantize(left[frame]);
-      v.stemQR[kind][frame] = quantize(right[frame]);
+      v.stemQL[kind][frame] = quantize(left[frame], seedL);
+      v.stemQR[kind][frame] = quantize(right[frame], seedR);
     }
   }
   v.stemHas[kind] = true;

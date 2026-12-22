@@ -334,11 +334,18 @@ class DjmixServices(
 
     /** Six mix-shape weights derived on demand from this profile's stored production rows. */
     fun plannerTasteShape(): List<Double>? {
-        val profile = synchronized(tasteModel) { contextProfile.takeIf { canLearn() } } ?: return null
-        val now = feedbackClock()
-        val rows = runCatching { persistence.contextRows(profile, now) }.getOrNull() ?: return null
-        if (!synchronized(tasteModel) { contextProfile == profile && canLearn() }) return null
-        return TasteShape.weights(rows, profile, now)
+        val profile = synchronized(tasteModel) { contextProfile.takeIf { canLearn() } }
+        val learned = if (profile == null) {
+            null
+        } else {
+            val now = feedbackClock()
+            val rows = runCatching { persistence.contextRows(profile, now) }.getOrNull()
+            if (rows == null) null
+            else if (!synchronized(tasteModel) { contextProfile == profile && canLearn() }) null
+            else TasteShape.onlineWeights(rows, profile, now)
+        }
+        val nudge = synchronized(tasteModel) { tasteModel.rankingNudgeShape() }
+        return RankingNudgeShape.combined(learned, nudge)
     }
 
     fun currentTasteEpoch(): Long = synchronized(tasteModel) { epoch }
@@ -352,6 +359,18 @@ class DjmixServices(
     /** Convenience signal path for non-executor consumers; persistence remains asynchronous. */
     fun recordTasteSignal(signal: TasteSignal, recipeId: String, genreClass: String? = null): Boolean = synchronized(tasteModel) {
         false // Context feedback requires an exact frozen identity; recipe-only signals cannot teach.
+    }
+
+    /**
+     * Subtle post-firewall ranking nudges from the EngineMixReceipt sheet. Stored through the
+     * existing bounded [TasteModel] signal path (no core model edits) and exposed only through
+     * [plannerTasteShape]; legality, recipe selection and ForbiddenFxGuard are untouched.
+     */
+    fun recordRankingNudge(nudge: com.music.bitchord.playback.smart.AutomixRankingNudge): Boolean = synchronized(tasteModel) {
+        if (closed || !tasteModel.learningEnabled || !effectivePolicy()) return false
+        val before = tasteModel.rankingNudgeStrength(nudge)
+        tasteModel.applyRankingNudge(nudge)
+        tasteModel.rankingNudgeStrength(nudge) > before
     }
 
     /** Invalidates queued writes immediately; success means BOTH SQLite and the live model reset. */
@@ -865,9 +884,13 @@ class DjmixServices(
             TasteSignal.ExplicitThumbsUp -> row.outcome.copy(explicit = 1)
             TasteSignal.ExplicitThumbsDown -> row.outcome.copy(explicit = -1)
             TasteSignal.PostMixPlayedThrough -> row.outcome.copy(playedThroughAtMs = row.outcome.playedThroughAtMs ?: command.atMs)
+            TasteSignal.RemixRejected -> row.outcome.copy(remixRejectedAtMs = row.outcome.remixRejectedAtMs ?: command.atMs)
             else -> return // no passive rewards
         }
         check(persistence.putContext(row.copy(outcome = outcome)))
+        // §4.2 live θ mirrors the attributed reward; the durable rows above remain
+        // the planner's source of truth (onlineWeights folds the same history).
+        synchronized(tasteModel) { tasteModel.applyTransitionReward(outcome.value, row.mixFeatures, command.atMs) }
     }
 
     private fun reportFailure(message: String, error: Throwable?) {

@@ -28,7 +28,10 @@ import com.music.bitchord.playback.smart.HandoffStatus
 import com.music.bitchord.playback.smart.qualifyMusicalHandoff
 // AUTOMIX-V2(E): choreographer + stems/structure inputs.
 import com.music.bitchord.playback.smart.SongMap
+import com.music.bitchord.playback.djmix.StemWindowPlanner
+import com.music.bitchord.playback.smart.StemMath
 import com.music.bitchord.playback.smart.StemSet
+import com.music.bitchord.playback.smart.StemTier
 import com.music.bitchord.playback.smart.choreo.AutomixV2Choreo
 import com.music.bitchord.playback.smart.choreo.ChoreoCaps
 import com.music.bitchord.playback.smart.choreo.ChoreoRendererBridge
@@ -333,6 +336,30 @@ class LoopMixSession private constructor(
          * phrase present and audible.
          */
         const val STEM_DUCK_FLOOR = LoopMixDuck.MIN_FLOOR
+
+        /**
+         * Batch 8C: installs the STEM_CAPPED -6 dB surgical floor per deck (0 when
+         * STEM_CERTIFIED) and logs both tiers beside their residual ratios. REJECTED
+         * decks never reach here with stems attached (ERB fallback owns them); the
+         * floor is still cleared so a reused renderer cannot inherit a stale cap.
+         */
+        internal fun applyStemTierFloors(renderer: LoopMixRenderer, outStems: StemSet?, inStems: StemSet?) {
+            val outTier = StemWindowPlanner.stemTierFor(outStems)
+            val inTier = StemWindowPlanner.stemTierFor(inStems)
+            renderer.setStemGainFloor(
+                LoopMixRenderer.OUT,
+                if (outTier == StemTier.STEM_CAPPED) StemMath.STEM_CAPPED_GAIN_FLOOR else 0f,
+            )
+            renderer.setStemGainFloor(
+                LoopMixRenderer.IN,
+                if (inTier == StemTier.STEM_CAPPED) StemMath.STEM_CAPPED_GAIN_FLOOR else 0f,
+            )
+            Log.w(
+                TAG,
+                "stem_tier out=$outTier residual=${outStems?.residualRatio} " +
+                    "in=$inTier residual=${inStems?.residualRatio}",
+            )
+        }
 
         /** Two-thread daemon pool for parallel OUT+IN region decode (vc73). */
         private val DECODE_EXECUTOR: java.util.concurrent.ExecutorService =
@@ -972,6 +999,7 @@ class LoopMixSession private constructor(
                         return refuse("canonical_guard_${guarded.message}")
                 }
                 ChoreoRendererBridge.apply(renderer, canonical.script, canonicalCaps, v2OutStems, v2InStems)
+                applyStemTierFloors(renderer, preparedOutStems, preparedInStems)
             } else {
             val nativeEchoOut = contractEcho || (effectivePlan.echoTail && effectivePlan.rung == "Echo" && script == null)
             val contractM6 = handoff != null && script?.choice?.template == MixTemplate.M6
@@ -1266,6 +1294,7 @@ class LoopMixSession private constructor(
             if (v2Final != null && v2Prep != null) {
                 val applyCaps = if (useNoStemVariant) v2Prep.caps and ChoreoCaps.STEMS.inv() else v2Prep.caps
                 ChoreoRendererBridge.apply(renderer, v2Final, applyCaps, v2OutStems, v2InStems)
+                applyStemTierFloors(renderer, preparedOutStems, preparedInStems)
             }
             }
             renderer.setHighQuality(canonical?.geometry?.highQuality ?: highQuality)

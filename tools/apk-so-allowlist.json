@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "comment": "Checked-in immutable .so allowlist for tools/audit-apk.sh (Master Plan 3.3). base_apk ships 100% CPU-only ORT 1.31.0 with exact byte+SHA-256 pins and a zero-QNN/NNAPI/SNPE/HTA/DSP ban. npu_qnn_feature_split permits only the listed Qualcomm QNN libraries, each fail-closed on an exact SHA-256 pin: a null/unset/placeholder pin or any unlisted .so hard-fails the audit. Fill the split pins from the published com.qualcomm.qti:qnn-runtime / onnxruntime-android-qnn artifacts before shipping a split; never wildcard an unpinned QNN .so.",
+  "profiles": {
+    "base_apk": {
+      "min_elf_load_align": 16384,
+      "pinned_libs": [
+        {
+          "path": "lib/arm64-v8a/libonnxruntime.so",
+          "bytes": 34208672,
+          "sha256": "fcec92f4ef56964a2ba312cfcadbdbe03070a3165069712a41b4ce7115efa61f"
+        },
+        {
+          "path": "lib/arm64-v8a/libonnxruntime4j_jni.so",
+          "bytes": 92064,
+          "sha256": "8aaa915aef02d237b45a5d13a6745e95eed7713a957a4ebc88242aacaafbfc2c"
+        }
+      ],
+      "forbidden_regex": "lib(qnn|neuralnetworks|onnxruntime_providers_qnn|snpe|hta|cdsprpc|adsprpc|dsp)[^/]*\\.so$"
+    },
+    "npu_qnn_feature_split": {
+      "min_elf_load_align": 16384,
+      "allowed_libs": [
+        { "path": "lib/arm64-v8a/libonnxruntime_providers_qnn.so", "bytes": null, "sha256": null },
+        { "path": "lib/arm64-v8a/libQnnHtp.so", "bytes": null, "sha256": null },
+        { "path": "lib/arm64-v8a/libQnnGpu.so", "bytes": null, "sha256": null },
+        { "path": "lib/arm64-v8a/libQnnSystem.so", "bytes": null, "sha256": null },
+        { "path": "lib/arm64-v8a/libQnnHtpV73Stub.so", "bytes": null, "sha256": null },
+        { "path": "lib/arm64-v8a/libQnnHtpV73Skel.so", "bytes": null, "sha256": null },
+        { "path": "lib/arm64-v8a/libQnnHtpV75Stub.so", "bytes": null, "sha256": null },
+        { "path": "lib/arm64-v8a/libQnnHtpV75Skel.so", "bytes": null, "sha256": null },
+        { "path": "lib/arm64-v8a/libQnnHtpV79Stub.so", "bytes": null, "sha256": null },
+        { "path": "lib/arm64-v8a/libQnnHtpV79Skel.so", "bytes": null, "sha256": null },
+        { "path": "lib/arm64-v8a/libQnnHtpV81Stub.so", "bytes": null, "sha256": null },
+        { "path": "lib/arm64-v8a/libQnnHtpV81Skel.so", "bytes": null, "sha256": null }
+      ],
+      "forbidden_regex": "lib(snpe|hta|neuralnetworks|cdsprpc|adsprpc)[^/]*\\.so$"
+    }
+  }
+}

@@ -63,6 +63,33 @@ class HookDropTraceTest {
         assertTrue(detail.contains("dropBest=0.85"), detail)
     }
 
+    @Test fun lowConfidenceKeysStillGenerateHookOnVerifiedDrop() {
+        // Native key confidence is a margin-scaled score that rarely reaches the old label
+        // floor; spec KEY_MATCH also passes on low overlap roughness, so unreliable labels
+        // must not veto an otherwise verified drop/loop pair at the offer stage.
+        val out = hookOut(features()).copy(keyCamelot = "8A", keyConfidence = 0f)
+        val incoming = hookIn(features()).copy(keyCamelot = "3A", keyConfidence = 0f)
+        val (plans, detail) = generated(out, incoming)
+        assertTrue(plans.any { it.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP }, detail)
+        assertTrue(detail.contains("stage=generated"), detail)
+        assertTrue(!detail.contains("hits=keys"), detail)
+    }
+
+    @Test fun distantReliableKeysWithRoughOverlapAreMasked() {
+        // The generation mask remains the exact KEY_CLASH gate: reliable labels at wheel
+        // distance 5 over a minor-second chroma clash refuse the hook by name.
+        fun oneHot(pitch: Int, beats: Int) = List(beats) {
+            List(12) { if (it == pitch) 1f else 0f }
+        }
+        val outTrack = hookOut(features())
+        val inTrack = hookIn(features()).copy(keyCamelot = "3A", keyConfidence = .9f,
+            perBeatChroma = oneHot(1, hookIn(features()).beatsMs.size))
+        val out = outTrack.copy(perBeatChroma = oneHot(0, outTrack.beatsMs.size))
+        val (plans, detail) = generated(out, inTrack)
+        assertNoHook(plans, detail)
+        assertTrue(detail.contains("mask-key"), detail)
+    }
+
     @Test fun missingCraftOnEitherSideIsNamed() {
         val (inPlans, inDetail) = generated(hookOut(features()), track("b", 100.0))
         assertNoHook(inPlans, inDetail)

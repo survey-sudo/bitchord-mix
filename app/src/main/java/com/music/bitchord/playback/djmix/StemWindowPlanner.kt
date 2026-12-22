@@ -24,7 +24,9 @@ import com.music.bitchord.playback.smart.SongMap
 import com.music.bitchord.playback.smart.StemKind
 import com.music.bitchord.playback.smart.StemMath
 import com.music.bitchord.playback.smart.StemSet
+import com.music.bitchord.playback.smart.StemTier
 import com.music.bitchord.playback.smart.shouldFallbackToErbUnmasker
+import com.music.bitchord.playback.smart.stemTier
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.choreo.AutomixV2Choreo
 import com.music.bitchord.playback.smart.choreo.ChoreoCaps
@@ -1674,6 +1676,14 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         /** 8C: true when these stems are too degraded/low-confidence to play and should use ERB. */
         internal fun shouldFallbackStemsToErbUnmasker(stems: StemSet?): Boolean =
             stems != null && stems.shouldFallbackToErbUnmasker()
+
+        /**
+         * Batch 8C: surgical-authority tier for [stems] (null -> REJECTED: nothing to play).
+         * CAPPED decks keep stems with the -6 dB attenuation floor set by the session;
+         * REJECTED decks take the existing ERB-unmasker fallback above.
+         */
+        internal fun stemTierFor(stems: StemSet?): StemTier =
+            stems?.stemTier() ?: StemTier.STEM_RESIDUAL_REJECTED
 
         /**
          * 8C: fixed 20 s stem window centred on [centerSec], clamped inside the decoded region

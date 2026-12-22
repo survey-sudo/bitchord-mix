@@ -279,6 +279,157 @@ void engineToggleIsClickFree() {
   std::printf("ContinuousEngine HPF release returns to bit-exact dry (%d frames)\n", compared);
 }
 
+double busTrimResponse(float hz, bool antiPhase, int which) {
+  // which: 0 mono-bass only, 1 presence only, 2 presence+dip, 3 shelf only.
+  TransducerBusTrim trim;
+  trim.prepare(kRate);
+  if (which == 0) trim.setMonoBass(true);
+  if (which == 1) trim.setPresenceDb(1.5f);
+  if (which == 2) { trim.setPresenceDb(1.5f); trim.setMidDipDb(-1.5f); }
+  if (which == 3) trim.setHighShelfDb(-1.5f);
+  double inputEnergy = 0, outputEnergy = 0;
+  for (int frame = 0; frame < 3 * kRate; ++frame) {
+    const float signal = sine(frame, hz, kRate, .2f);
+    const Stereo out = trim.process({signal, antiPhase ? -signal : signal});
+    if (frame >= 2 * kRate) {
+      inputEnergy += 2 * signal * signal;
+      outputEnergy += out.left * out.left + out.right * out.right;
+    }
+  }
+  return db(std::sqrt(outputEnergy / inputEnergy));
+}
+
+void busTrimBypassIsBitExact() {
+  TransducerBusTrim trim;
+  trim.prepare(kRate);
+  uint32_t rng = 0x2468ace0u;
+  for (int i = 0; i < 4096; ++i) {
+    rng = rng * 1664525u + 1013904223u;
+    const float left = float(int32_t(rng)) / 2147483648.f;
+    rng = rng * 1664525u + 1013904223u;
+    const float right = float(int32_t(rng)) / 2147483648.f;
+    const Stereo out = trim.process({left, right});
+    assert(sameBits(out.left, left) && sameBits(out.right, right));
+    assert(trim.idle());
+  }
+  // Explicit zeros and non-finite amounts keep the bit-exact bypass.
+  trim.setMonoBass(false);
+  trim.setPresenceDb(0.f);
+  trim.setMidDipDb(std::numeric_limits<float>::quiet_NaN());
+  trim.setHighShelfDb(-0.f);
+  const Stereo impulse{.75f, -.25f};
+  const Stereo out = trim.process(impulse);
+  assert(sameBits(out.left, impulse.left) && sameBits(out.right, impulse.right));
+  std::printf("TransducerBusTrim bypass is bit-exact\n");
+}
+
+void busTrimMonoBassResponse() {
+  const double antiLow = busTrimResponse(100.f, true, 0);
+  const double inLow = busTrimResponse(100.f, false, 0);
+  const double antiHigh = busTrimResponse(1000.f, true, 0);
+  std::printf("Mono-bass: anti-phase 100 Hz %.2f dB, in-phase 100 Hz %.2f dB, anti-phase 1 kHz %.2f dB\n",
+              antiLow, inLow, antiHigh);
+  assert(antiLow < -20.0);          // <300 Hz is summed to mono: anti-phase cancels
+  assert(std::abs(inLow) <= 1.0);   // in-phase low band rides the LR sum at ~unity
+  assert(std::abs(antiHigh) <= 1.5); // >=300 Hz stereo untouched
+}
+
+void busTrimPresenceAndDipComposition() {
+  const double presenceOnly = busTrimResponse(2500.f, false, 1);
+  const double bothAtPresence = busTrimResponse(2500.f, false, 2);
+  const double bothAtMid = busTrimResponse(1100.f, false, 2);
+  const double bothAt500 = busTrimResponse(500.f, false, 2);
+  const double bothAt2000 = busTrimResponse(2000.f, false, 2);
+  std::printf("Presence+dip: 500 Hz %.2f dB, 1100 Hz %.2f dB, 2000 Hz %.2f dB, 2500 Hz (both) %.2f dB (presence only %.2f dB)\n",
+              bothAt500, bothAtMid, bothAt2000, bothAtPresence, presenceOnly);
+  assert(presenceOnly > 0.9 && presenceOnly < 2.1);
+  // Composition contract: the 1.1 kHz dip must not erase the 2.5 kHz lift.
+  assert(bothAtPresence > 0.7 && bothAtPresence < 1.9);
+  assert(bothAtMid < -0.8 && bothAtMid > -2.0);
+  assert(bothAt500 < -0.4);
+  // 2000 Hz sits between the dip centre (1.1 kHz) and presence centre (2.5 kHz):
+  // measured net +0.41 dB (presence skirt minus dip tail) is the intended blend.
+  assert(bothAt2000 < 0.6);
+}
+
+void busTrimShelfResponse() {
+  const double air = busTrimResponse(18000.f, false, 3);
+  const double mid = busTrimResponse(1000.f, false, 3);
+  std::printf("BT high shelf: 18 kHz %.2f dB, 1 kHz %.3f dB\n", air, mid);
+  assert(air < -0.9 && air > -2.2);
+  assert(std::abs(mid) <= 0.3);
+}
+
+void engineBusTrimGating() {
+  constexpr int frames = 8192;
+  const auto tape = sineTape(100.f, frames, .2f);  // anti-phase stereo (rightSign -1)
+  ContinuousEngine untouched(kRate);
+  const EngineRun a = runEngine(untouched, tape, frames);
+  ContinuousEngine explicitOff(kRate);
+  explicitOff.setTransducerBusTrim(false, 0.f, 0.f, 0.f);
+  const EngineRun b = runEngine(explicitOff, tape, frames);
+  for (size_t i = 0; i < a.out.size(); ++i) {
+    assert(sameBits(a.out[i], b.out[i]));
+    assert(sameBits(a.pre[i], b.pre[i]));
+  }
+  // Presence/dip/shelf are overlap-gated: solo playback stays bit-exact even when set.
+  ContinuousEngine soloGated(kRate);
+  soloGated.setTransducerBusTrim(false, 1.5f, -1.5f, -1.5f);
+  const EngineRun c = runEngine(soloGated, tape, frames);
+  for (size_t i = 0; i < a.out.size(); ++i) {
+    assert(sameBits(a.out[i], c.out[i]));
+    assert(sameBits(a.pre[i], c.pre[i]));
+  }
+  // Mono-bass is a bus trim (not overlap-gated): anti-phase 100 Hz cancels on speaker.
+  ContinuousEngine mono(kRate);
+  mono.setTransducerBusTrim(true, 0.f, 0.f, 0.f);
+  const EngineRun m = runEngine(mono, tape, frames);
+  double dryEnergy = 0, outEnergy = 0;
+  for (int i = kRate / 2; i < frames; ++i) {
+    dryEnergy += a.out[static_cast<size_t>(i) * 2] * a.out[static_cast<size_t>(i) * 2];
+    outEnergy += m.out[static_cast<size_t>(i) * 2] * m.out[static_cast<size_t>(i) * 2];
+  }
+  const double monoDb = db(std::sqrt(outEnergy / dryEnergy));
+  std::printf("ContinuousEngine mono-bass anti-phase 100 Hz: %.2f dB vs dry\n", monoDb);
+  assert(monoDb < -20.0);
+  std::printf("ContinuousEngine bus-trim gating passed (solo bit-exact, mono-bass live)\n");
+}
+
+void flangerCapAndStemFloorClamps() {
+  lm::Renderer renderer(kRate);
+  assert(std::abs(renderer.flangerFeedbackCap(0) - 0.72f) < 1e-6f);
+  renderer.setFlangerFeedbackCap(0.65f);
+  assert(std::abs(renderer.flangerFeedbackCap(0) - 0.65f) < 1e-6f);
+  assert(std::abs(renderer.flangerFeedbackCap(1) - 0.65f) < 1e-6f);
+  renderer.setFlangerFeedbackCap(0.9f);
+  assert(std::abs(renderer.flangerFeedbackCap(0) - 0.72f) < 1e-6f);
+  renderer.setFlangerFeedbackCap(std::numeric_limits<float>::quiet_NaN());
+  assert(std::abs(renderer.flangerFeedbackCap(0) - 0.72f) < 1e-6f);
+
+  lm::Flanger flanger;
+  flanger.setupLane(kRate);
+  flanger.feedbackCap = 0.65f;
+  float wetL = 0, wetR = 0;
+  for (int i = 0; i < 256; ++i) {
+    flanger.applyLane(.1f, .1f, .5f, .72f, 4.0, wetL, wetR, float(kRate));
+  }
+  std::printf("Flanger lane feedback with 0.65 cap: smoothed %.4f (requested 0.72)\n",
+              double(flanger.smoothedFeedback));
+  assert(flanger.smoothedFeedback <= 0.65f + 1e-4f);
+
+  assert(renderer.stemGainFloor(0) == 0.f);
+  renderer.setStemGainFloor(0, 0.5011872f);
+  assert(std::abs(renderer.stemGainFloor(0) - 0.5011872f) < 1e-6f);
+  assert(renderer.stemGainFloor(1) == 0.f);
+  renderer.setStemGainFloor(0, 2.f);
+  assert(renderer.stemGainFloor(0) == 1.f);
+  renderer.setStemGainFloor(0, std::numeric_limits<float>::quiet_NaN());
+  assert(renderer.stemGainFloor(0) == 0.f);
+  renderer.setStemGainFloor(7, 0.5f);  // ignored, no crash
+  assert(renderer.stemGainFloor(7) == 0.f);
+  std::printf("Flanger cap and stem-gain floor clamps passed\n");
+}
+
 void rackBassSwapValidation() {
   lm::Vc108RackSettings config;
   config.unified = true;
@@ -314,6 +465,12 @@ int main() {
   engineDefaultIsBitExact();
   engineHighPass160();
   engineToggleIsClickFree();
+  busTrimBypassIsBitExact();
+  busTrimMonoBassResponse();
+  busTrimPresenceAndDipComposition();
+  busTrimShelfResponse();
+  engineBusTrimGating();
+  flangerCapAndStemFloorClamps();
   rackBassSwapValidation();
   std::puts("transducer trim test passed");
   return 0;

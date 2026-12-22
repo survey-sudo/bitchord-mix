@@ -749,8 +749,28 @@ internal object ClubEnginePlanner {
             val limit = if (looping) 15.0 else MARRIED_MAX_JITTER_MS
             fun SongPulse.At.usable(requirePeak: Boolean = true) =
                 evidence == SongPulse.Evidence.HELD && jitterMs <= limit && (!requirePeak || peakJitterMs <= limit)
-            val flooredHooks = if (looping) hooks.filter {
-                it.startMs >= maxOf(exitFloor, routineFloor, landingFloor) && it.endMs <= context.outEnd
+            val flooredHooks = if (looping) {
+                if (isHook) {
+                    // HOOK_BUILD_DROP only: the hard window is the spec take-off window
+                    // CraftAnchors.outgoing enforces for unlooped anchors (strike bar at or
+                    // after 55% of A's bars, 50% on long songs; a loop's strike bar is its
+                    // start plus the tease it repeats through). The landing/routine floors
+                    // stay soft preferences below, exactly as the unlooped chain treats them,
+                    // instead of silently discarding every earlier hook.
+                    val share = if (out.durationMs > 300_000L) .50 else .55
+                    val hard = hooks.filter {
+                        it.startMs >= exitFloor && it.endMs <= context.outEnd &&
+                            it.startBar + tease >= share * (out.craft?.bars ?: 0)
+                    }
+                    hard.filter { it.startMs >= landingFloor }.ifEmpty { hard }
+                        .let { preferred -> preferred.filter { it.startMs >= routineFloor }.ifEmpty { preferred } }
+                } else {
+                    // PHRASE_LOOP_CARRY keeps the hard exit/routine/landing take-off floor:
+                    // it carries A's phrase under B's tease and never had a selection bug.
+                    hooks.filter {
+                        it.startMs >= maxOf(exitFloor, routineFloor, landingFloor) && it.endMs <= context.outEnd
+                    }
+                }
             } else hooks
             val pulsesOut = if (looping) {
                 flooredHooks.mapNotNull { hook ->
@@ -781,9 +801,15 @@ internal object ClubEnginePlanner {
                 if (flooredHooks.isEmpty()) ht?.hit("hooks-below-floor")
                 else if (pulsesOut.isEmpty()) ht?.hit("hooks-pulse")
             }
-            // The tease start keeps today's opening rules: recommended cue, silent intro and decode start.
+            // HOOK_BUILD_DROP only: a build landing's tease legitimately traverses B's quiet
+            // intro into its DROP (the verified DROP with positive build tension), so the
+            // silent-intro end drops for the hook; every other craft move keeps the ordinary
+            // opening floor (silent intro, recommended cue and decode start together).
             val inAnchors = CraftAnchors.incoming(incoming, tease)
-            val inFloored = inAnchors.filter { it.startMs - typical.inLeadMs >= context.baseInFloor }
+            val craftCueFloor = if (isHook)
+                maxOf(incoming.recommendedCueInMs, request.inDecodeRangeMs?.startMs ?: 0L)
+            else context.baseInFloor
+            val inFloored = inAnchors.filter { it.startMs - typical.inLeadMs >= craftCueFloor }
             val pulsesIn = inFloored
                 .filter { CraftPlanner.landing(incoming, it, kind, trace) }
                 .mapNotNull { b ->
@@ -816,15 +842,17 @@ internal object ClubEnginePlanner {
                     val exit = hook?.startMs ?: (pulseA.beatAtMs.roundToLong() - timing.outLeadMs)
                     val cue = pulseB.beatAtMs.roundToLong() - timing.inLeadMs
                     // Under a loud A, B does not start from a mellow intro: it is teased from its groove, as in a blend.
+                    // A hook build is the exception by design: B's quiet build bars are the runway the
+                    // landing gate verified (DROP with positive build tension), muffled under A's loop.
                     val groove = context.candidateGroove
-                    val mellowStart = groove != null && cue < minOf(groove, context.baseInFloor + 4 * context.incomingBar) &&
+                    val mellowStart = !isHook && groove != null && cue < minOf(groove, context.baseInFloor + 4 * context.incomingBar) &&
                         (context.outLocalEnergy(exit) ?: .7) >= .55
                     // Same short-circuit as the combined gate it names: the budget is acquired
                     // only when every placement condition already passed.
                     val pairGate = when {
                         exit < maxOf(exitFloor, structurelessFloor) -> "pair-exit-floor"
                         (hook?.endMs ?: (exit + timing.outSpanMs)) > context.outEnd -> "pair-hook-end"
-                        cue < context.baseInFloor -> "pair-cue-floor"
+                        cue < craftCueFloor -> "pair-cue-floor"
                         mellowStart -> "pair-mellow"
                         cue + timing.inSpanMs + runway > context.inEnd -> "pair-in-runway"
                         else -> null

@@ -74,6 +74,10 @@ JNIEXPORT void JNICALL ENGINE(setLimiterCeiling)(JNIEnv*, jobject, jlong h, jflo
 JNIEXPORT void JNICALL ENGINE(setTransducerHighPassHz)(JNIEnv*, jobject, jlong h, jfloat hz) {
   if (h != 0) stream(h).engine.setTransducerHighPassHz(hz);
 }
+JNIEXPORT void JNICALL ENGINE(setTransducerBusTrim)(JNIEnv*, jobject, jlong h, jboolean monoBass,
+                                                    jfloat presenceDb, jfloat midDipDb, jfloat highShelfDb) {
+  if (h != 0) stream(h).engine.setTransducerBusTrim(monoBass == JNI_TRUE, presenceDb, midDipDb, highShelfDb);
+}
 JNIEXPORT void JNICALL ENGINE(destroy)(JNIEnv*, jobject, jlong h) { delete &stream(h); }
 JNIEXPORT jboolean JNICALL ENGINE(evict)(JNIEnv* env, jobject, jstring path) {
   auto p = text(env, path);

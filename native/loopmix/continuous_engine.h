@@ -9,10 +9,14 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "loopmix/club_dsp_rack.h"
@@ -234,6 +238,46 @@ struct PreparedScript {
   std::shared_ptr<TapeSource> outTape;
   std::shared_ptr<TapeSource> inTape;
   std::unique_ptr<Renderer> renderer;
+
+  // ---- Pre-render ring (worker thread produces, audio thread consumes) ----
+  // The expensive Renderer::render() work (stretch + LR4 + ERB/stems) used to
+  // run synchronously inside OutputRing::produce(), costing ~3-4 ms per
+  // 480-frame callback on Helio G99 during handovers. A dedicated worker now
+  // renders the same sequential 256-frame chunks ahead of the playhead into
+  // this preallocated SPSC ring; the audio thread only memcpy's published
+  // blocks (plus the unchanged limiter/trim chain). Chunk sequence, sizes and
+  // order are identical to the synchronous path, so output stays bit-exact.
+  static constexpr int64_t kPreRenderBlocks = 128;  // 128*256 frames ~= 682 ms @48k
+  struct PreRenderBlock {
+    std::array<float, kRenderChunkFrames * 2> pcm{};
+    std::array<int64_t, kRenderChunkFrames> sourceFrames{};
+    std::array<int64_t, kRenderChunkFrames> incomingFrames{};
+  };
+  std::array<PreRenderBlock, static_cast<size_t>(kPreRenderBlocks)> preBlocks{};
+  // Serializes chunk production between the worker and the audio thread's
+  // empty-ring fallback. Held only for one 256-frame render, never on the
+  // audio fast path (block available -> atomics + memcpy only).
+  std::mutex preRenderMutex;
+  // Producer state (preRenderMutex domain; mirrors published for lock-free reads).
+  int64_t preNextLocal = 0;
+  std::atomic<int64_t> preProducedLocal{0};
+  std::atomic<int64_t> prePublishedBlocks{0};  // release-published by producer
+  std::atomic<int64_t> preConsumedBlocks{0};   // release-published by audio consumer
+  std::atomic<bool> preCancelled{false};
+  std::atomic<int64_t> preLimitLocal{0};  // handoverMixFrame + post-script fade tail
+  // Consumer state (audio thread only, after the arm-time reset).
+  int64_t preReadLocal = 0;
+  // Per-frame position metadata for the primed head, filled at prepare time
+  // (or lazily by the first producer) so the audio thread never reads the
+  // renderer's decks while the worker renders.
+  std::vector<int64_t> primedSource;
+  std::vector<int64_t> primedIncoming;
+  std::atomic<bool> prePrimedMetaDone{false};  // set at prepare time or by first producer
+  // Script metadata computed by the producer before publishing the block(s)
+  // that need it; -1 until known. Release/acquire paired with block publish.
+  std::atomic<int64_t> preFirstInLocal{-1};
+  std::atomic<int64_t> preFirstInSource{0};
+  std::atomic<int64_t> preTerminalOutEnd{-1};
 };
 
 /** The script's moments, read off its own fader and band lanes. */
@@ -264,6 +308,14 @@ class ContinuousEngine {
    * Thread-safe: the render thread picks the value up on its next block.
    */
   void setTransducerHighPassHz(float hz);
+  /**
+   * Live output-bus trims (Batch 10C): mono-bass < 300 Hz (phone speaker),
+   * vocal-presence peaking dB (speaker, overlaps only), mid-overlap dip dB
+   * (speaker, long blends only: a running script of >= 15 s), and legacy-
+   * Bluetooth high-shelf dB (overlaps only). Zero values are bit-exact bypasses.
+   * Thread-safe: picked up on the render thread's next block.
+   */
+  void setTransducerBusTrim(bool monoBass, float presenceDb, float midDipDb, float highShelfDb);
 
   /**
    * Load initial active deck tape (before rendering starts). [token] is the caller's monotonic id of this
@@ -315,6 +367,26 @@ class ContinuousEngine {
   bool renderBlock(float* outInterleaved, int frames, float* preLimiterInterleaved = nullptr,
                    int64_t* sourceFrames = nullptr, int64_t* incomingFrames = nullptr);
 
+  /**
+   * Pre-render worker on/off (default on). Control thread only, before
+   * rendering starts: off restores the fully synchronous render path
+   * (bit-identical output either way; off exists for debugging and for
+   * host tests that want a single-threaded engine).
+   */
+  void setPreRenderEnabled(bool enabled);
+  bool preRenderEnabled() const { return preRenderEnabled_.load(std::memory_order_acquire); }
+  /** Blocks the audio thread had to render itself because the ring was empty. */
+  uint64_t preRenderFallbackBlocks() const { return preFallback_.load(std::memory_order_relaxed); }
+  /** Consume calls that found their block unpublished and had to wait/help. */
+  uint64_t preRenderWaitEvents() const { return preWaits_.load(std::memory_order_relaxed); }
+  /** Blocks zero-filled because production stopped short (must stay 0). */
+  uint64_t preRenderUnderruns() const { return preUnderruns_.load(std::memory_order_relaxed); }
+  void resetPreRenderStats() {
+    preFallback_.store(0, std::memory_order_relaxed);
+    preWaits_.store(0, std::memory_order_relaxed);
+    preUnderruns_.store(0, std::memory_order_relaxed);
+  }
+
   bool popEvent(EngineEvent& event) { return events_.pop(event); }
   /** Any thread: the mix as the render thread last published it (see [LiveMix]). */
   LiveMix liveMix() const;
@@ -343,6 +415,21 @@ class ContinuousEngine {
     int64_t glideStart = 0, glideLen = 0;
   };
   float soloGain(DeckSlot& deck, int64_t engineFrame);
+
+  // ---- Pre-render worker (control + worker threads only; never the audio
+  // thread, except the empty-ring fallback inside producePreRenderBlock) ----
+  void startPreRenderWorker();
+  void stopPreRenderWorker();
+  void preRenderLoop();
+  void attachPreRender(PreparedScript* script);
+  /** Cancel [script]'s production and wait until the worker no longer touches it. */
+  void detachPreRender(PreparedScript* script);
+  void resetPreRender(PreparedScript& script);
+  /** Render one 256-frame block into the ring. False when done/cancelled/full. */
+  bool producePreRenderBlock(PreparedScript& script);
+  /** Audio-thread consume: copy [count] frames at [localFrame] from the ring. */
+  void consumePreRendered(PreparedScript& script, int64_t localFrame, float* dst, int count,
+                          int64_t* sourceFrames, int64_t* incomingFrames);
 
   void emit(EngineEvent ev);
   void release(Resource* resource);
@@ -404,12 +491,28 @@ class ContinuousEngine {
   // Protective phone-speaker high-pass directly ahead of the limiter (bypassed by default).
   std::atomic<float> targetHighPassHz_{0.f};
   vc108::TransducerHighPass transducerHpf_;
+  std::atomic<int> targetMonoBass_{0};
+  std::atomic<float> targetPresenceDb_{0.f}, targetMidDipDb_{0.f}, targetHighShelfDb_{0.f};
+  vc108::TransducerBusTrim busTrim_;
   // Pre-allocated scratch buffers (never allocated on render path).
   std::vector<float> scriptBuf_;
   SpscRing<EngineEvent, 1025> events_;
   std::atomic<uint64_t> lostEvents_{0};
 
   // Complementary gains preserve amplitude for coherent, same-source joins.
+  // Pre-render worker state. preMutex_/preCv_ guard the queue and active
+  // pointer (control + worker threads only); preStop_ is also polled by the
+  // worker's ring-full poll. The thread itself is joined in ~ContinuousEngine
+  // before any member (scripts included) is destroyed.
+  std::atomic<bool> preRenderEnabled_{true};
+  std::atomic<bool> preStop_{false};
+  std::thread preWorker_;
+  std::mutex preMutex_;
+  std::condition_variable preCv_;
+  std::deque<PreparedScript*> preQueue_;
+  PreparedScript* preActive_ = nullptr;
+  std::atomic<uint64_t> preFallback_{0}, preWaits_{0}, preUnderruns_{0};
+
   int joinFadeFrames_ = 480;
   int postScriptFadeRemaining_ = 0;
   int postScriptFadeTotal_ = 0;
