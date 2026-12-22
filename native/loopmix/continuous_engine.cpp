@@ -7,10 +7,16 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__ANDROID__) || defined(__linux__)
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -39,6 +45,41 @@ template<size_t N> void copyText(char (&dst)[N], std::string_view src) {
   const size_t count = std::min(src.size(), N - 1);
   if (count) std::memcpy(dst, src.data(), count);
   dst[count] = 0;
+}
+// Per-frame positions for the primed head plus the script's first-in and
+// terminal metadata, computed with the exact formulas the audio thread used
+// inline. Called at prepare time, or lazily by the first block producer
+// (all producer-side calls hold PreparedScript::preRenderMutex).
+void fillPrimedMeta(PreparedScript& s) {
+  if (s.prePrimedMetaDone.load(std::memory_order_acquire) || !s.renderer) return;
+  const int rate = s.renderer->sampleRate();
+  const auto& outDeck = s.renderer->deck(0);
+  const auto& inDeck = s.renderer->deck(1);
+  const int64_t n = std::max<int64_t>(0, s.primedHeadFrames);
+  s.primedSource.assign(static_cast<size_t>(n), 0);
+  s.primedIncoming.assign(static_cast<size_t>(n), 0);
+  for (int64_t f = 0; f < n; ++f) {
+    s.primedSource[static_cast<size_t>(f)] = int64_t(std::llround(
+        outDeck.trackSecondsAt(outDeck.playbackPosition(static_cast<double>(f)), rate) * rate));
+    s.primedIncoming[static_cast<size_t>(f)] = int64_t(std::llround(
+        inDeck.trackSecondsAt(inDeck.playbackPosition(static_cast<double>(f)), rate) * rate));
+  }
+  if (s.preFirstInLocal.load(std::memory_order_relaxed) < 0) {
+    for (int64_t f = 0; f < n; ++f) {
+      if (inDeck.gain.at(double(f) / rate) * inDeck.level > 1.e-4f) {
+        s.preFirstInSource.store(int64_t(std::llround(inDeck.trackSecondsAt(
+            inDeck.playbackPosition(static_cast<double>(f)), rate) * rate)), std::memory_order_release);
+        s.preFirstInLocal.store(f, std::memory_order_release);
+        break;
+      }
+    }
+  }
+  if (s.preTerminalOutEnd.load(std::memory_order_relaxed) < 0) {
+    s.preTerminalOutEnd.store(int64_t(std::llround(outDeck.trackSecondsAt(
+        outDeck.playbackPosition(static_cast<double>(s.handoverMixFrame)), rate) * rate)),
+        std::memory_order_release);
+  }
+  s.prePrimedMetaDone.store(true, std::memory_order_release);
 }
 }  // namespace
 
@@ -222,6 +263,248 @@ ContinuousEngine::ContinuousEngine(int sampleRate, float ceilingDbtp)
   transducerHpf_.prepare(sampleRate_);
   busTrim_.prepare(sampleRate_);
   scriptBuf_.resize(static_cast<size_t>(kMaxBlockFrames) * 2, 0.f);
+  startPreRenderWorker();
+}
+
+void ContinuousEngine::startPreRenderWorker() {
+  if (preWorker_.joinable()) return;
+  preStop_.store(false, std::memory_order_release);
+  try {
+    preWorker_ = std::thread([this] { preRenderLoop(); });
+  } catch (...) {
+    // No thread available: every script renders synchronously, as before.
+    preRenderEnabled_.store(false, std::memory_order_release);
+  }
+}
+
+void ContinuousEngine::stopPreRenderWorker() {
+  preStop_.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(preMutex_);
+    for (auto* queued : preQueue_) queued->preCancelled.store(true, std::memory_order_release);
+    preQueue_.clear();
+    if (preActive_) preActive_->preCancelled.store(true, std::memory_order_release);
+  }
+  preCv_.notify_all();
+  if (preWorker_.joinable()) preWorker_.join();
+}
+
+void ContinuousEngine::setPreRenderEnabled(bool enabled) {
+  if (preRenderEnabled_.load(std::memory_order_acquire) == enabled) return;
+  if (enabled) {
+    preRenderEnabled_.store(true, std::memory_order_release);
+    startPreRenderWorker();
+  } else {
+    stopPreRenderWorker();
+    preRenderEnabled_.store(false, std::memory_order_release);
+  }
+}
+
+void ContinuousEngine::preRenderLoop() {
+#if defined(__ANDROID__) || defined(__linux__)
+  // Best-effort audio-class priority (off the callback thread). A refusal
+  // (no privilege on this host) just leaves the default priority.
+  const pid_t tid = static_cast<pid_t>(::syscall(SYS_gettid));
+  if (::setpriority(PRIO_PROCESS, tid, -19) != 0) ::setpriority(PRIO_PROCESS, tid, -16);
+  ::prctl(PR_SET_NAME, "AutoMix-prerender", 0, 0, 0);
+#endif
+  std::unique_lock<std::mutex> lock(preMutex_);
+  while (!preStop_.load(std::memory_order_relaxed)) {
+    preCv_.wait(lock, [this] {
+      return preStop_.load(std::memory_order_relaxed) || !preQueue_.empty();
+    });
+    if (preStop_.load(std::memory_order_relaxed)) break;
+    PreparedScript* script = preQueue_.front();
+    preQueue_.pop_front();
+    preActive_ = script;
+    lock.unlock();
+    while (!preStop_.load(std::memory_order_acquire) &&
+           !script->preCancelled.load(std::memory_order_acquire)) {
+      if (script->preProducedLocal.load(std::memory_order_acquire) >=
+          script->preLimitLocal.load(std::memory_order_acquire)) break;
+      if (producePreRenderBlock(*script)) continue;
+      if (script->preCancelled.load(std::memory_order_acquire) ||
+          script->preProducedLocal.load(std::memory_order_acquire) >=
+              script->preLimitLocal.load(std::memory_order_acquire)) break;
+      // Ring full: poll at 1 kHz instead of spinning a core for the whole mix.
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    lock.lock();
+    if (preActive_ == script) preActive_ = nullptr;
+    preCv_.notify_all();
+  }
+}
+
+void ContinuousEngine::attachPreRender(PreparedScript* script) {
+  if (!script || !preRenderEnabled_.load(std::memory_order_acquire)) return;
+  {
+    std::lock_guard<std::mutex> lock(preMutex_);
+    if (preActive_ == script) return;
+    for (const auto* queued : preQueue_) if (queued == script) return;
+    preQueue_.push_back(script);
+  }
+  preCv_.notify_one();
+}
+
+void ContinuousEngine::detachPreRender(PreparedScript* script) {
+  if (!script) return;
+  script->preCancelled.store(true, std::memory_order_release);
+  std::unique_lock<std::mutex> lock(preMutex_);
+  for (auto it = preQueue_.begin(); it != preQueue_.end();) {
+    if (*it == script) it = preQueue_.erase(it);
+    else ++it;
+  }
+  preCv_.wait(lock, [this, script] { return preActive_ != script; });
+}
+
+void ContinuousEngine::resetPreRender(PreparedScript& script) {
+  script.preNextLocal = script.primedHeadFrames;
+  script.preProducedLocal.store(script.primedHeadFrames, std::memory_order_release);
+  script.prePublishedBlocks.store(0, std::memory_order_release);
+  script.preConsumedBlocks.store(0, std::memory_order_release);
+  script.preCancelled.store(false, std::memory_order_release);
+  script.preLimitLocal.store(script.handoverMixFrame + joinFadeFrames_ +
+                               PreparedScript::kRenderChunkFrames,
+                             std::memory_order_release);
+  script.preReadLocal = 0;
+  if (!script.prePrimedMetaDone.load(std::memory_order_acquire)) {
+    script.preFirstInLocal.store(-1, std::memory_order_release);
+    script.preTerminalOutEnd.store(-1, std::memory_order_release);
+  }
+}
+
+bool ContinuousEngine::producePreRenderBlock(PreparedScript& script) {
+  std::lock_guard<std::mutex> lock(script.preRenderMutex);
+  if (script.preCancelled.load(std::memory_order_acquire)) return false;
+  if (script.preNextLocal >= script.preLimitLocal.load(std::memory_order_relaxed)) return false;
+  const int64_t published = script.prePublishedBlocks.load(std::memory_order_relaxed);
+  const int64_t consumed = script.preConsumedBlocks.load(std::memory_order_acquire);
+  if (published - consumed >= PreparedScript::kPreRenderBlocks) return false;  // ring full
+  if (!script.renderer) return false;
+  fillPrimedMeta(script);
+  const int64_t local = script.preNextLocal;
+  auto& slot = script.preBlocks[static_cast<size_t>(published % PreparedScript::kPreRenderBlocks)];
+  // Identical call sequence to the synchronous path: sequential 256-frame
+  // renders starting at primedHeadFrames (see renderFromPreparedScript).
+  script.renderer->render(local, slot.pcm.data(), PreparedScript::kRenderChunkFrames);
+  const int rate = script.renderer->sampleRate();
+  const auto& outDeck = script.renderer->deck(0);
+  const auto& inDeck = script.renderer->deck(1);
+  for (int i = 0; i < PreparedScript::kRenderChunkFrames; ++i) {
+    const double frame = static_cast<double>(local + i);
+    slot.sourceFrames[static_cast<size_t>(i)] = int64_t(std::llround(
+        outDeck.trackSecondsAt(outDeck.playbackPosition(frame), rate) * rate));
+    slot.incomingFrames[static_cast<size_t>(i)] = int64_t(std::llround(
+        inDeck.trackSecondsAt(inDeck.playbackPosition(frame), rate) * rate));
+  }
+  if (script.preFirstInLocal.load(std::memory_order_relaxed) < 0) {
+    for (int i = 0; i < PreparedScript::kRenderChunkFrames; ++i) {
+      const int64_t frame = local + i;
+      if (inDeck.gain.at(double(frame) / rate) * inDeck.level > 1.e-4f) {
+        script.preFirstInSource.store(int64_t(std::llround(inDeck.trackSecondsAt(
+            inDeck.playbackPosition(static_cast<double>(frame)), rate) * rate)),
+            std::memory_order_release);
+        script.preFirstInLocal.store(frame, std::memory_order_release);
+        break;
+      }
+    }
+  }
+  script.preNextLocal = local + PreparedScript::kRenderChunkFrames;
+  script.preProducedLocal.store(script.preNextLocal, std::memory_order_release);
+  script.prePublishedBlocks.store(published + 1, std::memory_order_release);
+  return true;
+}
+
+void ContinuousEngine::consumePreRendered(PreparedScript& script, int64_t localFrame, float* dst,
+                                          int count, int64_t* sourceFrames, int64_t* incomingFrames) {
+  int done = 0;
+  int64_t cur = localFrame;
+  while (done < count) {
+    if (cur < script.primedHeadFrames) {
+      if (!script.prePrimedMetaDone.load(std::memory_order_acquire)) producePreRenderBlock(script);
+      const int take = static_cast<int>(std::min<int64_t>(count - done, script.primedHeadFrames - cur));
+      std::memcpy(dst + static_cast<size_t>(done) * 2,
+                  script.primedHead.data() + static_cast<size_t>(cur) * 2,
+                  static_cast<size_t>(take) * 2 * sizeof(float));
+      if (sourceFrames) {
+        for (int i = 0; i < take; ++i)
+          sourceFrames[done + i] = cur + i < static_cast<int64_t>(script.primedSource.size())
+              ? script.primedSource[static_cast<size_t>(cur + i)] : 0;
+      }
+      if (incomingFrames) {
+        for (int i = 0; i < take; ++i)
+          incomingFrames[done + i] = cur + i < static_cast<int64_t>(script.primedIncoming.size())
+              ? script.primedIncoming[static_cast<size_t>(cur + i)] : -1;
+      }
+      done += take;
+      cur += take;
+      script.preReadLocal = cur;
+      continue;
+    }
+    const int64_t blockIdx = (cur - script.primedHeadFrames) / PreparedScript::kRenderChunkFrames;
+    const int64_t within = (cur - script.primedHeadFrames) % PreparedScript::kRenderChunkFrames;
+    int64_t published = script.prePublishedBlocks.load(std::memory_order_acquire);
+    if (published <= blockIdx) {
+      preWaits_.fetch_add(1, std::memory_order_relaxed);
+      int guard = 0;
+      while (published <= blockIdx) {
+        if (producePreRenderBlock(script)) {
+          preFallback_.fetch_add(1, std::memory_order_relaxed);
+          published = script.prePublishedBlocks.load(std::memory_order_acquire);
+          continue;
+        }
+        // Production paused (ring full, done, or cancelled). Re-read the
+        // publish counter before concluding anything: the worker may have
+        // raced to completion while this thread waited for the mutex.
+        published = script.prePublishedBlocks.load(std::memory_order_acquire);
+        if (published > blockIdx) break;
+        if (script.preCancelled.load(std::memory_order_acquire) ||
+            script.preProducedLocal.load(std::memory_order_acquire) >=
+                script.preLimitLocal.load(std::memory_order_acquire)) {
+          // Production stopped short of a block the audio thread needs. This
+          // is unreachable while the script is owned by the render thread;
+          // zero-fill rather than hang, and count it loudly.
+          preUnderruns_.fetch_add(1, std::memory_order_relaxed);
+          std::memset(dst + static_cast<size_t>(done) * 2, 0,
+                      static_cast<size_t>(count - done) * 2 * sizeof(float));
+          if (sourceFrames) std::fill_n(sourceFrames + done, count - done, int64_t(0));
+          if (incomingFrames) std::fill_n(incomingFrames + done, count - done, int64_t(-1));
+          script.preReadLocal = cur + (count - done);
+          return;
+        }
+        std::this_thread::yield();
+        if (++guard > 1000000) {
+          published = script.prePublishedBlocks.load(std::memory_order_acquire);
+          if (published > blockIdx) break;
+          preUnderruns_.fetch_add(1, std::memory_order_relaxed);
+          std::memset(dst + static_cast<size_t>(done) * 2, 0,
+                      static_cast<size_t>(count - done) * 2 * sizeof(float));
+          if (sourceFrames) std::fill_n(sourceFrames + done, count - done, int64_t(0));
+          if (incomingFrames) std::fill_n(incomingFrames + done, count - done, int64_t(-1));
+          script.preReadLocal = cur + (count - done);
+          return;
+        }
+      }
+    }
+    const auto& slot =
+        script.preBlocks[static_cast<size_t>(blockIdx % PreparedScript::kPreRenderBlocks)];
+    const int take = static_cast<int>(
+        std::min<int64_t>(count - done, PreparedScript::kRenderChunkFrames - within));
+    std::memcpy(dst + static_cast<size_t>(done) * 2,
+                slot.pcm.data() + static_cast<size_t>(within) * 2,
+                static_cast<size_t>(take) * 2 * sizeof(float));
+    if (sourceFrames)
+      std::memcpy(sourceFrames + done, slot.sourceFrames.data() + within,
+                  static_cast<size_t>(take) * sizeof(int64_t));
+    if (incomingFrames)
+      std::memcpy(incomingFrames + done, slot.incomingFrames.data() + within,
+                  static_cast<size_t>(take) * sizeof(int64_t));
+    done += take;
+    cur += take;
+    script.preReadLocal = cur;
+    if (within + take == PreparedScript::kRenderChunkFrames)
+      script.preConsumedBlocks.store(blockIdx + 1, std::memory_order_release);
+  }
 }
 
 void ContinuousEngine::setLimiterCeilingDbtp(float ceilingDbtp) {
@@ -284,9 +567,17 @@ bool ContinuousEngine::armScript(std::shared_ptr<PreparedScript> script) {
   script->nextRenderFrame = script->primedHeadFrames;
   script->chunkReadPos = 0;
   script->chunkValidFrames = 0;
+  // Arm-time reset before the worker can see the script: the worker then
+  // pre-renders local blocks ahead of originEngineFrame from this moment,
+  // so the first running block is already buffered when the origin arrives.
+  resetPreRender(*script);
+  PreparedScript* rawScript = script.get();
   auto* resource = retain({}, std::move(script));
   if (!resource) return false;
-  if (commands_.push({Command::ARM, resource})) return true;
+  if (commands_.push({Command::ARM, resource})) {
+    attachPreRender(rawScript);
+    return true;
+  }
   resources_.pop_back();
   return false;
 }
@@ -342,7 +633,10 @@ bool ContinuousEngine::seekActiveDeck(int64_t sourceFrame, float gain) {
   return true;
 }
 
-ContinuousEngine::~ContinuousEngine() = default;  // caller joins render before destruction
+ContinuousEngine::~ContinuousEngine() {
+  // Join the pre-render worker before any member (scripts included) dies.
+  stopPreRenderWorker();
+}
 
 ContinuousEngine::Resource* ContinuousEngine::retain(std::shared_ptr<TapeSource> tape,
                                                     std::shared_ptr<PreparedScript> script,
@@ -362,7 +656,11 @@ void ContinuousEngine::collectRetired() {
   while (retired_.pop(resource)) {
     const auto found = std::find_if(resources_.begin(), resources_.end(),
         [resource](const auto& item) { return item.get() == resource; });
-    if (found != resources_.end()) resources_.erase(found);
+    if (found != resources_.end()) {
+      // Quiesce the pre-render worker before the script's memory is released.
+      if ((*found)->script) detachPreRender((*found)->script.get());
+      resources_.erase(found);
+    }
   }
   // Rolling readahead, control thread only (never the audio thread): the
   // active tape follows the render thread's published source frame, standby
@@ -412,6 +710,11 @@ void ContinuousEngine::clearDeck(DeckSlot& deck) {
 }
 
 void ContinuousEngine::applyCommands() {
+  // Retired scripts stop pre-rendering immediately (lock-free store; the
+  // control thread still quiesces the worker before freeing the script).
+  auto cancelPreRender = [](PreparedScript* script) {
+    if (script) script->preCancelled.store(true, std::memory_order_release);
+  };
   Command command;
   while (commands_.pop(command)) {
     if (command.kind == Command::MOVE) {
@@ -419,6 +722,7 @@ void ContinuousEngine::applyCommands() {
       // unlike prepare(), processing zeroes requires no allocation.
       for (int i = 0; i < limiter_.latencyFrames(); ++i) limiter_.process(transducerHpf_.process({}));
       clearDeck(decks_[0]); clearDeck(decks_[1]); activeDeck_ = 0;
+      cancelPreRender(armedScript_); cancelPreRender(runningScript_); cancelPreRender(fadingOutScript_);
       release(armedOwner_); armedOwner_ = nullptr; armedScript_ = nullptr;
       release(runningOwner_); runningOwner_ = nullptr; runningScript_ = nullptr;
       release(fadingOwner_); fadingOwner_ = nullptr; fadingOutScript_ = nullptr;
@@ -435,6 +739,7 @@ void ContinuousEngine::applyCommands() {
       for (int i = 0; i < limiter_.latencyFrames(); ++i) limiter_.process(transducerHpf_.process({}));
       // A seek re-plans from the new position; a fade already sounding goes with the old one.
       clearFallback(true);
+      cancelPreRender(runningScript_); cancelPreRender(fadingOutScript_);
       release(runningOwner_); runningOwner_ = nullptr; runningScript_ = nullptr;
       release(fadingOwner_); fadingOwner_ = nullptr; fadingOutScript_ = nullptr;
       postScriptFadeRemaining_ = 0; scriptCommitted_ = false;
@@ -462,6 +767,7 @@ void ContinuousEngine::applyCommands() {
           armedScript_->endEngineFrame = newOrigin + armedScript_->handoverMixFrame;
           // The script's moments moved with it; the player reads them from [LiveMix], not an event.
         } else {
+          cancelPreRender(armedScript_);
           armedScript_ = nullptr; release(armedOwner_); armedOwner_ = nullptr;
         }
       }
@@ -507,6 +813,7 @@ void ContinuousEngine::applyCommands() {
       if (fallbackStart_ >= 0 && fallbackGeneration_ <= command.frame) clearFallback(false);
       if (!runningScript_ && !scriptCommitted_ && (!armedScript_ ||
           (armedScript_->generation <= command.frame && engineFrame_ < armedScript_->horizonEngineFrame))) {
+        cancelPreRender(armedScript_);
         armedScript_ = nullptr; release(armedOwner_); armedOwner_ = nullptr;
         if (command.clearNext) clearDeck(decks_[1 - activeDeck_]);
       }
@@ -526,8 +833,10 @@ void ContinuousEngine::applyCommands() {
       if (refused) {
         emit({EngineEvent::Type::SWAP_REFUSED, engineFrame_, script->generation, script->scriptId,
               tapeId(script->outTape.get()), tapeId(script->inTape.get()), refused, false, {}});
+        cancelPreRender(script);
         release(command.resource);
       } else {
+        cancelPreRender(armedScript_);
         release(armedOwner_); armedOwner_ = command.resource; armedScript_ = script;
         scriptCommitted_ = false;
         EngineEvent event{EngineEvent::Type::SCRIPT_ARMED, engineFrame_, script->generation, script->scriptId,
@@ -609,6 +918,9 @@ std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer
   script->timeline = readScriptTimeline(*renderer, script->handoverMixFrame, rate);
   script->idHash = scriptIdHash(script->scriptId);
   script->outTape = std::move(out); script->inTape = std::move(in); script->renderer = std::move(renderer);
+  // Primed-head positions + first-in/terminal metadata now (worker thread),
+  // so the audio thread never reads the renderer's decks during playback.
+  fillPrimedMeta(*script);
   // Worker thread (never the audio thread): page in the whole transition
   // window now so deck reads during playback fault on resident pages.
   // collectRetired() tops this up from the control thread while armed.
@@ -733,6 +1045,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
   if (frames <= 0 || outInterleaved == nullptr) return !finished_;
   [[maybe_unused]] const vc108::ScopedFtz ftz;
   applyCommands();
+  const bool preEnabled = preRenderEnabled_.load(std::memory_order_acquire);
   transducerHpf_.setTarget(targetHighPassHz_.load(std::memory_order_relaxed));
   {
     // Overlap-gated trims: presence/shelf sound only while a script runs; the
@@ -815,9 +1128,19 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         ObservedTerminalHandoff term{};
         term.firstStillPlayableInFrame = done->handoverInSourceFrame;
         term.outConsumedStartFrame = done->outStartSourceFrame;
-        const auto& outgoing = done->renderer->deck(0);
-        term.outConsumedEndFrame = int64_t(std::llround(outgoing.trackSecondsAt(
-            outgoing.playbackPosition(done->handoverMixFrame), sampleRate_) * sampleRate_));
+        if (preEnabled) {
+          int64_t endFrame = done->preTerminalOutEnd.load(std::memory_order_acquire);
+          if (endFrame < 0) {
+            std::lock_guard<std::mutex> lock(done->preRenderMutex);
+            fillPrimedMeta(*done);
+            endFrame = done->preTerminalOutEnd.load(std::memory_order_acquire);
+          }
+          term.outConsumedEndFrame = endFrame;
+        } else {
+          const auto& outgoing = done->renderer->deck(0);
+          term.outConsumedEndFrame = int64_t(std::llround(outgoing.trackSecondsAt(
+              outgoing.playbackPosition(done->handoverMixFrame), sampleRate_) * sampleRate_));
+        }
         term.inConsumedStartFrame = done->inStartSourceFrame;
         term.inConsumedEndFrame = done->handoverInSourceFrame;
         term.handoverRenderFrame = done->handoverMixFrame;
@@ -847,17 +1170,36 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
 
     if (runningScript_) {
       const int64_t localFrame = engineFrame_ - runningScript_->originEngineFrame;
-      renderFromPreparedScript(*runningScript_, localFrame, scriptBuf_.data(), sub);
-      if (!runningScript_->firstInEmitted) {
-        const auto& incoming = runningScript_->renderer->deck(1);
-        for (int i = 0; i < sub; ++i) {
-          if (incoming.gain.at(double(localFrame + i) / sampleRate_) * incoming.level > 1.e-4f) {
-            EngineEvent event{EngineEvent::Type::FIRST_IN_AUDIBLE, engineFrame_ + i,
-                runningScript_->generation, runningScript_->scriptId, tapeId(runningScript_->outTape.get()),
+      if (preEnabled) {
+        // Pre-rendered on the worker: memcpy + limiter only on this thread.
+        consumePreRendered(*runningScript_, localFrame, scriptBuf_.data(), sub,
+                           sourceFrames ? sourceFrames + offset : nullptr,
+                           incomingFrames ? incomingFrames + offset : nullptr);
+        if (!runningScript_->firstInEmitted) {
+          const int64_t firstIn = runningScript_->preFirstInLocal.load(std::memory_order_acquire);
+          if (firstIn >= localFrame && firstIn < localFrame + sub) {
+            EngineEvent event{EngineEvent::Type::FIRST_IN_AUDIBLE,
+                engineFrame_ + (firstIn - localFrame),
+                runningScript_->generation, runningScript_->scriptId,
+                tapeId(runningScript_->outTape.get()),
                 tapeId(runningScript_->inTape.get()), "", false, {}};
-            event.inSourceFrame = int64_t(std::llround(incoming.trackSecondsAt(
-                incoming.playbackPosition(localFrame + i), sampleRate_) * sampleRate_));
-            emit(event); runningScript_->firstInEmitted = true; break;
+            event.inSourceFrame = runningScript_->preFirstInSource.load(std::memory_order_acquire);
+            emit(event); runningScript_->firstInEmitted = true;
+          }
+        }
+      } else {
+        renderFromPreparedScript(*runningScript_, localFrame, scriptBuf_.data(), sub);
+        if (!runningScript_->firstInEmitted) {
+          const auto& incoming = runningScript_->renderer->deck(1);
+          for (int i = 0; i < sub; ++i) {
+            if (incoming.gain.at(double(localFrame + i) / sampleRate_) * incoming.level > 1.e-4f) {
+              EngineEvent event{EngineEvent::Type::FIRST_IN_AUDIBLE, engineFrame_ + i,
+                  runningScript_->generation, runningScript_->scriptId, tapeId(runningScript_->outTape.get()),
+                  tapeId(runningScript_->inTape.get()), "", false, {}};
+              event.inSourceFrame = int64_t(std::llround(incoming.trackSecondsAt(
+                  incoming.playbackPosition(localFrame + i), sampleRate_) * sampleRate_));
+              emit(event); runningScript_->firstInEmitted = true; break;
+            }
           }
         }
       }
@@ -869,15 +1211,17 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
                                 localFrame < joinFadeFrames_;
       DeckSlot& outDeck = decks_[activeDeck_];
       for (int i = 0; i < sub; ++i) {
-        if (incomingFrames) {
-          const auto& b = runningScript_->renderer->deck(1);
-          incomingFrames[offset + i] = int64_t(std::llround(b.trackSecondsAt(
-              b.playbackPosition(localFrame + i), sampleRate_) * sampleRate_));
-        }
-        if (sourceFrames) {
-          const auto& deck = runningScript_->renderer->deck(0);
-          sourceFrames[offset + i] = int64_t(std::llround(deck.trackSecondsAt(
-              deck.playbackPosition(localFrame + i), sampleRate_) * sampleRate_));
+        if (!preEnabled) {
+          if (incomingFrames) {
+            const auto& b = runningScript_->renderer->deck(1);
+            incomingFrames[offset + i] = int64_t(std::llround(b.trackSecondsAt(
+                b.playbackPosition(localFrame + i), sampleRate_) * sampleRate_));
+          }
+          if (sourceFrames) {
+            const auto& deck = runningScript_->renderer->deck(0);
+            sourceFrames[offset + i] = int64_t(std::llround(deck.trackSecondsAt(
+                deck.playbackPosition(localFrame + i), sampleRate_) * sampleRate_));
+          }
         }
         float preL = scriptBuf_[static_cast<size_t>(i) * 2] * runningScript_->outGain;
         float preR = scriptBuf_[static_cast<size_t>(i) * 2 + 1] * runningScript_->outGain;
@@ -980,7 +1324,11 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     int fadeSub = 0;
     if (postScriptFadeRemaining_ > 0 && fadingOutScript_) {
       fadeSub = std::min(sub, postScriptFadeRemaining_);
-      renderFromPreparedScript(*fadingOutScript_, fadingOutScriptNextFrame_, scriptBuf_.data(), fadeSub);
+      if (preEnabled)
+        consumePreRendered(*fadingOutScript_, fadingOutScriptNextFrame_, scriptBuf_.data(), fadeSub,
+                           nullptr, nullptr);
+      else
+        renderFromPreparedScript(*fadingOutScript_, fadingOutScriptNextFrame_, scriptBuf_.data(), fadeSub);
       fadingOutScriptNextFrame_ += fadeSub;
     }
 
