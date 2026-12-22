@@ -121,7 +121,7 @@ that sound, in the narrowest layer that owns it. Everything else is protected.
 - After a fix, re-run the reference pairs. If unrelated pairs change technique, route
   or sound, treat it as a regression, not progress.
 - Every commit pushed to the active integration branch (`ship-integration` / `ae3`)
-  must compile on the arena. `e4455ef8` was pushed broken.
+  must compile. `e4455ef8` was pushed broken.
 - Tests protect crashes, timing, lifecycle and audio-safety invariants. Do not write
   tests that pin recipe choice or mirror implementation, and never present test
   counts as evidence of quality.
@@ -185,19 +185,11 @@ the owner's latest request decide what is actually built.
   `p7-placement-length`, `r9-planner`, `c2-dub-echo-blend`).
   `bitchord-unified` is a former name; do not recreate it or push to the archived
   `bitchord-mix-legacy`.
-- All Android building happens on `dvb` — the boxes.dev build arena, project
-  `bitchord-mix` (Template box / devbox, 8 vCPU / 16 GB) — never on this research
-  machine, never on the PC checkout, and never via a local delegate/subagent
-  shell (delegates share this filesystem). That covers every Gradle task
-  (`assembleDevDebug`, `assembleProdRelease`, `testDevDebugUnitTest`, `jvmTest`,
-  single tests), native/CMake/ninja, lint, signing, and anything that writes
-  `build/` or populates `~/.gradle` / `android-sdk`. This machine is
-  research/analysis only (specs, evidence, Anytype, reviews, host Python
-  tools); if the arena is unavailable, stop and report — do not fall back to a
-  local Gradle run. One branch owner at a time: land work on the active
-  integration branch (`origin/ship-integration` / `origin/ae3`) and let the
-  arena fetch it; do not copy build outputs between machines except the final
-  audited APK for install/retention.
+- Builds and tests may run on this machine or on `dvb` (the boxes.dev build arena, project `bitchord-mix`, 8 vCPU / 16 GB). One branch
+  owner at a time: land work on the active integration branch
+  (`origin/ship-integration` / `origin/ae3`) and let other machines fetch it; do
+  not copy build outputs between machines except the final audited APK for
+  install/retention.
 - M6 test phone: reached through the owner's PC adb bridge
   (`ADB_SERVER_SOCKET=tcp:100.66.220.22:8443`). Because Xiaomi pauses `AudioTrack`
   after ~60 s of silent music when the screen is off, run M6 phone sessions at
@@ -214,7 +206,7 @@ the owner's latest request decide what is actually built.
     candidate is verified green, pull only the final audited APK, and sleep or
     release finished devboxes rather than leaving extra machines awake.
 - The PC checkout is a reference/sync mirror only; do not create Android build
-  outputs or development worktrees outside the build arena. Repository
+  outputs or development worktrees there. Repository
   housekeeping does not authorize a build or installation.
 - Preserve dirty files, worktrees, historical evidence, signing material and device
   data. Never use a forced push, destructive reset, uninstall or data clear during
@@ -226,15 +218,13 @@ the owner's latest request decide what is actually built.
 
 ## Commands
 
-Android/Gradle commands run on `dvb` (arena) only, from the repository root
-there; verify task names in `build.gradle.kts` before use. Do not run them
-here. Host-only tools (Python render/scorecard/telemetry) may run on this
-machine.
+Run Android/Gradle commands from the repository root; verify task names in
+`build.gradle.kts` before use.
 
-- Debug build (on `dvb`): `./gradlew :app:assembleDevDebug`
-- Release build (on `dvb`): `./gradlew :app:assembleProdRelease -Pbitchord.bundleWear=false`
-- Unit tests (on `dvb`): `./gradlew testDevDebugUnitTest`
-- One test (on `dvb`): `./gradlew testDevDebugUnitTest --tests "<class or method>"`
+- Debug build: `./gradlew :app:assembleDevDebug`
+- Release build: `./gradlew :app:assembleProdRelease -Pbitchord.bundleWear=false`
+- Unit tests: `./gradlew testDevDebugUnitTest`
+- One test: `./gradlew testDevDebugUnitTest --tests "<class or method>"`
 - AutoMix render/audition: `tools/audition/audition_render.py`
 - Transition scorecard: `tools/automix_scorecard.py`
 - Telemetry analysis: `tools/analyze_telemetry*.py`; host perf: `tools/perf/collect_perf.py`
