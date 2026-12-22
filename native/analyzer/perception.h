@@ -43,6 +43,7 @@ struct CraftBandFrames {
   std::vector<float> ssq;        // [frame] sum of squares (unwindowed)
   std::vector<float> flux;       // [frame] positive fine-band dB flux
   std::vector<float> groove_env;  // [block] third-difference RMS envelope
+  float percussive_share = 0.0f;  // CraftFeatureExtractor.percussiveShare over ms
 };
 
 CraftBandFrames ComputeCraftBandFrames(const float* pcm, size_t samples, int rate,

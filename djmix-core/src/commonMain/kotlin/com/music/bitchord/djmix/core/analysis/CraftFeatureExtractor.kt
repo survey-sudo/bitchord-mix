@@ -76,6 +76,9 @@ object CraftFeatureExtractor {
         val ssq: FloatArray,
         val flux: FloatArray,
         val grooveEnv: FloatArray? = null,
+        // Percussive share over [ms] when computed natively with the frames (hot in the same pass);
+        // null on stored/Kotlin frames, which recompute the identical value in the extractor. Not persisted.
+        val nativePercussiveShare: Float? = null,
     ) {
         val count: Int get() = if (size > 0) ms.size / BANDS else 0
         fun matches(pcmSize: Int, rate: Int): Boolean {
@@ -155,7 +158,7 @@ object CraftFeatureExtractor {
         payoffs(s, marks, medianBar)
         loops(s, beatsMs, vocal50)
         groove(s, pcm, rate, supplied?.grooveEnv)
-        s.percussive = percussiveShare(fr)
+        s.percussive = supplied?.nativePercussiveShare ?: percussiveShare(fr)
         return s.toFeatures()
     }
 

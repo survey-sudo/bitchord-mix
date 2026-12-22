@@ -152,8 +152,10 @@ object NativeTrackDsp : StructureAnalyzer.FrameProvider, PerBeatFeatures.PcmBack
         val ssq = out.getOrNull(1) as? FloatArray ?: return null
         val flux = out.getOrNull(2) as? FloatArray ?: return null
         val env = out.getOrNull(3) as? FloatArray ?: return null
+        val percussive = (out.getOrNull(4) as? FloatArray)?.singleOrNull()
+            ?.takeIf { it.isFinite() && it in 0f..1f }
         val frames = CraftFeatureExtractor.BandFrames(
-            CraftFeatureExtractor.frameSizeForRate(rate), ms, ssq, flux, env,
+            CraftFeatureExtractor.frameSizeForRate(rate), ms, ssq, flux, env, percussive,
         )
         return frames.takeIf { it.matches(pcm.size, rate) }
     }
