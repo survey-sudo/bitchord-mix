@@ -393,10 +393,14 @@ object CraftFeatureExtractor {
         }
     }
 
-    private fun aggregate(
-        s: Song, fr: Frames, rate: Int, vocal50: FloatArray, beatsMs: List<Long>,
-        perBeatChroma: List<List<Float>>, pcm: FloatArray,
-    ) {
+    /** Per-bar frame accumulators from [aggregateFrames], consumed by [aggregate]'s second half. */
+    private class BarAcc(
+        val sub: DoubleArray, val lowMid: DoubleArray, val mid: DoubleArray, val high: DoubleArray,
+        val bright: DoubleArray, val total: DoubleArray, val ssq: DoubleArray, val flux: DoubleArray,
+        val frameCount: IntArray, val quarters: DoubleArray,
+    )
+
+    private fun aggregateFrames(s: Song, fr: Frames, rate: Int): BarAcc {
         val bars = s.bars
         val sub = DoubleArray(bars); val lowMid = DoubleArray(bars); val mid = DoubleArray(bars); val high = DoubleArray(bars)
         val bright = DoubleArray(bars); val total = DoubleArray(bars); val ssq = DoubleArray(bars); val flux = DoubleArray(bars)
@@ -466,6 +470,18 @@ object CraftFeatureExtractor {
         frameCount[bar] = countBar
         quarters[bar * 4] = q0; quarters[bar * 4 + 1] = q1; quarters[bar * 4 + 2] = q2; quarters[bar * 4 + 3] = q3
         s.hit[bar] = hitBar
+        return BarAcc(sub, lowMid, mid, high, bright, total, ssq, flux, frameCount, quarters)
+    }
+
+    private fun aggregate(
+        s: Song, fr: Frames, rate: Int, vocal50: FloatArray, beatsMs: List<Long>,
+        perBeatChroma: List<List<Float>>, pcm: FloatArray,
+    ) {
+        val bars = s.bars
+        val acc = aggregateFrames(s, fr, rate)
+        val sub = acc.sub; val lowMid = acc.lowMid; val mid = acc.mid; val high = acc.high
+        val bright = acc.bright; val total = acc.total; val ssq = acc.ssq; val flux = acc.flux
+        val frameCount = acc.frameCount; val quarters = acc.quarters
         for (b in 0 until bars) {
             val n = max(1, frameCount[b])
             s.sub[b] = s.dbOf(sub[b] / n); s.lowMid[b] = s.dbOf(lowMid[b] / n)
@@ -867,22 +883,28 @@ object CraftFeatureExtractor {
     private fun groove(s: Song, pcm: FloatArray, rate: Int, suppliedEnv: FloatArray?) {
         val block = grooveBlockSize(rate)
         val count = pcm.size / block
-        // A third difference keeps only the very top of the spectrum, where hats live.
-        val env = if (suppliedEnv != null && suppliedEnv.size == count) suppliedEnv else {
-            val computed = FloatArray(count)
-            var x1 = 0f; var x2 = 0f; var x3 = 0f
-            for (b in 0 until count) {
-                var acc = 0f
-                for (i in b * block until (b + 1) * block) {
-                    val x = pcm[i]
-                    val y = x - 3f * x1 + 3f * x2 - x3
-                    acc += y * y
-                    x3 = x2; x2 = x1; x1 = x
-                }
-                computed[b] = sqrt(acc / block)
+        val env = if (suppliedEnv != null && suppliedEnv.size == count) suppliedEnv else grooveEnvelope(pcm, block, count)
+        grooveHistogram(s, env, count, block, rate)
+    }
+
+    /** Third-difference envelope: keeps only the very top of the spectrum, where hats live. */
+    private fun grooveEnvelope(pcm: FloatArray, block: Int, count: Int): FloatArray {
+        val computed = FloatArray(count)
+        var x1 = 0f; var x2 = 0f; var x3 = 0f
+        for (b in 0 until count) {
+            var acc = 0f
+            for (i in b * block until (b + 1) * block) {
+                val x = pcm[i]
+                val y = x - 3f * x1 + 3f * x2 - x3
+                acc += y * y
+                x3 = x2; x2 = x1; x1 = x
             }
-            computed
+            computed[b] = sqrt(acc / block)
         }
+        return computed
+    }
+
+    private fun grooveHistogram(s: Song, env: FloatArray, count: Int, block: Int, rate: Int) {
         val hist = FloatArray(16)
         var used = 0
         // Where the onsets fall inside an eighth, in 1/20ths of a sixteenth.
