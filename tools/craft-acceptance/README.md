@@ -48,14 +48,24 @@ Requires `numpy` (installed on cursor-pc). Results are written to
   bars (1/2), `(b_loop - phraseOffset) % 2 == 0`, `vocalClosure >= 0.65`, beat
   jitter `<= 15 ms`, duration within 15 ms of whole bars; synthetic 2-bar pop
   vocal loop pair rendered with `PHRASE_LOOP_CARRY`, selected loop audited, and
-  max sample delta in a 1 ms window at every loop wrap `< 0.08`.
+  exact-wrap splice-discontinuity residual `max_k |(x[c_k]-x[c_k-1]) -
+  (ref[c_k]-ref[c_k-1])| < 0.08` against a straight-continuation seam reference
+  emitted by the harness (`wrap_seam_reference.json` /
+  `wrap_seam_reference.wav`, unrolled clean loop source rendered on the same
+  transport path with the wrap bypassed; fail-closed if the reference is
+  unavailable or corrupt; natural in-window kick/attack content is not
+  sampled).
 - **Craft 6** — synthetic 2-bar hook + 8-bar build into a verified drop at bar
   16 rendered with the real engine: automatic `HOOK_BUILD_DROP` selection,
   hook loop gates (`score >= 0.75`, `closure >= 0.65`, `salience >= 0.5`),
   landing downbeat error `<= 20 ms`, landing energy step in `[-1.5, +5.5] dB`,
   A cut within `<= 20 ms` and at least 12 dB down, compiled flanger lanes on A
   only (wet 0→0.55→0, feedback 0.45→0.72, period 4→2 bars), B LPF lane
-  950→1800 Hz opening to 20 kHz. Raw One Kiss → This Is What You Came For is
+  950→1800 Hz opening to 20 kHz; wide full/low/mid legs each compare that band
+  only to its own pre-strike reference via a pre-learned per-band 128-tap LTI
+  FIR (pre window `[strike-0.08, strike-0.03]` s, ridge `1e-3`) and each must
+  drop `>= 12 dB` (no cross-band shape exemption, residual gate `<= -20 dB`
+  fail-closed; pre-fit/structural failures fail closed). Raw One Kiss → This Is What You Came For is
   reported `MISSING_INPUT` unless local raw audio is supplied; no model runs.
 
 Fixture results are labelled `FIXTURE` and never presented as real-track

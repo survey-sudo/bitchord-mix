@@ -174,20 +174,22 @@ internal object CraftCurves {
     }
 
     // Finish inside the landing beat. Cap the shared interval even at slow tempos.
-    private fun swapStart(t: CraftTiming, craft: CraftBlend): Double =
-        (t.strike - if (craft.move == CraftMove.HOOK_BUILD_DROP) HOOK_CUT_SEC else minOf(t.beat, .18))
+    private fun swapStart(t: CraftTiming, craft: CraftBlend, exchangeSec: Double = t.strike): Double =
+        (exchangeSec - if (craft.move == CraftMove.HOOK_BUILD_DROP) HOOK_CUT_SEC else minOf(t.beat, .18))
             .coerceAtLeast(0.0)
 
-    private fun bassShare(deck: DeckTarget, time: Double, t: CraftTiming, craft: CraftBlend): Double {
-        val start = swapStart(t, craft)
-        val incoming = if (time >= t.strike) 1.0 else ((time - start) / (t.strike - start)).coerceAtLeast(0.0)
+    private fun bassShare(deck: DeckTarget, time: Double, t: CraftTiming, craft: CraftBlend, exchangeSec: Double = t.strike): Double {
+        val start = swapStart(t, craft, exchangeSec)
+        val incoming = if (time >= exchangeSec) 1.0 else ((time - start) / (exchangeSec - start)).coerceAtLeast(0.0)
         return if (deck == DeckTarget.OUT) 1.0 - incoming else incoming
     }
 
-    fun low(deck: DeckTarget, t: CraftTiming, craft: CraftBlend): List<Pair<Double, Float>> =
-        clean(listOf(0.0, swapStart(t, craft), t.strike, t.release).distinct().map {
-            it to bassShare(deck, it, t, craft).toFloat()
+    fun low(deck: DeckTarget, t: CraftTiming, craft: CraftBlend, exchangeSec: Double = t.strike): List<Pair<Double, Float>> {
+        val exchange = exchangeSec.takeIf { it.isFinite() && it > 0.0 && it <= t.release } ?: t.strike
+        return clean(listOf(0.0, swapStart(t, craft, exchange), exchange, t.release).distinct().map {
+            it to bassShare(deck, it, t, craft, exchange).toFloat()
         }, t.release)
+    }
 
     private fun aBandValue(
         kind: Vc109LaneKind, time: Double, t: CraftTiming, craft: CraftBlend, fg: Foreground,
@@ -327,13 +329,14 @@ internal object CraftCurves {
         craft: CraftBlend,
         spans: List<VocalForegroundSpan>,
         drumLead: Boolean,
+        exchangeSec: Double = t.strike,
     ): Map<Vc109LaneKind, List<Pair<Double, Float>>> {
         val fg = Foreground(spans, t.release)
         val times = sampleTimes(t, craft, fg)
         val kinds = listOf(Vc109LaneKind.LR4_LOW_GAIN, Vc109LaneKind.LR4_LOW_MID_GAIN,
             Vc109LaneKind.LR4_HIGH_MID_GAIN, Vc109LaneKind.LR4_AIR_GAIN)
         return kinds.associateWith { kind ->
-            if (kind == Vc109LaneKind.LR4_LOW_GAIN) low(deck, t, craft)
+            if (kind == Vc109LaneKind.LR4_LOW_GAIN) low(deck, t, craft, exchangeSec)
             else clean(times.map { time ->
                 val value = when (craft.move) {
                     CraftMove.PHRASE_LOOP_CARRY -> if (deck == DeckTarget.OUT)

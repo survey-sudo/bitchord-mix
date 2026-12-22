@@ -558,6 +558,17 @@ internal class WholeTrackPipeline(
             openSource().use {
                 if (useCompact22k) {
                     compactResult = AudioDecoder.decodeWholeTrackSingleRate22k(it, effectiveDuration, trackId, abort)
+                    if (compactResult == null && mayUseWholeModel && !abort()) {
+                        // Compact int16 unavailable/declined (e.g. a libffmpegJNI.so
+                        // prebuilt predating the Pcm16 export): retry the streaming
+                        // dual-rate native decode before the legacy whole-PCM path,
+                        // which materializes duration-scaled float buffers far
+                        // beyond the 25 MiB transient budget.
+                        fastResult = AudioDecoder.decodeWholeTrackDualRate(
+                            it, effectiveDuration, trackId, structRate.toInt(),
+                            MelSpectrogram.sampleRate.toInt(), abort,
+                        )
+                    }
                 } else {
                     fastResult = AudioDecoder.decodeWholeTrackDualRate(it, effectiveDuration, trackId, structRate.toInt(), modelRate, abort)
                 }

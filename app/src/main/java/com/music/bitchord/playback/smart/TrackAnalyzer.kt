@@ -165,9 +165,15 @@ class TrackAnalyzer(
      * whole-track / head executors.
      */
     private val ioExecutor = Executors.newFixedThreadPool(3) { runnable ->
-        Thread(runnable, "bitchord-smart-analysis-io").apply {
+        // Background priority like every other analysis pool: this pool decodes
+        // heads and loads caches, and at NORM it competed with the audio
+        // render thread during cold analysis (the 42 ms callback outliers).
+        Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            runnable.run()
+        }, "bitchord-smart-analysis-io").apply {
             isDaemon = true
-            priority = Thread.NORM_PRIORITY
+            priority = Thread.MIN_PRIORITY
         }
     }
 

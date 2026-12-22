@@ -1421,9 +1421,17 @@ void Renderer::render(int64_t frame, float* interleaved, int frames) {
   }
   // Work in preallocated slices; DSP state advances continuously without
   // allocating even when a host callback exceeds the buffer capacity.
+  // Club (vc108) renders always slice at 256 frames — the slice size ramped
+  // scripts already used — so a host render() in 1024-frame calls and live
+  // playback in 256-frame calls (PreparedScript::kRenderChunkFrames) walk
+  // renderDeck in the identical 256-frame sequence at identical absolute
+  // frames and stay bit-identical. Slicing by the caller's block size made
+  // stretch/control updates depend on the caller's chunking (and forced
+  // playback to render 1024 frames inside single 480-frame callbacks).
   int offset = 0;
   while (offset < frames) {
-    const int chunk = std::min(frames - offset, rampActive_ ? 256 : int(mixLeft_.size()));
+    const int chunk = std::min(frames - offset,
+        (rampActive_ || vc108Active_) ? 256 : int(mixLeft_.size()));
     std::fill(mixLeft_.begin(), mixLeft_.begin() + chunk, 0.f);
     std::fill(mixRight_.begin(), mixRight_.begin() + chunk, 0.f);
     // AUTOMIX-V2(C): per-deck overlap matching gains for this block (loudness only).

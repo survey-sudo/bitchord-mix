@@ -70,6 +70,18 @@ class TapeSource {
   /** Slice planar stereo window [startFrame, startFrame + count) for a prepared script renderer. */
   bool slicePlanar(int64_t startFrame, int count, std::vector<float>& left, std::vector<float>& right) const;
 
+  /**
+   * Ask the kernel to readahead [fromFrame, fromFrame + framesAhead) of the mmap
+   * (MADV_WILLNEED), rate-limited to one window per half-window of playback.
+   * CONTROL/WORKER THREADS ONLY — never call from the audio render thread:
+   * madvise takes mmap_lock and issues readahead synchronously, which can
+   * stall produce() under mmap/munmap contention. Callers off the audio
+   * thread queue windows ahead of the read position (open, script prepare,
+   * deck loads, ContinuousEngine::collectRetired rolling) so a first touch
+   * faults on resident pages. No-op for owned tapes.
+   */
+  void prefetch(int64_t fromFrame, int64_t framesAhead) const;
+
  private:
   void close();
 
@@ -84,6 +96,10 @@ class TapeSource {
   std::vector<float> owned_;
   const int64_t* sharedDecoded_ = nullptr;
   const int64_t* sharedTotal_ = nullptr;
+  // Last prefetch window [prefetchFrom_, prefetchUpTo_) issued by prefetch();
+  // relaxed atomics (control/worker threads only, races at worst duplicate a
+  // madvise). Reset on close().
+  mutable std::atomic<int64_t> prefetchFrom_{0}, prefetchUpTo_{0};
 };
 
 /** Exact observed terminal state emitted by ContinuousEngine at HANDOVER. */
@@ -201,12 +217,16 @@ struct PreparedScript {
   uint64_t inToken = 0;
   ScriptTimeline timeline;
   int64_t idHash = 0;
-  // Samples [0, primedHeadFrames) already rendered by the uniform 1024-frame preroll block crossing frame 0.
+  // Samples [0, primedHeadFrames) already rendered by the uniform preroll block crossing frame 0.
   std::vector<float> primedHead;
   int primedHeadFrames = 0;
-  // Fixed 1024-frame staging buffer so Renderer::render() always sees uniform 1024-frame
-  // blocks regardless of callback buffer size or originEngineFrame alignment.
-  static constexpr int kRenderChunkFrames = 1024;
+  // Fixed staging buffer so Renderer::render() always sees uniform blocks regardless of
+  // callback buffer size or originEngineFrame alignment. 256 frames (5.33 ms) matches both
+  // OutputRing::kBlock=480 sub-blocks and Renderer::render's canonical 256-frame club slices:
+  // a 1024-frame chunk rendered inside one 480-frame callback made produce() alternate
+  // memcpy-only blocks with >2x bursts (the M6 handover-window p99 failure); 256-frame
+  // chunks spread exactly the 480 frames each callback needs, no more.
+  static constexpr int kRenderChunkFrames = 256;
   std::array<float, kRenderChunkFrames * 2> chunkBuf{};
   int64_t nextRenderFrame = 0;
   int chunkReadPos = 0;
@@ -308,6 +328,7 @@ class ContinuousEngine {
     std::shared_ptr<TapeSource> tape;
     std::shared_ptr<PreparedScript> script;
     int readers = 1;  // render-thread only, never a shared_ptr on that thread
+    int64_t controlStartFrame = -1;  // control-thread only: frame this tape was loaded to start at
   };
   struct DeckSlot {
     TapeSource* tape = nullptr;
@@ -327,7 +348,8 @@ class ContinuousEngine {
   void release(Resource* resource);
   void clearDeck(DeckSlot& deck);
   void applyCommands();
-  Resource* retain(std::shared_ptr<TapeSource> tape, std::shared_ptr<PreparedScript> script = {});
+  Resource* retain(std::shared_ptr<TapeSource> tape, std::shared_ptr<PreparedScript> script = {},
+                   int64_t controlStartFrame = -1);
   struct Command {
     enum Kind { ACTIVE, NEXT, ARM, WITHDRAW, MOVE, SEEK_ACTIVE, FALLBACK } kind = ACTIVE;
     Resource* resource = nullptr;
@@ -356,6 +378,9 @@ class ContinuousEngine {
   bool starvedReported_ = false;
   std::atomic<int64_t> bufferedSilence_{0};
   std::atomic<int64_t> publishedFrame_{0}, publishedSource_{0};
+  // Active deck's tape, published by the render thread each block so the
+  // control thread can roll readahead (collectRetired) without reading decks_.
+  std::atomic<const TapeSource*> publishedActiveTape_{nullptr};
   std::atomic<bool> publishedFinished_{false};
   // [LiveMix] under a sequence lock: odd while the single writer (render thread, or the control
   // thread while render is stopped) rewrites it.

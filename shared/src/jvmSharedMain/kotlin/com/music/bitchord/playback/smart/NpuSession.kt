@@ -403,17 +403,18 @@ object NpuSession {
 
     /**
      * Whether [fileName] keeps ORT's CPU arena allocator and memory-pattern optimization.
-     * Recurrent stem graphs (SCNet/Open-Unmix) run without both: a 476-frame SCNet
-     * computation coincided with a +2,245,694 KB native Heap Alloc jump on device, and
-     * karaoke SCNet measured ~1.6 GB peak with the arena vs ~0.85 GB without. Mirrors
-     * karaoke `StemSeparator` and `InferenceBackend.CpuOrtBackend`; analysis models keep it.
+     * No session opened through [NpuSession] does. Recurrent stem graphs (SCNet/Open-Unmix)
+     * needed this first: a 476-frame SCNet computation coincided with a +2,245,694 KB native
+     * Heap Alloc jump on device, and karaoke SCNet measured ~1.6 GB peak with the arena vs
+     * ~0.85 GB without. Analysis graphs retain the same way while warm (models stay open for
+     * the analysis idle-reap window): host probes measured `syvenu.ort` holding ~211 MB
+     * over baseline after a forward with arena + memory pattern vs ~58 MB without, and
+     * releasing the three warm analysis sessions reclaimed ~118 MB PSS. Mirrors karaoke
+     * `StemSeparator` and `InferenceBackend.CpuOrtBackend`. The predicate stays a function so
+     * session wiring and tests have one source of truth if an arena-eligible model ever returns.
      */
-    internal fun useCpuArenaAllocator(fileName: String): Boolean {
-        val name = File(fileName).name.lowercase()
-        val stemModel = name.contains("scnet") || name.contains("umx") ||
-            name.startsWith("htdemucs") || name.startsWith("stem_")
-        return !stemModel
-    }
+    @Suppress("UNUSED_PARAMETER")
+    internal fun useCpuArenaAllocator(fileName: String): Boolean = false
 
     private fun createSession(modelPath: String, ortThreads: Int, xnnThreads: Int?): OrtSession {
         val options = OrtSession.SessionOptions()

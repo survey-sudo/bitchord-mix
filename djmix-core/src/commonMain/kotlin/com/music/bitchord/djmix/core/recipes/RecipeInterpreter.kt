@@ -1001,7 +1001,7 @@ object RecipeInterpreter {
                 vocalMatchDb = move.outgoingVocalMatchDb,
                 // The outgoing long-sweep/craft LPF24 is a plain crossover: the warmth bell is for muffle moves only.
                 muffleWarmth = if (curves?.longSweep == true || craft != null) 0f else 1f,
-                lowCutSkirt = craft != null,
+                lowCutSkirt = craft != null || plan.recipeParams["bassSkirtOut"] == 1.0,
                 splitTimelineLoopCarry = move.bedCarry != null || move.splitTimelineLoopCarry,
                 riserPitchClass = pitchClass,
                 riserStartFrame = if (tension && curves != null) frame(curves.riserStart) else 0,
@@ -1027,7 +1027,7 @@ object RecipeInterpreter {
                 filterEndHz = 18000f, filterStartFrame = frame(inHoldSec),
                 filterEndFrame = frame(inOpenEndSec), filterResonance = .707f,
                 muffleWarmth = if (craft != null) 0f else if (muffle) 1f else 0f,
-                lowCutSkirt = craft != null,
+                lowCutSkirt = craft != null || plan.recipeParams["bassSkirtIn"] == 1.0,
                 hallSend = if ((curves?.incomingHallReturn ?: 0f) > 0f) 1f else 0f,
                 hallReturn = (curves?.incomingHallReturn ?: 0f) * wetGain,
                 lanes = curves?.rackLanes(DeckTarget.IN).orEmpty() +
