@@ -595,7 +595,10 @@ object ForbiddenFxGuard {
         DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.STAGGERED_STEM_SHUFFLE,
     )
 
-    fun guardPlan(request: PlannerRequest, plan: TransitionPlanV1, trace: PlanTrace? = null): TransitionPlanV1? {
+    fun guardPlan(request: PlannerRequest, plan: TransitionPlanV1): TransitionPlanV1? =
+        guardPlan(request, plan, null)
+
+    internal fun guardPlan(request: PlannerRequest, plan: TransitionPlanV1, trace: PlanTrace?): TransitionPlanV1? {
         val refusal = planRefusal(request, plan)
         if (refusal != null) {
             // Diagnostic only: the refusal just computed here is the code the hook trace records.
