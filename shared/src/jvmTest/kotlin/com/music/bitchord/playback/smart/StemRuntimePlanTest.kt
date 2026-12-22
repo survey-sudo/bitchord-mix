@@ -19,12 +19,21 @@ class StemRuntimePlanTest {
     }
 
     @Test
-    fun syvenuKeepsTheReceptiveFieldAndGrowsTheDynamicChunk() {
+    fun syvenuKeepsTheReceptiveFieldWithABatch8aBoundedChunk() {
+        // Border is the measured receptive-field radius and must not be tightened:
+        // every kept frame keeps its full 250-frame context at any chunk size.
         assertEquals(250, VocalPresence.BORDER_FRAMES)
-        assertEquals(6_000, VocalPresence.CHUNK_FRAMES)
+        // Batch 8A: one forward's native activation workspace scales with the chunk,
+        // so the dynamic chunk is bounded at 1500 frames (30 s, as BeatTracker),
+        // not the former 6000-frame (120 s) pass that peaked ~48 MiB solo on M6 Pro.
+        assertEquals(1_500, VocalPresence.CHUNK_FRAMES)
+        assertEquals(BeatTracker.CHUNK_FRAMES, VocalPresence.CHUNK_FRAMES)
         val stride = VocalPresence.CHUNK_FRAMES - 2 * VocalPresence.BORDER_FRAMES
-        assertTrue(stride > 5_000)
-        assertTrue(stride.toDouble() / VocalPresence.CHUNK_FRAMES > 0.9)
+        assertEquals(1_000, stride)
+        assertTrue(stride > 0, "chunk must advance past its two borders")
+        // Bounded native input tensor: 1500 frames x 128 mels x float32.
+        val inputBytes = VocalPresence.CHUNK_FRAMES * 128 * 4
+        assertTrue(inputBytes <= 1_048_576, "one syvenu input tensor stays <= 1 MiB, was $inputBytes")
     }
 
     @Test
