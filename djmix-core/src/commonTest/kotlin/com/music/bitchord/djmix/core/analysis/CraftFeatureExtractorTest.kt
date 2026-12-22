@@ -65,7 +65,13 @@ class CraftFeatureExtractorTest {
         val pcm = render(song)
         val computed = assertNotNull(extract(pcm))
         val frames = CraftFeatureExtractor.computeBandFrames(pcm, rate)
-        val stored = frames.toV3().toBandFrames()
+        val sentinel = if (computed.percussive == 1f) 0f else 1f
+        val live = CraftFeatureExtractor.BandFrames(
+            frames.size, frames.ms, frames.ssq, frames.flux, nativePercussiveShare = sentinel,
+        )
+        assertEquals(sentinel, assertNotNull(extract(pcm, frames = live)).percussive)
+        val stored = live.toV3().toBandFrames()
+        assertNull(stored.nativePercussiveShare)
         assertTrue(frames.ms.contentEquals(stored.ms))
         assertTrue(frames.ssq.contentEquals(stored.ssq))
         assertTrue(frames.flux.contentEquals(stored.flux))
@@ -85,7 +91,10 @@ class CraftFeatureExtractorTest {
         val song = List(32) { bar -> Bar(chord = bar / 4, kick = .3, hats = .2) }
         val pcm = render(song)
         val computed = assertNotNull(extract(pcm))
-        val bogus = CraftFeatureExtractor.BandFrames(512, FloatArray(3), FloatArray(1), FloatArray(1))
+        val bogus = CraftFeatureExtractor.BandFrames(
+            512, FloatArray(3), FloatArray(1), FloatArray(1),
+            nativePercussiveShare = if (computed.percussive == 1f) 0f else 1f,
+        )
         assertEquals(computed, assertNotNull(extract(pcm, frames = bogus)))
     }
 
