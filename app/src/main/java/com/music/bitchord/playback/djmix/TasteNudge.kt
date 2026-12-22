@@ -17,7 +17,7 @@ internal fun AutomixRankingNudge.tasteKey(): String = when (this) {
 }
 
 private fun AutomixRankingNudge.direction(): DoubleArray = when (this) {
-    // Feature order: overlap, loop, wet, tempo, vocal, arrival lift.
+    // Feature order follows TasteShape.DIMENSION_NAMES (overlapLength first).
     AutomixRankingNudge.SHORTER_BLENDS -> doubleArrayOf(-1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     AutomixRankingNudge.MORE_SUBTLE -> doubleArrayOf(-0.5, -0.5, -1.0, 0.0, 0.0, -0.75)
 }

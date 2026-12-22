@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.FailureKind
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.learning.TasteModel
+import com.music.bitchord.djmix.core.learning.TasteSignal
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.machine.MixState
 import com.music.bitchord.djmix.core.machine.MixStateKind
@@ -161,6 +162,66 @@ class MixExecutorPolicyAndSafetyTest {
         executor.recordEngineFeedback(frozen, com.music.bitchord.djmix.core.learning.TasteSignal.EarlySkipWithin15s)
         executor.recordEngineFeedback(frozen, com.music.bitchord.djmix.core.learning.TasteSignal.TransitionReplay)
         assertEquals(listOf("EarlySkipWithin15s", "EarlySkipWithin15s", "EarlySkipWithin15s", "TransitionReplay"), signals)
+        executor.close()
+    }
+
+    @Test
+    fun remixRejectionIsNeverBurstSuppressed() {
+        val clock = AtomicLong(1_000L)
+        val signals = mutableListOf<String>()
+        val executor = MixExecutor(
+            Adapter(), tasteModel = TasteModel(), clockMs = clock::get, monotonicClockMs = clock::get,
+            onContextFeedback = { _, _, signal, _, _, _, _ -> signals += signal.name },
+        )
+        val frozen = plan(1)
+        repeat(3) { executor.recordEngineFeedback(frozen, TasteSignal.EarlySkipWithin15s) }
+        executor.recordRemixRejection(frozen)
+        executor.recordRemixRejection(frozen)
+        executor.recordEngineFeedback(frozen, TasteSignal.EarlySkipWithin15s)
+        assertEquals(
+            listOf("EarlySkipWithin15s", "EarlySkipWithin15s", "RemixRejected", "RemixRejected"),
+            signals,
+        )
+        executor.close()
+    }
+
+    @Test
+    fun cleanCompletionCountsAtFifteenSecondBoundaryOnly() {
+        fun playedThrough(delayAfterDoneMs: Long): Double {
+            val clock = AtomicLong(1_000L)
+            var signals = 0
+            val executor = MixExecutor(
+                Adapter(), tasteModel = TasteModel(), clockMs = clock::get, monotonicClockMs = clock::get,
+                onContextFeedback = { _, _, signal, _, _, _, _ ->
+                    if (signal == TasteSignal.PostMixPlayedThrough) signals++
+                },
+            )
+            completeMix(executor)
+            clock.addAndGet(delayAfterDoneMs)
+            executor.dispatch(MixEvent.Tick(20_000L))
+            val result = signals.toDouble()
+            executor.close()
+            return result
+        }
+        assertEquals(1.0, playedThrough(15_000L), 0.0)
+        assertEquals(0.0, playedThrough(14_999L), 0.0)
+    }
+
+    @Test
+    fun postCompletionSkipsAreSuppressedDuringRapidBrowsing() {
+        val clock = AtomicLong(1_000L)
+        var signals = 0
+        val executor = MixExecutor(
+            Adapter(), tasteModel = TasteModel(), clockMs = clock::get, monotonicClockMs = clock::get,
+            onContextFeedback = { _, _, signal, _, _, _, _ ->
+                if (signal == TasteSignal.EarlySkipWithin15s) signals++
+            },
+        )
+        repeat(3) {
+            completeMix(executor)
+            executor.dispatch(MixEvent.UserSkip)
+        }
+        assertEquals(2, signals)
         executor.close()
     }
 

@@ -84,6 +84,8 @@ internal class ImplicitTasteTracker {
 
     private companion object {
         const val EARLY_SKIP_WINDOW_MS = 5_000L
-        const val PLAYED_THROUGH_MS = 10_000L
+
+        // §4.2 clean completion through handover + 15.0 s earns +0.25 (see ContextOutcome).
+        const val PLAYED_THROUGH_MS = 15_000L
     }
 }

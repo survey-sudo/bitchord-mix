@@ -55,10 +55,12 @@ data class ContextOutcome(
     val seekToMs: Long? = null,
     val replayAtMs: Long? = null,
     val playedThroughAtMs: Long? = null,
+    /** Explicit "Remix / Different Transition" tap on this transition (§4.2, reward −1.0). */
+    val remixRejectedAtMs: Long? = null,
     val earlySkipWindowMs: Long = 5_000,
 ) {
     val value: Double get() = explicit?.toDouble() ?: when {
-        earlySkipAtMs != null || seekBackAtMs != null -> -1.0
+        earlySkipAtMs != null || seekBackAtMs != null || remixRejectedAtMs != null -> -1.0
         replayAtMs != null -> .30
         playedThroughAtMs != null -> .25
         else -> 0.0

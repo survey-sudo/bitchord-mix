@@ -12,6 +12,8 @@ import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.planner.PlannerRequest
+import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
+import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -167,6 +169,39 @@ class MaestroJointRankerTest {
             echoEntry("echo-stitch", overlapMs = 9_231, total = .762)), null)
         assertTrue(stitchTiers[1] < stitchTiers[0],
             "echo collapsing a stitch-counted long blend is not elevated: $stitchTiers")
+    }
+
+    /**
+     * §4.2: taste executes strictly after ForbiddenFxGuard and only shifts the
+     * musical score by ±15% — saturated weights in either direction can reorder
+     * the legal pool but can never admit a forbidden recipe or break the cap.
+     */
+    @Test
+    fun tasteAppliesAfterGuardWithinFifteenPercentAndNeverAdmitsForbidden() {
+        val legal = entry("legal-blend", overlapMs = 57_723, total = .9).first
+        val banned = entry(
+            "banned-f2", overlapMs = 57_723, total = .99, recipeId = "F2",
+            outgoingLoopStartSec = 1.0,
+        ).first
+        val candidates = listOf(legal, banned)
+        for (weights in listOf<List<Double>?>(null, List(6) { 0.35 }, List(6) { -0.35 })) {
+            val ranked = MaestroJointRanker.rank(
+                request().copy(tasteShape = weights), candidates, limit = 10,
+            )
+            assertTrue(ranked.isNotEmpty(), "legal blend must survive for weights=$weights")
+            assertTrue(
+                ranked.none { it.planId == "banned-f2" },
+                "guard must drop F2 before taste ever applies: weights=$weights",
+            )
+            assertTrue(ranked.all { ForbiddenFxGuard.modeRefusal(it.djLevel, it.recipeId) == null })
+            for (plan in ranked) {
+                val musical = plan.scoreParts["musical"] ?: continue
+                assertTrue(
+                    abs(plan.tasteAdjustment) <= 0.15 * abs(musical) + 1e-9,
+                    "taste shift breached ±15%: musical=$musical taste=${plan.tasteAdjustment}",
+                )
+            }
+        }
     }
 
     private fun echoRequest(sungOut: Boolean): PlannerRequest {

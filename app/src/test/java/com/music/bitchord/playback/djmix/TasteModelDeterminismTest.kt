@@ -40,6 +40,7 @@ class TasteModelDeterminismTest {
             TasteSignal.TransitionReplay to 0.30,
             TasteSignal.ThreeConsecutivePlaythroughs to 0.20,
             TasteSignal.PostMixPlayedThrough to 0.25,
+            TasteSignal.RemixRejected to -0.05,
         )
         assertEquals(TasteSignal.entries.toSet(), expected.keys)
         for ((signal, delta) in expected) {
@@ -124,6 +125,7 @@ class TasteModelDeterminismTest {
             TasteSignal.ExplicitThumbsDown,
             TasteSignal.EarlySkipWithin15s,
             TasteSignal.SeekBackDuringMix,
+            TasteSignal.RemixRejected,
         )) {
             val model = TasteModel()
             repeat(2) { model.noteFullPlaythrough("S1"); model.noteFullPlaythrough("S2") }

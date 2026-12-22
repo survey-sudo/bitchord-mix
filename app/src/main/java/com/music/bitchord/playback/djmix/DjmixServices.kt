@@ -342,7 +342,7 @@ class DjmixServices(
             val rows = runCatching { persistence.contextRows(profile, now) }.getOrNull()
             if (rows == null) null
             else if (!synchronized(tasteModel) { contextProfile == profile && canLearn() }) null
-            else TasteShape.weights(rows, profile, now)
+            else TasteShape.onlineWeights(rows, profile, now)
         }
         val nudge = synchronized(tasteModel) { tasteModel.rankingNudgeShape() }
         return RankingNudgeShape.combined(learned, nudge)
@@ -884,9 +884,13 @@ class DjmixServices(
             TasteSignal.ExplicitThumbsUp -> row.outcome.copy(explicit = 1)
             TasteSignal.ExplicitThumbsDown -> row.outcome.copy(explicit = -1)
             TasteSignal.PostMixPlayedThrough -> row.outcome.copy(playedThroughAtMs = row.outcome.playedThroughAtMs ?: command.atMs)
+            TasteSignal.RemixRejected -> row.outcome.copy(remixRejectedAtMs = row.outcome.remixRejectedAtMs ?: command.atMs)
             else -> return // no passive rewards
         }
         check(persistence.putContext(row.copy(outcome = outcome)))
+        // §4.2 live θ mirrors the attributed reward; the durable rows above remain
+        // the planner's source of truth (onlineWeights folds the same history).
+        synchronized(tasteModel) { tasteModel.applyTransitionReward(outcome.value, row.mixFeatures, command.atMs) }
     }
 
     private fun reportFailure(message: String, error: Throwable?) {

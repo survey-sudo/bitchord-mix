@@ -14,6 +14,8 @@ import kotlin.math.round
  * - [TransitionReplay]: user scrubbed backwards across the landing to hear the transition again (+0.30).
  * - [ThreeConsecutivePlaythroughs]: three consecutive full playthroughs completed (+0.20,
  *   emitted once per completed 3-playthrough streak — see [TasteModel.noteFullPlaythrough]).
+ * - [RemixRejected]: explicit tap on "Remix / Different Transition" — a direct −1.0
+ *   rejection of the current transition archetype (§4.2), never burst-discounted.
  */
 @Serializable
 enum class TasteSignal {
@@ -24,15 +26,22 @@ enum class TasteSignal {
     TransitionReplay,
     ThreeConsecutivePlaythroughs,
     PostMixPlayedThrough,
+    RemixRejected,
 }
 
-/** Serializable snapshot of [TasteModel] state for inspection and persistence. */
+/**
+ * Serializable snapshot of [TasteModel] state for inspection and persistence.
+ * [shapeWeights] / [shapeUpdatedAtMs] carry the §4.2 online θ vector; both default
+ * to neutral so snapshots written before θ existed still restore exactly.
+ */
 @Serializable
 data class TasteSnapshot(
     val recipeWeights: Map<String, Double> = emptyMap(),
     val genreWeights: Map<String, Double> = emptyMap(),
     val playthroughStreaks: Map<String, Int> = emptyMap(),
     val learningEnabled: Boolean = true,
+    val shapeWeights: List<Double> = List(6) { 0.0 },
+    val shapeUpdatedAtMs: Long = 0L,
 )
 
 /**
@@ -69,6 +78,13 @@ class TasteModel(var learningEnabled: Boolean = true) {
     private val recipeWeights = mutableMapOf<String, Double>()
     private val genreWeights = mutableMapOf<String, Double>()
     private val playthroughStreaks = mutableMapOf<String, Int>()
+
+    // §4.2 online preference vector θ ∈ ℝ⁶ (see TasteShape.stepped). Decay needs an
+    // observation stamp; callers supply it (applyTransitionReward / transitionWeights),
+    // keeping the recipe-weight path above clock-free as before.
+    private val shapeTheta = DoubleArray(TasteShape.FEATURE_COUNT)
+    private var shapeHasUpdate = false
+    private var shapeUpdatedAtMs = 0L
 
     /**
      * Applies [signal] for [recipeId], optionally scoped to [genreClass].
@@ -116,11 +132,48 @@ class TasteModel(var learningEnabled: Boolean = true) {
     fun consecutivePlaythroughs(recipeId: String): Int =
         playthroughStreaks[recipeId.trim()] ?: 0
 
+    /**
+     * Applies one attributed transition reward `r` (§4.2) to the online θ vector:
+     * 14-day decay since the previous transition update, then the damped step in
+     * [TasteShape.stepped]. Returns false without touching θ while [learningEnabled]
+     * is false or [features] is not a 6-vector. A `0.0` reward still applies decay
+     * and re-stamps the observation. Timestamps must be mutually comparable; a
+     * backwards stamp never un-decays θ and never moves the stamp backwards.
+     */
+    fun applyTransitionReward(reward: Double, features: List<Double>, nowMs: Long): Boolean {
+        if (!learningEnabled) return false
+        if (features.size != TasteShape.FEATURE_COUNT) return false
+        val gapDays = if (!shapeHasUpdate) 0.0
+            else (nowMs - shapeUpdatedAtMs).toDouble() / DAY_MS
+        val next = TasteShape.stepped(shapeTheta.toList(), reward, features, gapDays)
+        for (i in 0 until TasteShape.FEATURE_COUNT) shapeTheta[i] = next[i]
+        if (!shapeHasUpdate || nowMs > shapeUpdatedAtMs) shapeUpdatedAtMs = nowMs
+        shapeHasUpdate = true
+        return true
+    }
+
+    /**
+     * Current θ decayed to [nowMs] (read-only; never re-stamps). Exact neutral zeros
+     * while [learningEnabled] is false or no transition reward was ever applied.
+     */
+    fun transitionWeights(nowMs: Long): List<Double> {
+        if (!learningEnabled || !shapeHasUpdate) return List(TasteShape.FEATURE_COUNT) { 0.0 }
+        val gapDays = (nowMs - shapeUpdatedAtMs).toDouble() / DAY_MS
+        return TasteShape.decayed(shapeTheta.toList(), gapDays)
+    }
+
+    /** [TasteShape.adjustment] of the decayed θ: exact `0.0` while learning is disabled. */
+    fun transitionAdjustment(features: List<Double>, nowMs: Long): Double =
+        TasteShape.adjustment(transitionWeights(nowMs), features)
+
     /** Clears every learned weight and streak; afterwards every adjustment is exactly `0.0`. */
     fun reset() {
         recipeWeights.clear()
         genreWeights.clear()
         playthroughStreaks.clear()
+        shapeTheta.fill(0.0)
+        shapeHasUpdate = false
+        shapeUpdatedAtMs = 0L
     }
 
     /**
@@ -197,6 +250,8 @@ class TasteModel(var learningEnabled: Boolean = true) {
         genreWeights = genreWeights.toMap(),
         playthroughStreaks = playthroughStreaks.toMap(),
         learningEnabled = learningEnabled,
+        shapeWeights = shapeTheta.toList(),
+        shapeUpdatedAtMs = if (shapeHasUpdate) shapeUpdatedAtMs else 0L,
     )
 
     /** Replaces all model state from [snapshot] (weights re-clamped defensively). */
@@ -211,6 +266,14 @@ class TasteModel(var learningEnabled: Boolean = true) {
         for ((key, count) in snapshot.playthroughStreaks) {
             if (key.isNotBlank() && count > 0) playthroughStreaks[key] = count
         }
+        if (snapshot.shapeWeights.size == TasteShape.FEATURE_COUNT) {
+            for (i in 0 until TasteShape.FEATURE_COUNT) {
+                val value = snapshot.shapeWeights[i]
+                shapeTheta[i] = if (value.isFinite()) value.coerceIn(-TasteShape.WEIGHT_CAP, TasteShape.WEIGHT_CAP) else 0.0
+            }
+        }
+        shapeUpdatedAtMs = snapshot.shapeUpdatedAtMs
+        shapeHasUpdate = snapshot.shapeUpdatedAtMs > 0L || shapeTheta.any { it != 0.0 }
         learningEnabled = snapshot.learningEnabled
     }
 
@@ -245,6 +308,11 @@ class TasteModel(var learningEnabled: Boolean = true) {
         /** Signal value for a mix played past takeover + 10 s without a skip. */
         const val POST_MIX_PLAYED_THROUGH_DELTA: Double = 0.25
 
+        /** Delta for an explicit "Remix / Different Transition" rejection (one negative signal). */
+        const val REMIX_REJECTED_DELTA: Double = -0.05
+
+        private const val DAY_MS: Double = 86_400_000.0
+
         /** |adjustment| below this never shows a taste badge. */
         const val BADGE_THRESHOLD: Double = 0.01
 
@@ -257,6 +325,7 @@ class TasteModel(var learningEnabled: Boolean = true) {
             TasteSignal.TransitionReplay -> TRANSITION_REPLAY_DELTA
             TasteSignal.ThreeConsecutivePlaythroughs -> PLAYTHROUGH_STREAK_BONUS
             TasteSignal.PostMixPlayedThrough -> POST_MIX_PLAYED_THROUGH_DELTA
+            TasteSignal.RemixRejected -> REMIX_REJECTED_DELTA
         }
 
         /** Preference-map key for a global per-recipe weight (plain recipe id). */
