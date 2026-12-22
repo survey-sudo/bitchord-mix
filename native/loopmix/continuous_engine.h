@@ -381,6 +381,10 @@ class ContinuousEngine {
   uint64_t preRenderWaitEvents() const { return preWaits_.load(std::memory_order_relaxed); }
   /** Blocks zero-filled because production stopped short (must stay 0). */
   uint64_t preRenderUnderruns() const { return preUnderruns_.load(std::memory_order_relaxed); }
+  /** Solo frames copied from the off-audio pre-reader ring (steady state). */
+  uint64_t soloRingHits() const { return soloHits_.load(std::memory_order_relaxed); }
+  /** Solo frames that fell back to a direct tape read (unprimed miss only). */
+  uint64_t soloDirectFallbacks() const { return soloFallbacks_.load(std::memory_order_relaxed); }
   void resetPreRenderStats() {
     preFallback_.store(0, std::memory_order_relaxed);
     preWaits_.store(0, std::memory_order_relaxed);
@@ -431,6 +435,72 @@ class ContinuousEngine {
   void consumePreRendered(PreparedScript& script, int64_t localFrame, float* dst, int count,
                           int64_t* sourceFrames, int64_t* incomingFrames);
 
+  // ---- Solo pre-reader (Wave 5 cbMax) ----
+  // Steady-state solo playback used to readFrame() directly from the mmap'd
+  // tape on the audio thread, so one evicted page (SCNet reclaim, UFS PM)
+  // stalled a callback 5-17 ms. The pre-render worker now fills these rings
+  // off-audio from TapeSource (only frames below the decodedFrames watermark),
+  // and renderBlock memcpy's RAM frames + gain/limiter as before. A miss
+  // (unprimed seek/skip) falls back to the identical direct readFrame, so
+  // output is bit-exact either way; the fallback never invents frames past
+  // the watermark (starved/held semantics are the direct read's).
+  static constexpr int kSoloBlockFrames = 256;
+  static constexpr int64_t kSoloBlocks = 128;  // 128*256 frames ~= 682 ms @48k per deck slot
+  struct SoloBlock {
+    std::array<float, kSoloBlockFrames * 2> pcm{};
+    int64_t start = 0;
+    int32_t count = 0;
+    uint64_t epoch = 0;
+  };
+  struct SoloRingState {
+    std::array<SoloBlock, static_cast<size_t>(kSoloBlocks)> blocks{};
+    alignas(64) std::atomic<uint64_t> published{0};
+    alignas(64) std::atomic<uint64_t> consumed{0};
+    alignas(64) std::atomic<uint64_t> epoch{0};
+    std::atomic<uint64_t> epochBase{0};
+    std::atomic<int64_t> epochStart{0};
+    std::atomic<const TapeSource*> tape{nullptr};
+  };
+  SoloRingState solo_[2];
+  // Producer state (soloMutex_ domain: worker + control-thread prime only).
+  struct SoloProducer {
+    uint64_t seqNext = 0;
+    uint64_t epoch = 0;
+    int64_t nextFrame = 0;
+    int64_t epochStart = 0;
+    int64_t lastTarget = 0;
+    const TapeSource* tapePtr = nullptr;
+    bool started = false;
+    // A control-thread prime (load/seek/move) pins the producer target until
+    // the render thread publishes it; fills stall meanwhile so the worker
+    // cannot retarget back to the still-published pre-command tape.
+    bool pinned = false;
+    const TapeSource* pinTape = nullptr;
+    const TapeSource* pinPrevTape = nullptr;
+    int64_t pinFrame = 0;
+  };
+  SoloProducer soloProd_[2];
+  std::mutex soloMutex_;
+  // TapeSource* -> owning shared_ptr, so a fill never dereferences a tape the
+  // control thread has retired (the worker's local copy keeps it mapped).
+  std::vector<std::pair<const TapeSource*, std::shared_ptr<TapeSource>>> soloRegistry_;
+  void registerSoloTape(const std::shared_ptr<TapeSource>& tape);
+  void unregisterSoloTape(const TapeSource* tape);
+  void retargetSoloProducerLocked(int slot, const TapeSource* tapePtr, int64_t startFrame);
+  bool fillSoloBlockLocked(int slot, const TapeSource& tape);
+  bool produceSoloBlock(int slot);
+  void primeSolo(int slot, const std::shared_ptr<TapeSource>& tape, int64_t startFrame);
+  // Consumer state (audio/render thread only).
+  struct SoloConsumer {
+    uint64_t epoch = 0;
+    uint64_t seq = 0;
+    const TapeSource* tapePtr = nullptr;
+    bool started = false;
+  };
+  SoloConsumer soloCons_[2];
+  bool consumeSoloFrame(int slot, const TapeSource* tape, int64_t frame, float& outL, float& outR,
+                        bool& starved, bool enabled);
+
   void emit(EngineEvent ev);
   void release(Resource* resource);
   void clearDeck(DeckSlot& deck);
@@ -468,6 +538,10 @@ class ContinuousEngine {
   // Active deck's tape, published by the render thread each block so the
   // control thread can roll readahead (collectRetired) without reading decks_.
   std::atomic<const TapeSource*> publishedActiveTape_{nullptr};
+  std::atomic<int> publishedActiveDeck_{0};
+  std::atomic<const TapeSource*> publishedStandbyTape_{nullptr};
+  std::atomic<int64_t> publishedStandbySource_{0};
+  std::atomic<uint64_t> soloHits_{0}, soloFallbacks_{0};
   std::atomic<bool> publishedFinished_{false};
   // [LiveMix] under a sequence lock: odd while the single writer (render thread, or the control
   // thread while render is stopped) rewrites it.

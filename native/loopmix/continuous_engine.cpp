@@ -302,17 +302,36 @@ void ContinuousEngine::setPreRenderEnabled(bool enabled) {
 
 void ContinuousEngine::preRenderLoop() {
 #if defined(__ANDROID__) || defined(__linux__)
-  // Best-effort audio-class priority (off the callback thread). A refusal
-  // (no privilege on this host) just leaves the default priority.
+  // Below the render/output threads (-19 URGENT_AUDIO): waking this worker
+  // must never preempt AutoMix-render on the big cores (Wave 5 cbMax). A
+  // refusal (no privilege on this host) just leaves the default priority.
   const pid_t tid = static_cast<pid_t>(::syscall(SYS_gettid));
-  if (::setpriority(PRIO_PROCESS, tid, -19) != 0) ::setpriority(PRIO_PROCESS, tid, -16);
+  if (::setpriority(PRIO_PROCESS, tid, -4) != 0) ::setpriority(PRIO_PROCESS, tid, 0);
   ::prctl(PR_SET_NAME, "AutoMix-prerender", 0, 0, 0);
 #endif
+  auto produceSoloBoth = [this] {
+    const int active = publishedActiveDeck_.load(std::memory_order_acquire);
+    bool did = produceSoloBlock(active);
+    did = produceSoloBlock(1 - active) || did;
+    return did;
+  };
   std::unique_lock<std::mutex> lock(preMutex_);
   while (!preStop_.load(std::memory_order_relaxed)) {
-    preCv_.wait(lock, [this] {
-      return preStop_.load(std::memory_order_relaxed) || !preQueue_.empty();
-    });
+    if (preQueue_.empty()) {
+      // No script to render: keep both solo rings topped up off-audio, then
+      // wait briefly so an arm lands within ~1 ms (the ring absorbs it).
+      lock.unlock();
+      const bool did = produceSoloBoth();
+      lock.lock();
+      if (preStop_.load(std::memory_order_relaxed)) break;
+      if (preQueue_.empty()) {
+        if (!did) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        preCv_.wait_for(lock, std::chrono::milliseconds(1), [this] {
+          return preStop_.load(std::memory_order_relaxed) || !preQueue_.empty();
+        });
+        continue;
+      }
+    }
     if (preStop_.load(std::memory_order_relaxed)) break;
     PreparedScript* script = preQueue_.front();
     preQueue_.pop_front();
@@ -322,12 +341,14 @@ void ContinuousEngine::preRenderLoop() {
            !script->preCancelled.load(std::memory_order_acquire)) {
       if (script->preProducedLocal.load(std::memory_order_acquire) >=
           script->preLimitLocal.load(std::memory_order_acquire)) break;
-      if (producePreRenderBlock(*script)) continue;
+      const bool scriptDid = producePreRenderBlock(*script);
+      const bool soloDid = produceSoloBoth();
+      if (scriptDid) continue;
       if (script->preCancelled.load(std::memory_order_acquire) ||
           script->preProducedLocal.load(std::memory_order_acquire) >=
               script->preLimitLocal.load(std::memory_order_acquire)) break;
+      if (!soloDid) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       // Ring full: poll at 1 kHz instead of spinning a core for the whole mix.
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     lock.lock();
     if (preActive_ == script) preActive_ = nullptr;
@@ -507,6 +528,179 @@ void ContinuousEngine::consumePreRendered(PreparedScript& script, int64_t localF
   }
 }
 
+void ContinuousEngine::registerSoloTape(const std::shared_ptr<TapeSource>& tape) {
+  if (!tape) return;
+  std::lock_guard<std::mutex> lock(soloMutex_);
+  const TapeSource* raw = tape.get();
+  for (const auto& item : soloRegistry_) if (item.first == raw) return;
+  if (soloRegistry_.size() >= 128) return;  // unregistered tapes still play via direct fallback
+  soloRegistry_.emplace_back(raw, tape);
+}
+
+void ContinuousEngine::unregisterSoloTape(const TapeSource* tape) {
+  if (!tape) return;
+  std::lock_guard<std::mutex> lock(soloMutex_);
+  for (auto it = soloRegistry_.begin(); it != soloRegistry_.end(); ++it) {
+    if (it->first == tape) { soloRegistry_.erase(it); return; }
+  }
+}
+
+void ContinuousEngine::retargetSoloProducerLocked(int slot, const TapeSource* tapePtr, int64_t startFrame) {
+  auto& prod = soloProd_[slot];
+  auto& ring = solo_[slot];
+  ++prod.epoch;
+  if (prod.epoch == 0) ++prod.epoch;
+  prod.tapePtr = tapePtr;
+  prod.nextFrame = startFrame;
+  prod.epochStart = startFrame;
+  prod.lastTarget = startFrame;
+  prod.started = true;
+  // Base/start/tape first, epoch last (release): a consumer that sees the new
+  // epoch also sees the base it must reset its cursor to.
+  ring.tape.store(tapePtr, std::memory_order_release);
+  ring.epochStart.store(startFrame, std::memory_order_release);
+  ring.epochBase.store(prod.seqNext, std::memory_order_release);
+  ring.epoch.store(prod.epoch, std::memory_order_release);
+}
+
+bool ContinuousEngine::fillSoloBlockLocked(int slot, const TapeSource& tape) {
+  auto& prod = soloProd_[slot];
+  auto& ring = solo_[slot];
+  if (!prod.started) return false;
+  const uint64_t consumed = ring.consumed.load(std::memory_order_acquire);
+  if (prod.seqNext - consumed >= static_cast<uint64_t>(kSoloBlocks)) return false;  // ring full
+  const int64_t cov = tape.decodedFrames();
+  const int64_t total = tape.totalFrames();
+  if (prod.nextFrame < 0 || prod.nextFrame >= cov || prod.nextFrame >= total) return false;
+  const int64_t avail = std::min(cov, total) - prod.nextFrame;
+  const int count = static_cast<int>(std::min<int64_t>(kSoloBlockFrames, avail));
+  if (count <= 0) return false;
+  auto& block = ring.blocks[static_cast<size_t>(prod.seqNext % static_cast<uint64_t>(kSoloBlocks))];
+  // Only frames below the acquired watermark are touched (monotonic), so a
+  // progressive tape never publishes stale zeros past its decoded edge.
+  for (int i = 0; i < count; ++i) {
+    bool starved = false;
+    tape.readFrame(prod.nextFrame + i, block.pcm[static_cast<size_t>(i) * 2],
+                   block.pcm[static_cast<size_t>(i) * 2 + 1], starved);
+  }
+  block.start = prod.nextFrame;
+  block.count = count;
+  block.epoch = prod.epoch;
+  prod.nextFrame += count;
+  ++prod.seqNext;
+  ring.published.store(prod.seqNext, std::memory_order_release);
+  return true;
+}
+
+bool ContinuousEngine::produceSoloBlock(int slot) {
+  if (slot < 0 || slot > 1) return false;
+  const int active = publishedActiveDeck_.load(std::memory_order_acquire);
+  const TapeSource* targetTape = nullptr;
+  int64_t targetFrame = 0;
+  if (slot == active) {
+    targetTape = publishedActiveTape_.load(std::memory_order_acquire);
+    targetFrame = publishedSource_.load(std::memory_order_acquire);
+  } else {
+    targetTape = publishedStandbyTape_.load(std::memory_order_acquire);
+    targetFrame = publishedStandbySource_.load(std::memory_order_acquire);
+  }
+  if (!targetTape) return false;  // never targeted yet: preserve any primed state
+  std::shared_ptr<TapeSource> tape;
+  {
+    std::lock_guard<std::mutex> lock(soloMutex_);
+    for (const auto& item : soloRegistry_) {
+      if (item.first == targetTape) { tape = item.second; break; }
+    }
+    if (!tape) return false;
+    auto& prod = soloProd_[slot];
+    if (prod.pinned) {
+      if (targetTape == prod.pinTape && targetFrame >= prod.pinFrame) {
+        prod.pinned = false;  // render thread published the primed target
+      } else if (targetTape == prod.pinPrevTape) {
+        return false;  // pre-command published target: stall until apply
+      } else {
+        prod.pinned = false;  // superseded by an unrelated published tape
+      }
+    }
+    if (!prod.started || prod.tapePtr != targetTape || targetFrame < prod.lastTarget ||
+        targetFrame > prod.nextFrame + kSoloBlocks * kSoloBlockFrames) {
+      retargetSoloProducerLocked(slot, targetTape, targetFrame);
+    } else if (targetFrame > prod.nextFrame) {
+      prod.nextFrame = targetFrame;  // consumer outran the producer via fallback
+      prod.lastTarget = targetFrame;
+    } else {
+      prod.lastTarget = targetFrame;
+    }
+    return fillSoloBlockLocked(slot, *tape);
+  }
+}
+
+void ContinuousEngine::primeSolo(int slot, const std::shared_ptr<TapeSource>& tape, int64_t startFrame) {
+  if (!tape || slot < 0 || slot > 1) return;
+  if (!preRenderEnabled_.load(std::memory_order_acquire)) return;
+  registerSoloTape(tape);
+  std::lock_guard<std::mutex> lock(soloMutex_);
+  auto& prod = soloProd_[slot];
+  prod.pinned = true;
+  prod.pinTape = tape.get();
+  prod.pinPrevTape = prod.tapePtr;
+  prod.pinFrame = startFrame;
+  retargetSoloProducerLocked(slot, tape.get(), startFrame);
+  for (int i = 0; i < 32; ++i) {
+    if (!fillSoloBlockLocked(slot, *tape)) break;
+  }
+}
+
+bool ContinuousEngine::consumeSoloFrame(int slot, const TapeSource* tape, int64_t frame, float& outL,
+                                        float& outR, bool& starved, bool enabled) {
+  if (!tape) { outL = 0.f; outR = 0.f; return false; }
+  if (enabled && slot >= 0 && slot <= 1) {
+    auto& ring = solo_[slot];
+    auto& cons = soloCons_[slot];
+    const uint64_t epochPub = ring.epoch.load(std::memory_order_acquire);
+    const TapeSource* tapePub = ring.tape.load(std::memory_order_acquire);
+    // The ring is only usable while the producer's epoch names this tape;
+    // blocks carry no tape id, so a stale-tape epoch must never be read.
+    if (tapePub != tape) {
+      soloFallbacks_.fetch_add(1, std::memory_order_relaxed);
+      return tape->readFrame(frame, outL, outR, starved);
+    }
+    if (!cons.started || cons.epoch != epochPub || cons.tapePtr != tape) {
+      cons.started = true;
+      cons.epoch = epochPub;
+      cons.tapePtr = tape;
+      cons.seq = ring.epochBase.load(std::memory_order_acquire);
+      // Discard every unconsumed block of the old epoch in one store; the
+      // producer cannot reuse a slot the consumer may still read (its full
+      // check is against this counter, and new-epoch seqs start at the base).
+      ring.consumed.store(cons.seq, std::memory_order_release);
+    }
+    const uint64_t published = ring.published.load(std::memory_order_acquire);
+    int guard = 0;
+    while (cons.seq < published && guard++ <= kSoloBlocks + 1) {
+      const auto& block = ring.blocks[static_cast<size_t>(cons.seq % static_cast<uint64_t>(kSoloBlocks))];
+      if (block.epoch != cons.epoch) break;
+      if (frame < block.start) break;
+      if (frame >= block.start + block.count) {
+        ++cons.seq;
+        ring.consumed.store(cons.seq, std::memory_order_release);
+        continue;
+      }
+      const size_t idx = static_cast<size_t>(frame - block.start) * 2;
+      outL = block.pcm[idx];
+      outR = block.pcm[idx + 1];
+      if (frame - block.start + 1 >= block.count) {
+        ++cons.seq;
+        ring.consumed.store(cons.seq, std::memory_order_release);
+      }
+      soloHits_.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+  }
+  soloFallbacks_.fetch_add(1, std::memory_order_relaxed);
+  return tape->readFrame(frame, outL, outR, starved);
+}
+
 void ContinuousEngine::setLimiterCeilingDbtp(float ceilingDbtp) {
   limiter_.setCeilingDbtp(ceilingDbtp);
 }
@@ -534,16 +728,23 @@ void ContinuousEngine::setTransducerBusTrim(bool monoBass, float presenceDb, flo
 
 void ContinuousEngine::loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain,
                                       uint64_t token) {
+  auto primeTape = tape;
   auto* resource = retain(std::move(tape), {}, startSourceFrame);
   Command command{Command::ACTIVE, resource, startSourceFrame, gain};
   command.token = token;
   if (resource && !commands_.push(command)) resources_.pop_back();
-  else if (resource) prefetchWindow(resource->tape.get(), startSourceFrame,
-                                    startSourceFrame + int64_t(sampleRate_) * 48);
+  else if (resource) {
+    prefetchWindow(resource->tape.get(), startSourceFrame,
+                   startSourceFrame + int64_t(sampleRate_) * 48);
+    // Page the first solo blocks in on this (control) thread, before the
+    // render thread can be asked for them.
+    primeSolo(publishedActiveDeck_.load(std::memory_order_acquire), primeTape, startSourceFrame);
+  }
 }
 
 bool ContinuousEngine::loadNextDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain,
                                     uint64_t token) {
+  auto primeTape = tape;
   auto* resource = retain(std::move(tape), {}, startSourceFrame);
   if (!resource) return false;
   Command command{Command::NEXT, resource, startSourceFrame, gain};
@@ -551,6 +752,7 @@ bool ContinuousEngine::loadNextDeck(std::shared_ptr<TapeSource> tape, int64_t st
   if (commands_.push(command)) {
     prefetchWindow(resource->tape.get(), startSourceFrame,
                    startSourceFrame + int64_t(sampleRate_) * 48);
+    primeSolo(1 - publishedActiveDeck_.load(std::memory_order_acquire), primeTape, startSourceFrame);
     return true;
   }
   resources_.pop_back(); return false;
@@ -604,12 +806,14 @@ void ContinuousEngine::clearFallback(bool restoreStandby) {
 }
 
 bool ContinuousEngine::moveTo(std::shared_ptr<TapeSource> tape, int64_t frame, float gain, uint64_t token) {
+  auto primeTape = tape;
   auto* resource = retain(std::move(tape), {}, frame);
   if (!resource) return false;
   Command command{Command::MOVE, resource, frame, gain};
   command.token = token;
   if (commands_.push(command)) {
     prefetchWindow(resource->tape.get(), frame, frame + int64_t(sampleRate_) * 48);
+    primeSolo(0, primeTape, frame);
     return true;
   }
   resources_.pop_back();
@@ -627,9 +831,14 @@ bool ContinuousEngine::seekActiveDeck(int64_t sourceFrame, float gain) {
   // the prefetch. No match just skips the optimization (collectRetired's
   // rolling prefetch follows the published source frame after the seek).
   const TapeSource* active = publishedActiveTape_.load(std::memory_order_acquire);
-  if (active && std::any_of(resources_.begin(), resources_.end(),
-                            [active](const auto& item) { return item->tape.get() == active; }))
+  const auto found = active ? std::find_if(resources_.begin(), resources_.end(),
+                            [active](const auto& item) { return item->tape.get() == active; })
+                            : resources_.end();
+  if (found != resources_.end()) {
     prefetchWindow(active, sourceFrame, sourceFrame + int64_t(sampleRate_) * 48);
+    primeSolo(publishedActiveDeck_.load(std::memory_order_acquire), (*found)->tape,
+              std::max<int64_t>(0, sourceFrame));
+  }
   return true;
 }
 
@@ -659,6 +868,9 @@ void ContinuousEngine::collectRetired() {
     if (found != resources_.end()) {
       // Quiesce the pre-render worker before the script's memory is released.
       if ((*found)->script) detachPreRender((*found)->script.get());
+      // The solo registry copy is the worker's lifetime guarantee; drop it
+      // under the producer mutex before the Resource's own ref goes away.
+      if ((*found)->tape) unregisterSoloTape((*found)->tape.get());
       resources_.erase(found);
     }
   }
@@ -1228,7 +1440,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         if (doOriginFade && (localFrame + i) < joinFadeFrames_ && outDeck.tape) {
           float soloL = 0.f, soloR = 0.f;
           bool starved = false;
-          outDeck.tape->readFrame(outDeck.sourceFrame, soloL, soloR, starved);
+          consumeSoloFrame(activeDeck_, outDeck.tape, outDeck.sourceFrame, soloL, soloR, starved, preEnabled);
           const float soloLevel = soloGain(outDeck, engineFrame_ + i);
           soloL *= soloLevel;
           soloR *= soloLevel;
@@ -1337,7 +1549,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     for (int i = 0; i < sub; ++i) {
       if (sourceFrames) sourceFrames[offset + i] = cur.sourceFrame;
       float preL = 0.f, preR = 0.f;
-      const bool available = cur.tape->readFrame(cur.sourceFrame, preL, preR, starvedBlock);
+      const bool available = consumeSoloFrame(activeDeck_, cur.tape, cur.sourceFrame, preL, preR, starvedBlock, preEnabled);
       const float gain = soloGain(cur, engineFrame_ + i);
       preL *= gain;
       preR *= gain;
@@ -1347,7 +1559,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
                                    static_cast<float>(fallbackLength_), 0.f, 1.f);
         float inL = 0.f, inR = 0.f;
         bool inStarved = false;
-        if (standby.tape && standby.tape->readFrame(standby.sourceFrame, inL, inR, inStarved)) ++standby.sourceFrame;
+        if (consumeSoloFrame(1 - activeDeck_, standby.tape, standby.sourceFrame, inL, inR, inStarved, preEnabled)) ++standby.sourceFrame;
         const float inLevel = soloGain(standby, engineFrame_ + i);
         const float wOut = std::cos(u * kHalfPi), wIn = std::sin(u * kHalfPi);
         preL = wOut * preL + wIn * inL * inLevel;
@@ -1392,6 +1604,9 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
   }
   publishedSource_.store(decks_[activeDeck_].sourceFrame, std::memory_order_release);
   publishedActiveTape_.store(decks_[activeDeck_].tape, std::memory_order_release);
+  publishedActiveDeck_.store(activeDeck_, std::memory_order_release);
+  publishedStandbyTape_.store(decks_[1 - activeDeck_].tape, std::memory_order_release);
+  publishedStandbySource_.store(decks_[1 - activeDeck_].sourceFrame, std::memory_order_release);
   publishedFinished_.store(finished_, std::memory_order_release);
   publishedFrame_.store(engineFrame_, std::memory_order_release);
   publishLiveMix();

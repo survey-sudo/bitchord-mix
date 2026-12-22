@@ -8,10 +8,17 @@
 // underrun, or fallback-produced divergence exits nonzero.
 //
 //   pre_render_parity_test
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE  // mkdtemp under -std=c++20 (strict ANSI) on glibc
+#endif
 #include "loopmix/continuous_engine.h"
+#include "loopmix/tape_file.h"
+
+#include <unistd.h>
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -109,6 +116,8 @@ struct RenderResult {
   std::vector<int64_t> source;
   std::vector<int64_t> incoming;
   std::vector<EngineEvent> events;
+  uint64_t soloHits = 0;
+  uint64_t soloFallbacks = 0;
 };
 
 RenderResult renderWith(bool preRender, const std::shared_ptr<TapeSource>& out,
@@ -144,6 +153,8 @@ RenderResult renderWith(bool preRender, const std::shared_ptr<TapeSource>& out,
     while (engine.popEvent(e)) result.events.push_back(e);
   }
   underruns = engine.preRenderUnderruns();
+  result.soloHits = engine.soloRingHits();
+  result.soloFallbacks = engine.soloDirectFallbacks();
   return result;
 }
 
@@ -191,8 +202,122 @@ void scenario(const char* id, Kind kind) {
   CHECK(sync.incoming == pre.incoming, "%s: incomingFrames differ", id);
   compareEvents(sync.events, pre.events, id);
   CHECK(underPre == 0, "%s: pre-render underruns=%llu", id, (unsigned long long)underPre);
+  // Solo B tail (past the handover) must come from the pre-reader RAM ring
+  // when enabled, and never from it when disabled.
+  CHECK(pre.soloHits > 0, "%s: enabled solo ring never hit (fallbacks=%llu)", id,
+        (unsigned long long)pre.soloFallbacks);
+  CHECK(sync.soloHits == 0, "%s: disabled solo ring hit %llu times", id,
+        (unsigned long long)sync.soloHits);
   std::printf("%s: sync events=%zu pre events=%zu underruns=%llu %s\n", id, sync.events.size(),
               pre.events.size(), (unsigned long long)underPre, failures ? "(see FAIL above)" : "OK");
+}
+// Solo-only transport: seek, move and the gapless join must be bit-identical
+// with the pre-reader on and off, and the ring must actually serve frames.
+void scenarioSolo() {
+  auto run = [](bool enabled) {
+    auto a = makeTape("A", 220, 20);
+    auto b = makeTape("B", 331, 20);
+    RenderResult result;
+    ContinuousEngine engine(kRate);
+    engine.setPreRenderEnabled(enabled);
+    engine.loadActiveDeck(a, 0, 1.f, 1);
+    const int64_t total = 3 * int64_t(kRate) + 17 * int64_t(kRate) +
+                          1000;  // 3x1s legs + B-to-EOF (17 s left) + 1000 frames of A past the join
+    result.pcm.assign(static_cast<size_t>(total) * 2, 0.f);
+    result.source.assign(static_cast<size_t>(total), -2);
+    result.incoming.assign(static_cast<size_t>(total), -2);
+    int64_t done = 0;
+    auto play = [&](int64_t frames) {
+      for (int64_t n = 0; n < frames && done < total; n += 480) {
+        const int chunk = static_cast<int>(std::min<int64_t>(480, std::min(frames - n, total - done)));
+        engine.renderBlock(result.pcm.data() + static_cast<size_t>(done) * 2, chunk, nullptr,
+                           result.source.data() + done, result.incoming.data() + done);
+        done += chunk;
+      }
+    };
+    play(kRate);  // A solo from 0
+    CHECK(engine.seekActiveDeck(5 * int64_t(kRate)), "solo seek refused");
+    play(kRate);  // A solo from 5 s
+    CHECK(engine.moveTo(b, 2 * int64_t(kRate), 1.f, 2), "solo move refused");
+    play(kRate);  // B solo from 2 s
+    CHECK(engine.loadNextDeck(a, 1000, 1.f, 3), "solo next refused");
+    play(total - done);  // B to EOF, gapless into A@1000
+    EngineEvent e;
+    while (engine.popEvent(e)) result.events.push_back(e);
+    result.soloHits = engine.soloRingHits();
+    result.soloFallbacks = engine.soloDirectFallbacks();
+    bool gapless = false;
+    for (const auto& ev : result.events) gapless |= ev.type == EngineEvent::Type::GAPLESS_BOUNDARY;
+    CHECK(gapless, "solo: no gapless boundary");
+    return result;
+  };
+  auto sync = run(false);
+  auto pre = run(true);
+  CHECK(sync.pcm.size() == pre.pcm.size() && !sync.pcm.empty(), "solo: size mismatch");
+  if (sync.pcm.size() == pre.pcm.size()) {
+    size_t firstDiff = sync.pcm.size();
+    for (size_t i = 0; i < sync.pcm.size(); ++i) {
+      if (std::memcmp(&sync.pcm[i], &pre.pcm[i], sizeof(float)) != 0) { firstDiff = i; break; }
+    }
+    CHECK(firstDiff == sync.pcm.size(), "solo: PCM differs at sample %zu", firstDiff);
+  }
+  CHECK(sync.source == pre.source, "solo: sourceFrames differ");
+  CHECK(sync.incoming == pre.incoming, "solo: incomingFrames differ");
+  CHECK(pre.soloHits > 0, "solo: enabled ring never hit (fallbacks=%llu)",
+        (unsigned long long)pre.soloFallbacks);
+  CHECK(sync.soloHits == 0, "solo: disabled ring hit %llu times", (unsigned long long)sync.soloHits);
+  std::printf("solo: hits=%llu fallbacks=%llu %s\n", (unsigned long long)pre.soloHits,
+              (unsigned long long)pre.soloFallbacks, failures ? "(see FAIL above)" : "OK");
+}
+
+// Progressive tape: the pre-reader must never publish frames past the
+// decodedFrames watermark; starved frames hold position exactly as before.
+void scenarioProgressive() {
+  char temp[] = "/tmp/bitchord-solo-prog-XXXXXX";
+  if (!::mkdtemp(temp)) { CHECK(false, "progressive: mkdtemp failed"); return; }
+  const std::string path = std::string(temp) + "/prog.pcm";
+  constexpr int64_t kHalf = 48000, kTotal = 96000;
+  std::vector<float> pcm(static_cast<size_t>(kTotal) * 2);
+  for (int64_t i = 0; i < kTotal; ++i) {
+    pcm[2 * i] = float(i + 1) / 65536.f;
+    pcm[2 * i + 1] = -pcm[2 * i];
+  }
+  std::string err;
+  TapeFileWriter writer;
+  CHECK(writer.create(path, kTotal, nullptr, kRate, err), "progressive create: %s", err.c_str());
+  CHECK(writer.append(pcm.data(), kHalf), "progressive append half");
+  auto reader = std::make_shared<TapeSource>();
+  CHECK(reader->openMmap(path, kRate, err), "progressive open: %s", err.c_str());
+  {
+    ContinuousEngine engine(kRate);
+    engine.loadActiveDeck(reader, kHalf - 10);
+    std::vector<float> out(40), pre(40);
+    engine.renderBlock(out.data(), 20, pre.data());
+    for (int i = 0; i < 10; ++i)
+      CHECK(pre[2 * i] == pcm[2 * (kHalf - 10 + i)] && pre[2 * i + 1] == pcm[2 * (kHalf - 10 + i) + 1],
+            "progressive: decoded frame %d wrong", i);
+    for (int i = 10; i < 20; ++i)
+      CHECK(pre[2 * i] == 0.f && pre[2 * i + 1] == 0.f, "progressive: starved frame %d not silent", i);
+    CHECK(engine.bufferedSilence() == 10, "progressive: bufferedSilence=%lld want 10",
+          (long long)engine.bufferedSilence());
+    CHECK(engine.currentSourceFrame() == kHalf, "progressive: source advanced past watermark");
+    CHECK(writer.append(pcm.data() + kHalf * 2, kTotal - kHalf), "progressive append rest");
+    engine.renderBlock(out.data(), 20, pre.data());
+    for (int i = 0; i < 20; ++i)
+      CHECK(pre[2 * i] == pcm[2 * (kHalf + i)] && pre[2 * i + 1] == pcm[2 * (kHalf + i) + 1],
+            "progressive: post-append frame %d wrong", i);
+    CHECK(engine.currentSourceFrame() == kHalf + 20, "progressive: source after append");
+    CHECK(engine.seekActiveDeck(0), "progressive seek refused");
+    engine.renderBlock(out.data(), 20, pre.data());
+    for (int i = 0; i < 20; ++i)
+      CHECK(pre[2 * i] == pcm[2 * i] && pre[2 * i + 1] == pcm[2 * i + 1],
+            "progressive: post-seek frame %d wrong", i);
+  }
+  writer.close(true);
+  reader.reset();
+  ::unlink(path.c_str());
+  ::rmdir(temp);
+  std::printf("progressive: %s\n", failures ? "(see FAIL above)" : "OK");
 }
 }  // namespace
 
@@ -201,6 +326,8 @@ int main() {
   scenario("stretch", Kind::kStretch);
   scenario("ramp", Kind::kRamp);
   scenario("loop", Kind::kLoop);
+  scenarioSolo();
+  scenarioProgressive();
   if (failures) {
     std::fprintf(stderr, "PRE_RENDER_PARITY_FAIL failures=%d\n", failures);
     return 1;
