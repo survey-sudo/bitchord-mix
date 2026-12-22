@@ -16,8 +16,10 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.music.bitchord.BitChordApplication
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.model.QueueTier
+import com.music.bitchord.data.model.Song
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.playback.ACTION_CLEAR_BOUNDED_CONTEXT
+import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.PlaybackService
 import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.StableSessionPlayer
@@ -35,7 +37,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
@@ -45,11 +49,12 @@ import java.util.UUID
 /**
  * Capture-QA receiver for the signed qaRelease build (flavor `qa`, vc170).
  *
- * Deliberately NOT devctl: this class exposes exactly four pinned actions and
- * nothing arbitrary. Delivery is gated by android.permission.DUMP in the
- * merged manifest (shell holds it; third-party apps cannot), mirroring
- * DownloadTestReceiver. ARM and PAIR additionally require an explicit
- * `confirm` extra so a stray broadcast cannot start a capture or a queue.
+ * Deliberately NOT devctl: this class exposes only the narrow QA actions below
+ * (no generic devctl/command surface). Delivery is gated by
+ * android.permission.DUMP in the merged manifest (shell holds it; third-party
+ * apps cannot), mirroring DownloadTestReceiver. ARM and PAIR additionally
+ * require an explicit `confirm` extra so a stray broadcast cannot start a
+ * capture or a queue.
  *
  * Call path (identical tap to devDebug's qa-capture, reached without devctl):
  *   ARM_CAPTURE -> DevOverrides.engine -> EnginePlayer.startQaPreSinkCapture
@@ -67,6 +72,11 @@ import java.util.UUID
  *   PAIR_ONKISS  -> LocalMediaRepository library -> QaCapturePolicy match ->
  *                   MediaController pair queue (same sequence as
  *                   DevctlCommands' "pair" branch)
+ *   PAIR         -> generic outId/inId (or outTitle/inTitle fallback) library
+ *                   lookup with the same queue sequence; unknown mediaIds
+ *                   refuse with `Unknown library mediaId` and queue nothing
+ *   LIST_LIBRARY -> read-only `qa/library_index.json` dump (mediaId, title,
+ *                   artist, durationMs) for host manifest mapping
  *
  * Files land in app-specific external storage
  * (`Android/data/<pkg>/files/qa/`): private to this app for other apps, and
@@ -108,6 +118,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
             }
             ACTION_STATUS -> status(context)
             ACTION_PAIR -> pairOneKiss(context, intent)
+            ACTION_PAIR_GENERIC -> pairGeneric(context, intent)
+            ACTION_LIST_LIBRARY -> listLibrary(context)
             else -> throw IllegalArgumentException("unknown QA action: $action")
         }
 
@@ -207,6 +219,7 @@ class QaCaptureReceiver : BroadcastReceiver() {
         val step: String?,
         val planId: String?,
         val generation: Long?,
+        val diagnostics: Map<String, Any?> = emptyMap(),
     )
 
     /**
@@ -292,6 +305,7 @@ class QaCaptureReceiver : BroadcastReceiver() {
                         step = it.stepName(),
                         planId = it.planId(),
                         generation = it.generationNow(),
+                        diagnostics = it.qaDiagnostics(),
                     )
                 }
                 // QA adds a guard around the live snapshot. Use one facade,
@@ -344,6 +358,18 @@ class QaCaptureReceiver : BroadcastReceiver() {
         } else {
             null
         }
+        // Audio callback histogram / lostEvents / ERB timing / pre-sink true peak / active route:
+        // engine-provided when the engine is live, with a fresh route snapshot that is always
+        // present even while the engine is idle or not yet entered.
+        val diagnostics = (snap?.diagnostics ?: emptyMap<String, Any?>()).toMutableMap()
+        val routeSnapshot = AudioOutputStatus.current.value
+        if (diagnostics["routeType"] == null) {
+            diagnostics["routeType"] = AudioOutputStatus.routeType(routeSnapshot)
+            diagnostics["routeCeilingDbtp"] = AudioOutputStatus.mixLimiterCeilingDb(routeSnapshot)
+        }
+        if (diagnostics["preSinkTruePeakDbtp"] == null && snap == null) {
+            diagnostics["preSinkTruePeakDbtp"] = null
+        }
 
         // One synchronized sample: engine heard/shown state, the UI's live
         // reading and the (persistent) controller's displayed position are read
@@ -391,6 +417,7 @@ class QaCaptureReceiver : BroadcastReceiver() {
             put("heardClockMsRaw", snap?.heardFrame?.let(QaCapturePolicy::framesToMsRaw)?.let(::JsonPrimitive) ?: JsonNull)
             put("captureArmed", JsonPrimitive(synchronized(stateLock) { armed }))
             put("captureDeadlineWallMs", JsonPrimitive(synchronized(stateLock) { deadlineMs }))
+            for ((key, value) in diagnostics) putAny(key, value)
         }
         synchronized(traceLock) {
             File(qaDir(context), TRACE_FILE).appendText(line.toString() + "\n")
@@ -420,22 +447,24 @@ class QaCaptureReceiver : BroadcastReceiver() {
             put("headClockMsRaw", head?.let(QaCapturePolicy::framesToMsRaw)?.toString() ?: "null")
             put("sourceClockMsRaw", source?.let(QaCapturePolicy::framesToMsRaw)?.toString() ?: "null")
             put("heardClockMsRaw", snap?.heardFrame?.let(QaCapturePolicy::framesToMsRaw)?.toString() ?: "null")
+            for ((key, value) in diagnostics) put(key, value?.toString() ?: "null")
             controllerError?.let { put("controllerError", it) }
             snap?.statusLine?.let { put("engineStatus", it) }
         }
     }
 
-    private suspend fun pairOneKiss(context: Context, intent: Intent): Map<String, String> {
-        require(intent.getStringExtra(EXTRA_CONFIRM) == CONFIRM_PAIR) {
-            "refused: PAIR_ONKISS needs confirm=$CONFIRM_PAIR extra"
-        }
-        val library = (LocalMediaRepository.getDownloadedSongs(context) +
-            LocalMediaRepository.getLocalMusic(context)).distinctBy { it.videoId }
-        val match = QaCapturePolicy.matchOneKissPair(library.map { Triple(it.title, it.artist, it.videoId) })
-        val found = when (match) {
-            is QaCapturePolicy.PairMatch.Found -> match
-            is QaCapturePolicy.PairMatch.Refused -> throw IllegalStateException("pair refused: ${match.reason}")
-        }
+    private suspend fun library(context: Context): List<Song> =
+        (LocalMediaRepository.getDownloadedSongs(context) + LocalMediaRepository.getLocalMusic(context))
+            .distinctBy { it.videoId }
+            .sortedWith(compareBy<Song> { it.title.lowercase() }.thenBy { it.videoId })
+
+    /** Shared bounded-context pair queue sequence (devctl `pair` branch semantics). */
+    private suspend fun queuePair(
+        context: Context,
+        library: List<Song>,
+        found: QaCapturePolicy.PairMatch.Found,
+        note: String,
+    ): Map<String, String> {
         val byId = library.associateBy { it.videoId }
         val pairItems = listOf(found.outId, found.inId).mapIndexed { index, id ->
             QueueShuffle.withQueueMetadata(
@@ -472,8 +501,92 @@ class QaCaptureReceiver : BroadcastReceiver() {
             "outTitle" to found.outTitle,
             "inId" to found.inId,
             "inTitle" to found.inTitle,
-            "note" to "prepared paused like devctl pair; play to enter engine, then ARM_CAPTURE",
+            "note" to note,
         )
+    }
+
+    private suspend fun pairOneKiss(context: Context, intent: Intent): Map<String, String> {
+        require(intent.getStringExtra(EXTRA_CONFIRM) == CONFIRM_PAIR) {
+            "refused: PAIR_ONKISS needs confirm=$CONFIRM_PAIR extra"
+        }
+        val library = library(context)
+        val match = QaCapturePolicy.matchOneKissPair(library.map { Triple(it.title, it.artist, it.videoId) })
+        val found = when (match) {
+            is QaCapturePolicy.PairMatch.Found -> match
+            is QaCapturePolicy.PairMatch.Refused -> throw IllegalStateException("pair refused: ${match.reason}")
+        }
+        return queuePair(
+            context, library, found,
+            "prepared paused like devctl pair; play to enter engine, then ARM_CAPTURE",
+        )
+    }
+
+    /**
+     * Generic PAIR: `outId` + `inId` library mediaIds (validated against the downloaded
+     * library with devctl `pair` semantics), with an exact-title fallback (`outTitle`/
+     * `inTitle`, or `title` for the outgoing side) when an id extra is absent.
+     */
+    private suspend fun pairGeneric(context: Context, intent: Intent): Map<String, String> {
+        require(intent.getStringExtra(EXTRA_CONFIRM) == CONFIRM_PAIR_GENERIC) {
+            "refused: PAIR needs confirm=$CONFIRM_PAIR_GENERIC extra"
+        }
+        val library = library(context)
+        val match = QaCapturePolicy.resolvePair(
+            tracks = library.map {
+                QaCapturePolicy.LibraryTrack(
+                    mediaId = it.videoId,
+                    title = it.title,
+                    artist = it.artist,
+                    durationMs = QaCapturePolicy.parseDurationMs(it.durationText),
+                )
+            },
+            outId = intent.getStringExtra(EXTRA_OUT_ID),
+            inId = intent.getStringExtra(EXTRA_IN_ID),
+            outTitle = intent.getStringExtra(EXTRA_OUT_TITLE) ?: intent.getStringExtra(EXTRA_TITLE),
+            inTitle = intent.getStringExtra(EXTRA_IN_TITLE),
+        )
+        val found = when (match) {
+            is QaCapturePolicy.PairMatch.Found -> match
+            is QaCapturePolicy.PairMatch.Refused -> throw IllegalStateException("pair refused: ${match.reason}")
+        }
+        return queuePair(
+            context, library, found,
+            "prepared paused like devctl pair; play to enter engine, then ARM_CAPTURE",
+        )
+    }
+
+    /** Read-only library index for host-side manifest -> device mediaId mapping. */
+    private suspend fun listLibrary(context: Context): Map<String, String> {
+        val library = library(context)
+        val file = File(qaDir(context), LIBRARY_FILE)
+        val array = buildJsonArray {
+            for (song in library) {
+                add(buildJsonObject {
+                    put("mediaId", song.videoId)
+                    put("title", song.title)
+                    put("artist", song.artist)
+                    val durationMs = QaCapturePolicy.parseDurationMs(song.durationText)
+                    put("durationMs", durationMs?.let(::JsonPrimitive) ?: JsonNull)
+                })
+            }
+        }
+        file.writeText(array.toString())
+        return mapOf(
+            "libraryCount" to library.size.toString(),
+            "path" to file.absolutePath,
+        )
+    }
+
+    private fun JsonObjectBuilder.putAny(key: String, value: Any?) {
+        when (value) {
+            null -> put(key, JsonNull)
+            is Boolean -> put(key, JsonPrimitive(value))
+            is Int -> put(key, JsonPrimitive(value))
+            is Long -> put(key, JsonPrimitive(value))
+            is Float -> if (value.isFinite()) put(key, JsonPrimitive(value)) else put(key, JsonNull)
+            is Double -> if (value.isFinite()) put(key, JsonPrimitive(value)) else put(key, JsonNull)
+            else -> put(key, JsonPrimitive(value.toString()))
+        }
     }
 
     private fun writeStatus(context: Context, action: String, ok: Boolean, details: Map<String, String>) {
@@ -497,11 +610,19 @@ class QaCaptureReceiver : BroadcastReceiver() {
         const val ACTION_STOP = "com.music.bitchord.qa.STOP_CAPTURE"
         const val ACTION_STATUS = "com.music.bitchord.qa.STATUS"
         const val ACTION_PAIR = "com.music.bitchord.qa.PAIR_ONKISS"
+        const val ACTION_PAIR_GENERIC = "com.music.bitchord.qa.PAIR"
+        const val ACTION_LIST_LIBRARY = "com.music.bitchord.qa.LIST_LIBRARY"
 
         const val EXTRA_CONFIRM = "confirm"
         const val CONFIRM_ARM = "ARM"
         const val CONFIRM_PAIR = "PAIR_ONKISS"
+        const val CONFIRM_PAIR_GENERIC = "PAIR"
         const val EXTRA_DURATION_SEC = "duration_sec"
+        const val EXTRA_OUT_ID = "outId"
+        const val EXTRA_IN_ID = "inId"
+        const val EXTRA_OUT_TITLE = "outTitle"
+        const val EXTRA_IN_TITLE = "inTitle"
+        const val EXTRA_TITLE = "title"
 
         private const val TAG = "QaCapture"
         private const val QA_DIR = "qa"
@@ -509,6 +630,7 @@ class QaCaptureReceiver : BroadcastReceiver() {
         private const val PLAN_FILE = "plan.json"
         private const val STATUS_FILE = "qa_status.properties"
         private const val TRACE_FILE = "sync_trace.jsonl"
+        private const val LIBRARY_FILE = "library_index.json"
 
         private val json = Json { encodeDefaults = true; ignoreUnknownKeys = false }
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

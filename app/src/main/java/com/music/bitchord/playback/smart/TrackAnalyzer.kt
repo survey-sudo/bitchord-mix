@@ -45,6 +45,8 @@ import com.music.bitchord.djmix.core.analysis.BeatVerificationResult
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.AutomixTelemetry
+import com.music.bitchord.playback.ProcessMemory
+import com.music.bitchord.playback.engine.EngineQaMetrics
 import com.music.bitchord.playback.mediaIdIn
 import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
 import com.music.bitchord.playback.djmix.PrepPriority
@@ -226,6 +228,22 @@ class TrackAnalyzer(
                 Build.FINGERPRINT ?: "unknown",
                 File(cacheDir, "ort-accelerator-cert.txt"),
             )
+            AcceleratorCertifier.onCertified = { record, wallMs ->
+                runCatching {
+                    AutomixTelemetry.event("mix.certifier", mapOf(
+                        "stage" to "probe",
+                        "modelKey" to record.modelKey,
+                        "provider" to record.provider.name,
+                        "reason" to record.reason,
+                        "cpuElapsedMs" to record.cpuElapsedMs,
+                        "xnnpackElapsedMs" to record.xnnpackElapsedMs,
+                        "certifyElapsedMs" to (record.cpuElapsedMs + record.xnnpackElapsedMs),
+                        "probeWallMs" to wallMs,
+                        "rmsError" to record.rmsError.takeIf { it.isFinite() },
+                        "recordCount" to AcceleratorCertifier.recordsSnapshot().size,
+                    ) + ProcessMemory.snapshotFields() + EngineQaMetrics.erbFields())
+                }
+            }
         }.onFailure {
             acceleratorCertConfigured.set(false)
             Log.w(TAG, "accelerator certification setup skipped", it)
@@ -792,9 +810,11 @@ class TrackAnalyzer(
                 stemTelemetry(outId, inId, id, start, "window", 0, "deferred", detail = "budget_$deferReason")
                 return false
             }
+            val memoryTrace = ProcessMemory.Trace.start()
             val thermalInterrupted = AtomicBoolean(false)
             val yielded = AtomicBoolean(false)
             val windowReady = AtomicBoolean(false)
+            try {
             do {
                 thermalInterrupted.set(false)
                 yielded.set(false)
@@ -813,7 +833,8 @@ class TrackAnalyzer(
                         },
                         onWaiting = { reason ->
                             Log.i(TAG, "stem window held: reason=$reason track=$id start=${"%.1f".format(Locale.ROOT, start)}s")
-                            stemTelemetry(outId, inId, id, start, "yield", 0, reason)
+                            stemTelemetry(outId, inId, id, start, "yield", 0, reason,
+                                memoryFields = memoryTrace.fields())
                         },
                     )) return false
                 if (!stemMemorySufficient(128L * 1024 * 1024)) return false
@@ -880,7 +901,7 @@ class TrackAnalyzer(
                                     cacheTrackId = pcm.assetVersion?.let { stemAssetKey(id, it) } ?: id,
                                     onStage = { stage, ms, status ->
                                         stemTelemetry(outId, inId, id, window.first, stage, ms, status,
-                                            detail = abortCause.get())
+                                            detail = abortCause.get(), memoryFields = memoryTrace.fields())
                                     },
                                 ) },
                                 onResult = { start, status, stems ->
@@ -889,7 +910,8 @@ class TrackAnalyzer(
                                     windowReady.set(stems != null && !abort() &&
                                         (stems.stemCount >= 4 || !wantFourForWindow || !stemSeparator.fourStemAllowed()))
                                     stemTelemetry(outId, inId, id, start, "window", elapsedNow() - began, status,
-                                        stems?.stemCount ?: 0, detail = abortCause.get())
+                                        stems?.stemCount ?: 0, detail = abortCause.get(),
+                                        memoryFields = memoryTrace.fields())
                                     if (stems != null && !abort()) runCatching { onStemCacheUpdated?.invoke(id) }
                                 },
                             )
@@ -910,6 +932,9 @@ class TrackAnalyzer(
                 currentCoroutineContext().ensureActive()
                 if (memoryGeneration != stemMemoryGeneration.get() || !stemsEnabled()) return false
             } while (thermalInterrupted.get() || yielded.get())
+            } finally {
+                memoryTrace.close()
+            }
             complete = complete && windowReady.get()
         }
         return complete
@@ -926,10 +951,11 @@ class TrackAnalyzer(
     }.getOrDefault(false)
 
     private fun stemTelemetry(outId: String, inId: String, id: String, start: Double, stage: String,
-        ms: Long, status: String, count: Int = 0, detail: String? = null) {
-        val base = mapOf("outId" to outId, "inId" to inId, "trackId" to id,
+        ms: Long, status: String, count: Int = 0, detail: String? = null,
+        memoryFields: Map<String, Any?> = ProcessMemory.snapshotFields()) {
+        val base: Map<String, Any?> = mapOf("outId" to outId, "inId" to inId, "trackId" to id,
             "startSec" to start, "stage" to stage, "status" to status, "elapsedMs" to ms.coerceAtLeast(0),
-            "stemCount" to count, "backend" to "cpu")
+            "stemCount" to count, "backend" to "cpu") + memoryFields + EngineQaMetrics.erbFields()
         // `detail` is why a window stopped (e.g. yield_analysis, pair_changed, low_memory), so a wasted
         // SCNet run is attributable from telemetry instead of looking like "absent".
         AutomixTelemetry.event("mix.stems", if (detail != null) base + ("detail" to detail) else base)
@@ -1511,6 +1537,7 @@ class TrackAnalyzer(
 
         val pool = if (usableComplete) executor else headExecutor
         val urgentPass1 = !usableComplete
+        val memTrace = ProcessMemory.Trace.start()
         try { pool.execute {
             urgentPass1Thread.set(urgentPass1)
             // Keep foreground pair analysis out of Android's throttled bg cgroup (where
@@ -1533,7 +1560,7 @@ class TrackAnalyzer(
                 Log.i(TAG, "analysis.work.start track=$trackId task=$seqAtQueue queueMs=${elapsedNow() - work.queuedAtMs}")
                 AutomixTelemetry.event("mix.analysis.work", mapOf("trackId" to trackId, "task" to seqAtQueue,
                     "stage" to "start", "completeSource" to usableComplete,
-                    "queueMs" to elapsedNow() - work.queuedAtMs))
+                    "queueMs" to elapsedNow() - work.queuedAtMs) + memTrace.fields() + EngineQaMetrics.erbFields())
                 // A newly requested current pair always supersedes queued lookahead.
                 if (lookahead && (requestSeq.get() != seqAtQueue || running.any { it != trackId })) return@execute
                 if (!AutomixModels.isReady()) {
@@ -1737,11 +1764,13 @@ class TrackAnalyzer(
                 AutomixTelemetry.event("mix.analysis.work", mapOf("trackId" to trackId, "task" to seqAtQueue,
                     "stage" to "end", "cancelled" to work.cancelled,
                     "deadline" to work.expired(elapsedNow(), deadlineOf(usableComplete)),
-                    "usable" to (results[trackId]?.isUsable == true)))
+                    "usable" to (results[trackId]?.isUsable == true)) + memTrace.fields() + EngineQaMetrics.erbFields())
+                memTrace.close()
                 emitUpdate(trackId)
                 if (running.isEmpty()) scheduleModelReaper()
             }
         } } catch (error: java.util.concurrent.RejectedExecutionException) {
+            memTrace.close()
             running.finish(work)
             headRendition?.let { headAnalyzer.headAttempts.remove(it.key) }
             emitUpdate(trackId)

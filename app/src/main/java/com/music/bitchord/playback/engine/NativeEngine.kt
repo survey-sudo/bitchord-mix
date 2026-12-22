@@ -41,6 +41,12 @@ internal object NativeEngine {
     external fun collect(handle: Long): Int
     /** Tightest render-ahead in ms since the last call (-1 if none); resets on read. */
     external fun lead(handle: Long): Int
+    /**
+     * QA/G4 diagnostics into [out] (10 values): callback p50Us, p95Us, p99Us, maxUs, callbackCount,
+     * lostEvents, ERB last/max/total elapsed us, ERB calls. Lock-free native atomics; never
+     * called from the audio thread.
+     */
+    external fun callbackStats(handle: Long, out: LongArray)
     external fun poll(handle: Long, data: LongArray): String?
     /**
      * The mix the native engine holds right now, into [data] (9 values): state (0 none, 1 armed,

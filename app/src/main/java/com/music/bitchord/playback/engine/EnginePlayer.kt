@@ -380,6 +380,8 @@ internal class EnginePlayer(
                     lastLead = NativeEngine.lead(out.handle)
                     // After the events: the state they led to, as the render thread left it.
                     val live = LongArray(9).also { NativeEngine.live(out.handle, it) }
+                    // QA/G4 diagnostics snapshot (throttled inside): callback histogram, lostEvents, ERB timers.
+                    out.refreshQaMetrics()
                     Triple(batch, late, live)
                 }
                 if (epoch != token) continue
@@ -549,6 +551,11 @@ internal class EnginePlayer(
         refreshVolatileStatus()
         if (name in LOGCAT_EVENTS) android.util.Log.i("BitChordEngine", line)
         val step = attempt.name
+        // Captured synchronously: the telemetry write below is async and the output may be gone by then.
+        val routeSnapshot = AudioOutputStatus.current.value
+        val routeType = AudioOutputStatus.routeType(routeSnapshot)
+        val routeCeilingDbtp = AudioOutputStatus.mixLimiterCeilingDb(routeSnapshot)
+        val preSinkTruePeakDbtp: Float? = output?.preSinkTruePeakDbtp
         scope.launch(Dispatchers.IO) {
             telemetry?.emit(TelemetryEventType.MIX_TIMING, state = name,
                 generation = gen, outId = a.orEmpty(), inId = b.orEmpty(), detail = line)
@@ -557,9 +564,16 @@ internal class EnginePlayer(
             if (name in ROUTE_EVENTS) {
                 val telemetryName = if (name == "ENGINE_THERMAL_DEFERRED") "engine.thermal_deferred"
                     else "engine.${name.lowercase()}"
-                AutomixTelemetry.event(telemetryName,
-                    mapOf("generation" to gen, "outId" to a, "inId" to b, "step" to step, "frame" to frame,
-                        "takeoverLagFrames" to takeoverLagFrames, "detail" to detail))
+                val fields = mutableMapOf<String, Any?>(
+                    "generation" to gen, "outId" to a, "inId" to b, "step" to step, "frame" to frame,
+                    "takeoverLagFrames" to takeoverLagFrames, "detail" to detail,
+                )
+                if (name == "HANDOVER") {
+                    fields["routeType"] = routeType
+                    fields["routeCeilingDbtp"] = routeCeilingDbtp
+                    fields["preSinkTruePeakDbtp"] = preSinkTruePeakDbtp
+                }
+                AutomixTelemetry.event(telemetryName, fields)
             }
         }
     }
@@ -615,6 +629,9 @@ internal class EnginePlayer(
         }
     }
     /** The plan the native engine actually holds armed (or is mixing); null until one is. Main thread. */
+    /** QA STATUS diagnostics: fresh callback histogram, lostEvents, ERB timing, pre-sink peak, route. */
+    internal fun qaDiagnostics(): Map<String, Any?> = EngineQaMetrics.fields(output, throttleMs = 0L)
+
     fun planId(): String? = anchor?.takeIf { armed || committed }?.planId
     fun generationNow(): Long = generation
     /** True from the native commit horizon (350 ms before a mix starts) until its handover, and while the

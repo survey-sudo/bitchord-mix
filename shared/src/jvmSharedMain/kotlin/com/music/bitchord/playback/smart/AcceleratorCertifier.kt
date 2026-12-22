@@ -69,6 +69,16 @@ object AcceleratorCertifier {
 
     @Volatile private var activeFingerprint: String = ""
     @Volatile private var storageFile: File? = null
+    @Volatile private var lastProbeWallMs: Long = 0L
+
+    /** Optional observer for QA telemetry: invoked once when a live probe is certified. */
+    @Volatile var onCertified: ((CertificationRecord, Long) -> Unit)? = null
+
+    /** Wall-clock duration of the most recent live CPU-vs-XNNPACK probe, milliseconds. */
+    fun lastProbeWallMs(): Long = lastProbeWallMs
+
+    /** Read-only snapshot of every decision currently held for the active fingerprint. */
+    fun recordsSnapshot(): List<CertificationRecord> = synchronized(lock) { records.values.toList() }
 
     /** Normalized lowercase model filename used in cache keys (e.g. `syvenu.ort`). */
     fun normalizeModelKey(modelKey: String): String =
@@ -192,16 +202,31 @@ object AcceleratorCertifier {
                 }
                 configGeneration
             }
-            val fresh = evaluate(fingerprint, normalized, runProbe())
-            synchronized(lock) {
+            val probeStartedNs = System.nanoTime()
+            val sample = runProbe()
+            val wallMs = ((System.nanoTime() - probeStartedNs) / 1_000_000L).coerceAtLeast(0L)
+            lastProbeWallMs = wallMs
+            val fresh = evaluate(fingerprint, normalized, sample)
+            val stored = synchronized(lock) {
                 // If configure() changed the active destination while the probe ran, do not write
                 // this probe into the new configuration's cache or storage file.
-                if (configGeneration != capturedGeneration) return fresh
-                records[key]?.let { return it }
-                records[key] = fresh
-                persistLocked()
-                return fresh
+                if (configGeneration != capturedGeneration) {
+                    fresh
+                } else {
+                    val existing = records[key]
+                    if (existing != null) {
+                        existing
+                    } else {
+                        records[key] = fresh
+                        persistLocked()
+                        fresh
+                    }
+                }
             }
+            if (stored === fresh) {
+                runCatching { onCertified?.invoke(fresh, wallMs) }
+            }
+            return stored
         }
     }
 

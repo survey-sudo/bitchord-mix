@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -130,6 +132,7 @@ class ErbUnmasker {
       }
       return;
     }
+    const auto started = std::chrono::steady_clock::now();
     bypassed_ = false;
     const bool analyze = amount > 0.f;
     if (!analyze) {
@@ -178,9 +181,34 @@ class ErbUnmasker {
         if (!analyze && active_ && allZeroTargets()) settle();
       }
     }
+    const uint64_t elapsedNs = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - started).count());
+    lastElapsedNs_.store(elapsedNs, std::memory_order_relaxed);
+    totalElapsedNs_.fetch_add(elapsedNs, std::memory_order_relaxed);
+    calls_.fetch_add(1, std::memory_order_relaxed);
+    uint64_t previous = maxElapsedNs_.load(std::memory_order_relaxed);
+    while (elapsedNs > previous &&
+           !maxElapsedNs_.compare_exchange_weak(previous, elapsedNs, std::memory_order_relaxed)) {}
+  }
+
+  // Lock-free timing readouts for QA telemetry (G4 / Batch 8 device gates). Only the
+  // single render thread calls process(); readers are control/QA threads.
+  static uint64_t lastElapsedNs() { return lastElapsedNs_.load(std::memory_order_relaxed); }
+  static uint64_t maxElapsedNs() { return maxElapsedNs_.load(std::memory_order_relaxed); }
+  static uint64_t totalElapsedNs() { return totalElapsedNs_.load(std::memory_order_relaxed); }
+  static uint64_t calls() { return calls_.load(std::memory_order_relaxed); }
+  static void resetStats() {
+    lastElapsedNs_.store(0, std::memory_order_relaxed);
+    maxElapsedNs_.store(0, std::memory_order_relaxed);
+    totalElapsedNs_.store(0, std::memory_order_relaxed);
+    calls_.store(0, std::memory_order_relaxed);
   }
 
  private:
+  inline static std::atomic<uint64_t> lastElapsedNs_{0};
+  inline static std::atomic<uint64_t> maxElapsedNs_{0};
+  inline static std::atomic<uint64_t> totalElapsedNs_{0};
+  inline static std::atomic<uint64_t> calls_{0};
   struct Band {
     float g = 0, q = 1;
     float a1 = 1, a2 = 0, a3 = 0, gc = 0;

@@ -5,9 +5,12 @@
              Exported for `adb shell am broadcast`, but guarded by DUMP, which
              the shell holds and third-party apps cannot — the same posture as
              DownloadTestReceiver in src/debug. This receiver exposes ONLY the
-             four pinned actions below: bounded one-shot pre-sink capture arm/
-             stop, one synchronized status/trace sample, and the single
-             One Kiss -> This Is What You Came For pair queue. There is no
+             narrow QA actions below: bounded one-shot pre-sink capture arm/
+             stop, one synchronized status/trace sample (with audio callback /
+             ERB / route / true-peak diagnostics), the pinned One Kiss ->
+             This Is What You Came For pair queue, the generic library-id PAIR
+             queue (validated against the downloaded library), and a read-only
+             LIST_LIBRARY index dump for host-side mediaId mapping. There is no
              generic devctl surface in this signed build. -->
         <receiver
             android:name="com.music.bitchord.qa.QaCaptureReceiver"
@@ -18,6 +21,8 @@
                 <action android:name="com.music.bitchord.qa.STOP_CAPTURE" />
                 <action android:name="com.music.bitchord.qa.STATUS" />
                 <action android:name="com.music.bitchord.qa.PAIR_ONKISS" />
+                <action android:name="com.music.bitchord.qa.PAIR" />
+                <action android:name="com.music.bitchord.qa.LIST_LIBRARY" />
             </intent-filter>
         </receiver>
     </application>

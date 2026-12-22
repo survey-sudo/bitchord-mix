@@ -8,8 +8,11 @@ import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.playback.djmix.prep.CanonicalResourceCache
 import com.music.bitchord.playback.djmix.prep.PreparedPerformanceStamp
 import com.music.bitchord.playback.djmix.prep.performanceStamp
+import com.music.bitchord.playback.ProcessMemory
+import com.music.bitchord.playback.engine.EngineQaMetrics
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
+import com.music.bitchord.playback.smart.AcceleratorCertifier
 import com.music.bitchord.playback.smart.LoopMix
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.FxCapability
@@ -172,7 +175,7 @@ internal class PreparedSessionManager(
                 "outConfidence" to frozen.outStems?.confidence,
                 "inResidualRatio" to frozen.inStems?.residualRatio,
                 "inConfidence" to frozen.inStems?.confidence,
-            ))
+            ) + ProcessMemory.snapshotFields() + EngineQaMetrics.erbFields())
             Log.w(
                 "BitChordMix",
                 "stem_residual_erb_fallback gen=${frozen.generation} plan=$planId " +
@@ -192,7 +195,56 @@ internal class PreparedSessionManager(
             return null
         }
         session.acousticVerifiedPlan = plan?.copy(attachedStems = session.attachedRenderStems)
+        emitCertifierTelemetry(
+            generation = verified.generation,
+            planId = plan?.planId.orEmpty(),
+            outId = verified.outId,
+            inId = verified.inId,
+            outStems = verified.outStems,
+            inStems = verified.inStems,
+            attachedStems = session.attachedRenderStems.size,
+        )
         return session
+    }
+
+    /**
+     * Stem-session open report for the Batch 9 CPU/XNNPACK certification gate: the measured
+     * CPU and XNNPACK probe timings plus the live probe wall time and the persisted decision.
+     * Emitted after a renderer session is built; telemetry only, never affects the session.
+     */
+    private fun emitCertifierTelemetry(
+        generation: Long,
+        planId: String,
+        outId: String,
+        inId: String,
+        outStems: StemSet?,
+        inStems: StemSet?,
+        attachedStems: Int,
+    ) {
+        runCatching {
+            val records = AcceleratorCertifier.recordsSnapshot()
+            val primary = records.firstOrNull { it.modelKey == "syvenu.ort" } ?: records.firstOrNull()
+            val fields: Map<String, Any?> = mapOf(
+                "stage" to "session_open",
+                "generation" to generation,
+                "planId" to planId,
+                "outId" to outId,
+                "inId" to inId,
+                "outStems" to (outStems?.stemCount ?: 0),
+                "inStems" to (inStems?.stemCount ?: 0),
+                "attachedStems" to attachedStems,
+                "modelKey" to (primary?.modelKey ?: "none"),
+                "provider" to (primary?.provider?.name ?: "CPU"),
+                "reason" to (primary?.reason ?: "not_certified"),
+                "cpuElapsedMs" to (primary?.cpuElapsedMs ?: 0L),
+                "xnnpackElapsedMs" to (primary?.xnnpackElapsedMs ?: 0L),
+                "certifyElapsedMs" to ((primary?.cpuElapsedMs ?: 0L) + (primary?.xnnpackElapsedMs ?: 0L)),
+                "probeWallMs" to AcceleratorCertifier.lastProbeWallMs(),
+                "rmsError" to (primary?.rmsError?.takeIf { it.isFinite() } ?: -1.0),
+                "recordCount" to records.size,
+            ) + ProcessMemory.snapshotFields() + EngineQaMetrics.erbFields()
+            host.telemetryEvent("mix.certifier", fields)
+        }
     }
 
     /** Runs on Lane 0, before any renderer-ready event can be emitted. No envelope fallback. */

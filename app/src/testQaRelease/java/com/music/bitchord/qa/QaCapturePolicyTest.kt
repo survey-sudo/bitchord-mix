@@ -122,6 +122,61 @@ class QaCapturePolicyTest {
         assertNull(QaCapturePolicy.displayedMinusLiveMs(1_007L, null, identityMatchesController = true))
     }
 
+    @Test fun genericPairResolvesLibraryIdsAndRefusesUnknownMediaId() {
+        val tracks = listOf(
+            QaCapturePolicy.LibraryTrack("out1", "Outgoing Song", "Artist A", durationMs = 200_000L),
+            QaCapturePolicy.LibraryTrack("in1", "Incoming Song", "Artist B", durationMs = 180_000L),
+        )
+        val found = QaCapturePolicy.resolvePair(tracks, outId = "out1", inId = "in1")
+        assertTrue(found is QaCapturePolicy.PairMatch.Found)
+        val pair = found as QaCapturePolicy.PairMatch.Found
+        assertEquals("out1", pair.outId)
+        assertEquals("in1", pair.inId)
+        assertEquals("Outgoing Song", pair.outTitle)
+
+        val missingOut = QaCapturePolicy.resolvePair(tracks, outId = "missing", inId = "in1")
+        assertTrue(missingOut is QaCapturePolicy.PairMatch.Refused)
+        assertTrue((missingOut as QaCapturePolicy.PairMatch.Refused).reason.contains("Unknown library mediaId: missing"))
+
+        val missingIn = QaCapturePolicy.resolvePair(tracks, outId = "out1", inId = "nope")
+        assertTrue(missingIn is QaCapturePolicy.PairMatch.Refused)
+        assertTrue((missingIn as QaCapturePolicy.PairMatch.Refused).reason.contains("Unknown library mediaId: nope"))
+
+        val noIds = QaCapturePolicy.resolvePair(tracks, outId = null, inId = null)
+        assertTrue(noIds is QaCapturePolicy.PairMatch.Refused)
+    }
+
+    @Test fun genericPairTitleFallbackAndDurationParse() {
+        val tracks = listOf(
+            QaCapturePolicy.LibraryTrack("out1", "One Kiss", "Dua Lipa", durationMs = 209_000L),
+            QaCapturePolicy.LibraryTrack("in1", "This Is What You Came For", "Calvin Harris", durationMs = 222_000L),
+        )
+        val byTitle = QaCapturePolicy.resolvePair(
+            tracks, outId = null, inId = null,
+            outTitle = "one kiss", inTitle = "THIS IS WHAT YOU CAME FOR",
+        )
+        assertTrue(byTitle is QaCapturePolicy.PairMatch.Found)
+        assertEquals("out1", (byTitle as QaCapturePolicy.PairMatch.Found).outId)
+        assertEquals("in1", byTitle.inId)
+
+        // Id wins even when a title is present; unknown id refuses rather than falling back.
+        val idWins = QaCapturePolicy.resolvePair(
+            tracks, outId = "in1", inId = "out1",
+            outTitle = "One Kiss", inTitle = "This Is What You Came For",
+        )
+        assertEquals("in1", (idWins as QaCapturePolicy.PairMatch.Found).outId)
+        val unknownId = QaCapturePolicy.resolvePair(
+            tracks, outId = "missing", inId = "in1", outTitle = "One Kiss",
+        )
+        assertTrue(unknownId is QaCapturePolicy.PairMatch.Refused)
+
+        assertEquals(209_000L, QaCapturePolicy.parseDurationMs("3:29"))
+        assertEquals(3_723_000L, QaCapturePolicy.parseDurationMs("1:02:03"))
+        assertNull(QaCapturePolicy.parseDurationMs(null))
+        assertNull(QaCapturePolicy.parseDurationMs(""))
+        assertNull(QaCapturePolicy.parseDurationMs("bad"))
+    }
+
     @Test fun lookalikeTitlesDoNotMatch() {
         // "One" alone, or the incoming phrase mid-title, must not match:
         // both titles anchor at the start of the library title.

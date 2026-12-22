@@ -23,6 +23,7 @@ import com.music.bitchord.playback.audio.AudioBlock
 import com.music.bitchord.playback.audio.DspChain
 import com.music.bitchord.playback.audio.OutputMeter
 import com.music.bitchord.playback.audio.OutputMeters
+import com.music.bitchord.playback.audio.PreSinkTruePeakMeter
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.RandomAccessFile
@@ -180,6 +181,11 @@ internal class EngineOutput(
     /** Wall-clock ms when the writer last consumed a rendered audio block (0 before first block). */
     @Volatile var lastBlockWallMs = 0L
         private set
+    /** Measured pre-sink true peak (dBTP) of the post-DSP samples handed to AudioTrack since [startOutput]. */
+    private val truePeakMeter = PreSinkTruePeakMeter()
+    @Volatile var preSinkTruePeakDbtp: Float = -120f
+        private set
+    private val callbackStatsBuf = LongArray(10)
     /** True while the writer is legitimately parked because playback is paused. */
     @Volatile var writerParked = true
         private set
@@ -222,6 +228,8 @@ internal class EngineOutput(
         source = frame
         presentation = AudioPresentation(start, frame, -1L, SystemClock.elapsedRealtimeNanos(), 0L)
         written = start
+        truePeakMeter.reset()
+        preSinkTruePeakDbtp = -120f
         val device = track ?: newTrack().also { track = it }
         device.flush()
         dsp.configure(48000, 2)
@@ -459,6 +467,10 @@ internal class EngineOutput(
                     // already sits in front of this chain, so the end-of-chain limiter stays off unless
                     // EQ, spatial or transition filtering needs it (the same rule as the ExoPlayer path).
                     dsp.process(block, holdMixLimiter = false)
+                    // Measured pre-sink true peak (allocation-free, measurement only) before the QA tap.
+                    truePeakMeter.onBlock(block.samples, n)
+                    val truePeakDb = truePeakMeter.currentDbtp()
+                    if (truePeakDb > preSinkTruePeakDbtp) preSinkTruePeakDbtp = truePeakDb
                     // QA-only pre-sink tap: exact post-DSP float32 samples handed to the AudioTrack.
                     qaTap?.push(block.samples, n)
                     meter.onBlock(block.samples, n, OutputMeter.NO_POSITION, true)
@@ -584,6 +596,17 @@ internal class EngineOutput(
         qaTap = null
         return tap.close()
     }
+
+    /** QA/G4: fills [out] with the lock-free native callback histogram + lostEvents + ERB stats. */
+    fun fillCallbackStats(out: LongArray = callbackStatsBuf): LongArray {
+        NativeEngine.callbackStats(handle, out)
+        return out
+    }
+
+    fun callbackStats(): LongArray = fillCallbackStats(LongArray(10))
+
+    /** Refresh the process-wide QA diagnostics snapshot from this output (throttled by the poll loop). */
+    fun refreshQaMetrics(throttleMs: Long = 100L) = EngineQaMetrics.refresh(this, throttleMs)
 
     fun halt() {
         stopping = true

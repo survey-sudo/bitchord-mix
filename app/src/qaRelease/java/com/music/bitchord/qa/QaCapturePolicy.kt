@@ -77,6 +77,75 @@ object QaCapturePolicy {
         data class Refused(val reason: String) : PairMatch
     }
 
+    /** One library row as the QA receiver sees it (downloaded + local music, deduped by mediaId). */
+    data class LibraryTrack(
+        val mediaId: String,
+        val title: String,
+        val artist: String,
+        val durationMs: Long? = null,
+    )
+
+    /** `mm:ss` / `hh:mm:ss` (and plain seconds) library duration text to milliseconds, null when unknown. */
+    fun parseDurationMs(durationText: String?): Long? {
+        val parts = durationText?.split(':')?.map { it.trim().toLongOrNull() } ?: return null
+        if (parts.isEmpty() || parts.any { it == null || it < 0 }) return null
+        val seconds = parts.fold(0L) { total, part -> total * 60L + requireNotNull(part) }
+        return seconds * 1000L
+    }
+
+    private sealed interface Side {
+        data class Ok(val track: LibraryTrack) : Side
+        data class Refused(val reason: String) : Side
+    }
+
+    private fun resolveSide(
+        tracks: List<LibraryTrack>,
+        side: String,
+        id: String?,
+        title: String?,
+    ): Side {
+        if (!id.isNullOrBlank()) {
+            val hit = tracks.firstOrNull { it.mediaId == id }
+                ?: return Side.Refused("Unknown library mediaId: $id")
+            return Side.Ok(hit)
+        }
+        if (!title.isNullOrBlank()) {
+            val hits = tracks.filter { it.title.equals(title, ignoreCase = true) }
+            return when (hits.size) {
+                1 -> Side.Ok(hits.single())
+                0 -> Side.Refused("no library title matches $side title '$title'")
+                else -> Side.Refused("ambiguous $side title '$title': ${hits.size} library tracks match")
+            }
+        }
+        return Side.Refused("missing $side track: pass ${side}Id (or ${side}Title fallback)")
+    }
+
+    /**
+     * Resolve an arbitrary pair for the QA `PAIR` action. Primary identity is the library
+     * mediaId (`outId`/`inId`), validated against the downloaded library exactly like
+     * devctl's `pair` branch; an unknown id refuses with `Unknown library mediaId: <id>`.
+     * A side without an id may fall back to an exact, case-insensitive title match
+     * (`outTitle`/`inTitle`, or `title` as an alias for the outgoing side).
+     */
+    fun resolvePair(
+        tracks: List<LibraryTrack>,
+        outId: String?,
+        inId: String?,
+        outTitle: String? = null,
+        inTitle: String? = null,
+    ): PairMatch {
+        val out = when (val side = resolveSide(tracks, "out", outId, outTitle)) {
+            is Side.Refused -> return PairMatch.Refused(side.reason)
+            is Side.Ok -> side.track
+        }
+        val inn = when (val side = resolveSide(tracks, "in", inId, inTitle)) {
+            is Side.Refused -> return PairMatch.Refused(side.reason)
+            is Side.Ok -> side.track
+        }
+        return PairMatch.Found(out.mediaId, inn.mediaId, out.title, inn.title)
+
+    }
+
     private val OUT_TOKENS = listOf("one", "kiss")
     private val IN_TOKENS = listOf("this", "is", "what", "you", "came", "for")
 

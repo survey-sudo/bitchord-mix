@@ -220,6 +220,25 @@ JNIEXPORT jint JNICALL ENGINE(collect)(JNIEnv*, jobject, jlong h) {
   s.engine.collectRetired();
   return s.lateMs.exchange(0);
 }
+// QA/G4 diagnostics: render-callback duration histogram (p50/p95/p99/max us, count), event-queue
+// lostEvents, and ERB unmasker timing (last/max/total us, calls). All lock-free atomics read on
+// the caller's (control/QA) thread; the audio callback only increments them.
+JNIEXPORT void JNICALL ENGINE(callbackStats)(JNIEnv* env, jobject, jlong h, jlongArray out) {
+  auto& s = stream(h);
+  if (!out || env->GetArrayLength(out) < 10) return;
+  int64_t hist[5] = {};
+  s.callbackHistogram(hist);
+  using Erb = bitchord::loopmix::vc108::ErbUnmasker;
+  jlong data[10] = {
+      jlong(hist[0]), jlong(hist[1]), jlong(hist[2]), jlong(hist[3]), jlong(hist[4]),
+      jlong(s.engine.lostEvents()),
+      jlong((Erb::lastElapsedNs() + 999) / 1000),
+      jlong((Erb::maxElapsedNs() + 999) / 1000),
+      jlong((Erb::totalElapsedNs() + 999) / 1000),
+      jlong(Erb::calls()),
+  };
+  env->SetLongArrayRegion(out, 0, 10, data);
+}
 // Milliseconds of audio the producer had in hand ahead of the device at its tightest block since the
 // last call, or -1 when no block was produced. Reading it resets it.
 JNIEXPORT jint JNICALL ENGINE(lead)(JNIEnv*, jobject, jlong h) {

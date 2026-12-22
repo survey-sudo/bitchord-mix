@@ -7,7 +7,8 @@ signed capture-QA build at the artifact level (actual DEX class definitions
 and binary manifest strings, not source-set intent):
 
   positive: QaCaptureReceiver class present; manifest names the receiver,
-            android.permission.DUMP, and the ARM_CAPTURE action.
+            android.permission.DUMP, and the ARM_CAPTURE / PAIR_ONKISS /
+            PAIR / LIST_LIBRARY actions.
   negative: no devctl class, manifest entry, or R8 mapping entry anywhere.
 
 Identity (package, versionCode 170, versionName, signer certificate,
@@ -72,9 +73,16 @@ def check(apk_path: Path, mapping_path: Path | None) -> dict:
         ('android.permission.DUMP', 'DUMP permission'),
         ('com.music.bitchord.qa.ARM_CAPTURE', 'ARM_CAPTURE action'),
         ('com.music.bitchord.qa.PAIR_ONKISS', 'PAIR_ONKISS action'),
+        ('com.music.bitchord.qa.LIST_LIBRARY', 'LIST_LIBRARY action'),
     ]:
         if not contains(manifest, needle):
             errors.append(f'manifest missing {why}: {needle}')
+    # PAIR is a prefix of PAIR_ONKISS, so require its own declaration too:
+    # the action appears in both the generic PAIR and the pinned PAIR_ONKISS entries.
+    pair_bytes = manifest.count('com.music.bitchord.qa.PAIR'.encode('utf-16le')) + \
+        manifest.count(b'com.music.bitchord.qa.PAIR')
+    if pair_bytes < 2:
+        errors.append('manifest missing generic PAIR action: com.music.bitchord.qa.PAIR')
     if mapping_path is not None:
         if 'com.music.bitchord.devctl.' in mapping_path.read_text(errors='replace'):
             errors.append('DEVCTL was obfuscated into the QA R8 mapping')

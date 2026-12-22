@@ -1,7 +1,10 @@
 #pragma once
 #include "loopmix/continuous_engine.h"
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 
 namespace bitchord::loopmix {
 // Single producer (render), single consumer (AudioTrack). Only the playback head
@@ -16,13 +19,67 @@ class OutputRing {
  public:
   static constexpr int kFrames = 24000, kBlock = 480, kSkip = 2880, kSeek = 1440;
   static_assert(kFrames % kBlock == 0, "the ring holds whole render blocks");
+  // Lock-free callback-duration histogram (QA/G4 surface): 5 us buckets over 0..4000 us, last bucket
+  // collects overflow; percentiles are upper bucket edges. Only the single render thread writes, any
+  // control/QA thread reads; no allocation, no locks, relaxed atomics on the audio thread.
+  static constexpr int kCallbackHistBucketUs = 5;
+  static constexpr int kCallbackHistBuckets = 800;
+  static constexpr int64_t kCallbackHistOverflowUs =
+      int64_t(kCallbackHistBuckets - 1) * kCallbackHistBucketUs;
+
+  OutputRing() {
+    for (auto& bucket : callbackHist_) bucket.store(0, std::memory_order_relaxed);
+  }
+
   ContinuousEngine engine;
   std::atomic<int64_t> played{0}, ready{0};
   std::atomic<bool> stop{false};
+  std::array<std::atomic<uint32_t>, kCallbackHistBuckets> callbackHist_{};
+  std::atomic<uint64_t> callbackCount_{0};
+  std::atomic<uint64_t> callbackMaxNs_{0};
+
+  void recordCallbackNs(uint64_t ns) {
+    const uint64_t us = ns / 1000;
+    const int bucket = us >= uint64_t(kCallbackHistOverflowUs)
+        ? kCallbackHistBuckets - 1
+        : int(us / kCallbackHistBucketUs);
+    callbackHist_[bucket].fetch_add(1, std::memory_order_relaxed);
+    callbackCount_.fetch_add(1, std::memory_order_relaxed);
+    uint64_t previous = callbackMaxNs_.load(std::memory_order_relaxed);
+    while (ns > previous &&
+           !callbackMaxNs_.compare_exchange_weak(previous, ns, std::memory_order_relaxed)) {}
+  }
+
+  /** Writes p50Us, p95Us, p99Us, maxUs, callbackCount (5 values). */
+  void callbackHistogram(int64_t* out) const {
+    const uint64_t count = callbackCount_.load(std::memory_order_relaxed);
+    const int64_t maxUs = int64_t((callbackMaxNs_.load(std::memory_order_relaxed) + 999) / 1000);
+    out[3] = maxUs;
+    out[4] = int64_t(count);
+    if (count == 0) {
+      out[0] = out[1] = out[2] = 0;
+      return;
+    }
+    const uint64_t targets[3] = {(count + 1) / 2, (count * 95 + 99) / 100, (count * 99 + 99) / 100};
+    int64_t result[3] = {maxUs, maxUs, maxUs};
+    uint64_t cumulative = 0;
+    int next = 0;
+    for (int b = 0; b < kCallbackHistBuckets && next < 3; ++b) {
+      cumulative += callbackHist_[b].load(std::memory_order_relaxed);
+      while (next < 3 && cumulative >= targets[next]) {
+        result[next] = std::min<int64_t>(int64_t(b + 1) * kCallbackHistBucketUs, maxUs);
+        ++next;
+      }
+    }
+    out[0] = result[0];
+    out[1] = result[1];
+    out[2] = result[2];
+  }
 
   bool produce() {
     const auto first = ready.load(std::memory_order_relaxed);
     if (first + kBlock > played.load(std::memory_order_acquire) + kFrames) return false;
+    const auto callbackStarted = std::chrono::steady_clock::now();
     const auto slot = first % kFrames;
     auto* dst = pcm_.data() + 2 * slot;
     engine.renderBlock(dst, kBlock, nullptr, source_.data() + slot, incoming_.data() + slot);
@@ -38,6 +95,9 @@ class OutputRing {
         dst[2*i+ch] = tail_[2*fadePos_+ch] * out + dst[2*i+ch] * in;
     }
     ready.store(first + kBlock, std::memory_order_release);
+    const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - callbackStarted).count();
+    if (elapsedNs > 0) recordCallbackNs(uint64_t(elapsedNs));
     return true;
   }
 

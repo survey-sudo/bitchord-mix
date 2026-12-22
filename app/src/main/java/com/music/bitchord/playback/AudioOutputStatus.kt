@@ -271,6 +271,26 @@ object AudioOutputStatus {
         else -> DEFAULT_MIX_CEILING_DBTP
     }
 
+    /**
+     * Compact route label for QA STATUS / telemetry: `wired` (wired or USB),
+     * `bt_ldac` / `bt_aac` (Bluetooth split by negotiated codec; unknown or
+     * non-LDAC legacy codecs conservatively `bt_aac`), `speaker` (built-in
+     * phone route), or `other` (HDMI and anything else). Pure; no allocation
+     * beyond the codec lowercase for Bluetooth reads.
+     */
+    fun routeType(snapshot: Snapshot = current.value): String = when (snapshot.routeKind) {
+        AudioRouting.Kind.WIRED, AudioRouting.Kind.USB -> "wired"
+        AudioRouting.Kind.BLUETOOTH -> {
+            val codec = snapshot.bluetoothTelemetry?.codecName
+                ?.lowercase()
+                ?.filter { it.isLetterOrDigit() }
+                .orEmpty()
+            if (codec.contains("ldac")) "bt_ldac" else "bt_aac"
+        }
+        AudioRouting.Kind.PHONE -> "speaker"
+        else -> "other"
+    }
+
     private fun Snapshot.isBluetoothHeadsetOrSpeaker(): Boolean = when (bluetoothDeviceType) {
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
         AudioDeviceInfo.TYPE_BLE_HEADSET,

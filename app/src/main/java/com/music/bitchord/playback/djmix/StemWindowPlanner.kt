@@ -14,6 +14,8 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.MixEvent
 import com.music.bitchord.djmix.core.planner.maestro.isStemDependentMove
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
+import com.music.bitchord.playback.ProcessMemory
+import com.music.bitchord.playback.engine.EngineQaMetrics
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
@@ -267,7 +269,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     readinessLogged.add("${v1.planId}|$reason")) {
                     host.telemetryEvent("mix.stems.readiness", mapOf(
                         "generation" to gen, "outId" to request.outTrack.id, "inId" to request.inTrack.id,
-                        "planId" to v1.planId, "recipeId" to v1.recipeId, "reason" to reason) + extra)
+                        "planId" to v1.planId, "recipeId" to v1.recipeId, "reason" to reason) + extra +
+                        ProcessMemory.snapshotFields() + EngineQaMetrics.erbFields())
                 }
                 return false
             }
@@ -778,7 +781,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 "generation" to gen, "planId" to planV1?.planId, "recipeId" to planV1?.recipeId,
                 "outId" to request.outTrack.id, "inId" to request.inTrack.id,
                 "reason" to freshStemDefer,
-            ))
+            ) + ProcessMemory.snapshotFields() + EngineQaMetrics.erbFields())
         }
         // A stem move cannot wait on live separation: its exact stems come from the queue lane or the plan
         // was not executable to begin with. Anything else may still compute when the device can; fresh
@@ -794,7 +797,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                         "exitMs" to planV1?.frozenExitMs, "entryMs" to planV1?.frozenEntryMs,
                         "rung" to rung, "status" to if (rung == "anchored_floor") "requested" else "selected",
                         "detail" to detail,
-                    ))
+                    ) + ProcessMemory.snapshotFields() + EngineQaMetrics.erbFields())
                 }
                 val dry = if (planV1?.hasNoStemVariant == true) compileVariant(noStem = true) else null
                 if (isAborted()) return
@@ -1363,7 +1366,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 "technique" to planV1?.choreography?.technique?.name,
                 "out" to window(request.outTrack.id, usedOutStems, outStemWindowStartSec, outStemWindowEndSec, stemMsOut),
                 "in" to window(request.inTrack.id, usedInStems, inStemWindowStartSec, inStemWindowEndSec, stemMsIn),
-            ))
+            ) + ProcessMemory.snapshotFields() + EngineQaMetrics.erbFields())
         }
         val leadSec = (windowStartSec - host.positionSec()).coerceAtLeast(0.0)
         val readyAtMs = host.nowMs()
