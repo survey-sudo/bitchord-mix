@@ -10,6 +10,8 @@ No media models, no downloads, no audio written into git.
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import json
 import math
 import os
@@ -229,8 +231,106 @@ def vocal_at_ms(vocal50: Sequence[float], ms: float) -> float:
     return float(vocal50[idx])
 
 
+def _load_wrap_seam_reference(out_dir: Path, wrap_times: Sequence[float],
+                              sr: int) -> Optional[Dict[str, Any]]:
+    """Load a straight-continuation seam reference emitted with the render.
+
+    Preferred renderer/harness artifact: ``seam_reference.json`` with either
+    per-wrap ``reference_transitions`` or ``wraps`` entries carrying
+    ``reference_transition`` or a ``(prev, curr)`` pair; or an aligned
+    straight-continuation reference waveform ``seam_reference.wav`` /
+    ``transition_seam_ref.wav``.  An independent code path must generate it so
+    a systematic seam bug cannot cancel itself.  Missing artifact stays None
+    and the Craft 5 check fails closed.
+    """
+    for name in ("seam_reference.json", "wrap_seam_reference.json"):
+        p = out_dir / name
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        if isinstance(data.get("reference_transitions"), list):
+            try:
+                return {"reference_transitions": [float(v) for v in data["reference_transitions"]]}
+            except (TypeError, ValueError):
+                return None
+        wraps = data.get("wraps")
+        if isinstance(wraps, list):
+            by_frame = {}
+            by_time = {}
+            try:
+                for item in wraps:
+                    if not isinstance(item, dict):
+                        continue
+                    if "frame" in item:
+                        by_frame[int(item["frame"])] = item
+                    if "time_sec" in item:
+                        by_time[round(float(item["time_sec"]), 6)] = item
+                transitions = []
+                for t in wrap_times:
+                    c = int(round(float(t) * sr))
+                    item = by_frame.get(c) or by_time.get(round(float(t), 6))
+                    if item is None:
+                        return None
+                    if item.get("reference_transition") is not None:
+                        transitions.append(float(item["reference_transition"]))
+                    elif item.get("prev") is not None and item.get("curr") is not None:
+                        transitions.append(float(item["curr"]) - float(item["prev"]))
+                    else:
+                        return None
+            except (TypeError, ValueError):
+                return None
+            return {"reference_transitions": transitions}
+        if isinstance(data.get("reference_pairs"), list):
+            return {"reference_pairs": data["reference_pairs"]}
+        if data.get("straight_ref_wav"):
+            wav_p = Path(str(data["straight_ref_wav"]))
+            if not wav_p.is_absolute():
+                wav_p = out_dir / wav_p
+            if wav_p.is_file():
+                try:
+                    sr_r, ref_mono = cp.read_wav_mono(wav_p)
+                except (OSError, ValueError):
+                    return None
+                if sr_r == sr:
+                    return {"straight_ref": ref_mono.astype(np.float64)}
+    for name in ("seam_reference.wav", "transition_seam_ref.wav"):
+        p = out_dir / name
+        if p.is_file():
+            try:
+                sr_r, ref_mono = cp.read_wav_mono(p)
+            except (OSError, ValueError):
+                return None
+            if sr_r == sr:
+                return {"straight_ref": ref_mono.astype(np.float64)}
+    return None
+
+
+def _wrap_splice_metrics(signal: np.ndarray, sr: int, wraps: Sequence[float],
+                         seam_reference: Optional[Any] = None,
+                         out_dir: Optional[Path] = None) -> Dict[str, Any]:
+    ref_args: Optional[Dict[str, Any]] = None
+    if isinstance(seam_reference, dict):
+        ref_args = seam_reference
+    elif seam_reference is not None:
+        if isinstance(seam_reference, np.ndarray):
+            ref_args = {"straight_ref": seam_reference}
+        elif isinstance(seam_reference, (list, tuple)):
+            ref_args = {"reference_transitions": list(seam_reference)}
+    if ref_args is None and out_dir is not None:
+        ref_args = _load_wrap_seam_reference(out_dir, wraps, sr)
+    if ref_args is None:
+        return cp.wrap_splice_discontinuity_metrics(signal, sr, wraps)
+    return cp.wrap_splice_discontinuity_metrics(signal, sr, wraps, **ref_args)
+
+
 def analyze_render(out_dir: Path, out_wav_path: Path, in_wav_path: Path,
-                   out_analysis_path: Path, in_analysis_path: Path) -> Dict[str, Any]:
+                   out_analysis_path: Path, in_analysis_path: Path,
+                   seam_reference: Optional[Any] = None) -> Dict[str, Any]:
     bundle = load_render_bundle(out_dir)
     plan = bundle["plan"]
     geometry = bundle["geometry"]
@@ -275,6 +375,8 @@ def analyze_render(out_dir: Path, out_wav_path: Path, in_wav_path: Path,
     result["wraps"] = cp.loop_wrap_times(plan, geometry, sr_t)
     if result["wraps"]:
         result["wrap_clicks"] = cp.wrap_click_metrics(tr_mono, sr_t, result["wraps"])
+        result["wrap_splice"] = _wrap_splice_metrics(
+            tr_mono, sr_t, result["wraps"], seam_reference=seam_reference, out_dir=out_dir)
     result["out_analysis"] = json.loads(out_analysis_path.read_text(encoding="utf-8"))
     result["in_analysis"] = json.loads(in_analysis_path.read_text(encoding="utf-8"))
     result["out_wav_path"] = str(out_wav_path)
@@ -653,6 +755,226 @@ def check_craft3_masks(args, env, fixtures, work: Path) -> Dict[str, Any]:
     return report
 
 
+CRAFT5_SEAM_REFERENCE_STALE = (
+    "seam_reference.json", "wrap_seam_reference.json",
+    "seam_reference.wav", "wrap_seam_reference.wav", "transition_seam_ref.wav",
+    "seam_reference_script.json", "seam_reference_out.f32",
+)
+
+
+def _craft5_seam_samples(script: Dict[str, Any], out_geom: Dict[str, Any], sr: int) -> int:
+    """Loop seam width used by the renderer for the outgoing deck."""
+    loop_start = float(out_geom.get("loopStartFrame", 0) or 0)
+    loop_end = float(out_geom.get("loopEndFrame", 0) or 0)
+    loop_active = loop_end > loop_start
+    rack = script.get("vc108Rack") if isinstance(script.get("vc108Rack"), dict) else None
+    if rack is not None:
+        micro_ms = 5.0
+        decks = rack.get("decks") or []
+        if decks and isinstance(decks[0], dict):
+            val = decks[0].get("microCrossfadeMs")
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                micro_ms = float(val)
+        if loop_active and micro_ms > 0.0:
+            safe_ms = min(32.0, max(5.0, micro_ms))
+            return max(1, int(round(safe_ms * 0.001 * sr)))
+    seam_ms = 12.0
+    fx = script.get("fxParams") if isinstance(script.get("fxParams"), dict) else {}
+    loop_fx = fx.get("loop") if isinstance(fx, dict) else None
+    if isinstance(loop_fx, dict) and loop_fx.get("enabled"):
+        val = loop_fx.get("seamCrossfadeMs")
+        if isinstance(val, (int, float)) and math.isfinite(float(val)):
+            seam_ms = float(val)
+    safe_ms = min(32.0, max(12.0, seam_ms))
+    return max(1, int(round(safe_ms * 0.001 * sr)))
+
+
+def _remove_craft5_seam_reference_artifacts(out_dir: Path) -> None:
+    for name in CRAFT5_SEAM_REFERENCE_STALE:
+        try:
+            (out_dir / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def generate_craft5_seam_reference(out_dir: Path, renderer: Path,
+                                   env: Optional[Dict[str, str]] = None,
+                                   timeout: int = 600) -> Dict[str, Any]:
+    """Render an independent, aligned straight-continuation seam reference.
+
+    The outgoing deck's source PCM is unrolled through the analytic clean loop
+    read (loop body, seam crossfade, released tail).  The reference script
+    keeps active (but unreachable) loop bounds so the deck stays on the same
+    stretcher transport path as the looped render, while the wrap is bypassed
+    and the unrolled straight continuation feeds the identical script, lanes,
+    incoming deck and master.  The reference transition at each exact wrap
+    destination is then ``ref[c] - ref[c-1]`` for the full mix.  Missing/corrupt
+    artifacts or any failure leave no reference behind so the detector fails
+    closed.
+    """
+    out_dir = Path(out_dir)
+    info: Dict[str, Any] = {"generated": False, "wraps": [], "reference_file": None}
+    _remove_craft5_seam_reference_artifacts(out_dir)
+    ref_f32 = out_dir / "seam_reference_out.f32"
+    ref_script = out_dir / "seam_reference_script.json"
+    ref_wav = out_dir / "wrap_seam_reference.wav"
+    try:
+        plan = json.loads((out_dir / "plan.json").read_text(encoding="utf-8"))
+        geometry = json.loads((out_dir / "geometry.json").read_text(encoding="utf-8"))
+        script = json.loads((out_dir / "script.json").read_text(encoding="utf-8"))
+        sr = int(script.get("sampleRateHz", 48000))
+        if sr != 48000:
+            info["reason"] = f"unsupported_sample_rate:{sr}"
+            return info
+        wraps = cp.loop_wrap_times(plan, geometry, sr)
+        out_geom = cp._deck_geom(geometry, "out")
+        loop_start = int(round(float(out_geom.get("loopStartFrame", 0) or 0)))
+        loop_end = int(round(float(out_geom.get("loopEndFrame", 0) or 0)))
+        if not wraps or loop_end <= loop_start:
+            info["reason"] = "no_loop_wraps"
+            return info
+        if not (out_dir / "transition.wav").is_file():
+            info["reason"] = "missing_transition_wav"
+            return info
+        out_region = script.get("outRegion") if isinstance(script.get("outRegion"), dict) else {}
+        src_raw = out_region.get("pcmPath")
+        if not src_raw:
+            info["reason"] = "missing_out_pcm_path"
+            return info
+        src_path = Path(str(src_raw))
+        if not src_path.is_absolute():
+            src_path = out_dir / src_path
+        if not src_path.is_file():
+            info["reason"] = "missing_source_pcm"
+            return info
+        source = cp.read_f32_stereo(src_path)
+        release = out_geom.get("releaseAtFrame")
+        release_at = float(release) if release is not None else 1e18
+        seam_samples = _craft5_seam_samples(script, out_geom, sr)
+        rg = script.get("renderGeometry") if isinstance(script.get("renderGeometry"), dict) else {}
+        out_setup = rg.get("out") if isinstance(rg.get("out"), dict) else {}
+        in_setup = rg.get("inbound") if isinstance(rg.get("inbound"), dict) else (rg.get("in") or {})
+        kp = [float(v) for v in (out_setup.get("knotPositions") or [])]
+        kf = [float(v) for v in (out_setup.get("knotFrames") or [])]
+        in_kf = [float(v) for v in (in_setup.get("knotFrames") or [])]
+        if len(kp) < 2 or len(kf) < 2:
+            info["reason"] = "missing_knot_geometry"
+            return info
+        max_knot = max(kp)
+        duration_frames = max(
+            float(out_setup.get("stopAtMixSec", 0.0)) * sr,
+            float(in_setup.get("stopAtMixSec", 0.0)) * sr,
+            kf[-1],
+            in_kf[-1] if in_kf else 0.0,
+        )
+        rack = script.get("vc108Rack") if isinstance(script.get("vc108Rack"), dict) else {}
+        vrel = rack.get("vocalReleaseEndFrame") if isinstance(rack, dict) else None
+        if isinstance(vrel, (int, float)) and math.isfinite(float(vrel)) and float(vrel) >= 0:
+            duration_frames = max(duration_frames, float(vrel) + 0.450 * sr)
+        # Cover every canonical position the reference script validation and
+        # erased loop playback can address (with generous tail margin).
+        end_pos = float(cp._unwrapped_relative_frames(
+            out_geom, sr, np.array([duration_frames], dtype=np.float64))[0])
+        n_ref = int(math.ceil(max(max_knot, end_pos, float(duration_frames)))) + 8192
+        n_ref = ((n_ref + 47) // 48) * 48
+        clean = cp.clean_loop_unrolled_source(
+            source, loop_start, loop_end, release_at, seam_samples, n_ref)
+        clean.astype("<f4").tofile(ref_f32)
+        s2 = copy.deepcopy(script)
+        s2["outRegion"]["pcmPath"] = str(ref_f32.resolve())
+        region_start = float(out_setup.get("regionStartSec", 0.0))
+        s2["outRegion"]["endMs"] = int(round((region_start + n_ref / float(sr)) * 1000.0))
+        s2["renderGeometry"]["out"]["frameCount"] = n_ref
+        # Keep active loop bounds (loopEnd > loopStart) so the renderer selects
+        # the same stretcher transport as the observed looped render, but place
+        # them past every addressed unwrapped position so no wrap or seam runs.
+        dummy_end = n_ref - 2048
+        s2["renderGeometry"]["out"]["loopStartFrame"] = 0
+        s2["renderGeometry"]["out"]["loopEndFrame"] = int(dummy_end)
+        s2["renderGeometry"]["out"]["releaseAtFrame"] = float(dummy_end + 10000)
+        ref_script.write_text(json.dumps(s2), encoding="utf-8")
+        renderer_p = Path(renderer)
+        if not renderer_p.is_file():
+            info["reason"] = "missing_renderer"
+            return info
+        r_env = env if env is not None else os.environ.copy()
+        cmd = [str(renderer_p), "--render", str(ref_script), "--out", str(ref_wav)]
+        proc = subprocess.run(cmd, env=r_env, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=timeout)
+        (out_dir / "seam_reference_render.log").write_text(
+            "$ " + " ".join(cmd) + f"\nexit={proc.returncode}\n--- output ---\n{proc.stdout}\n",
+            encoding="utf-8")
+        if proc.returncode != 0 or not ref_wav.is_file():
+            info["reason"] = f"reference_render_failed:{proc.returncode}"
+            return info
+        sr_r, ref_st = cp.read_wav_stereo(ref_wav)
+        if sr_r != sr:
+            info["reason"] = f"reference_sample_rate_mismatch:{sr_r}"
+            return info
+        ref_mono = (ref_st[:, 0].astype(np.float64) + ref_st[:, 1].astype(np.float64)) * 0.5
+        if not np.all(np.isfinite(ref_mono)):
+            info["reason"] = "reference_non_finite"
+            return info
+        transitions: List[float] = []
+        items: List[Dict[str, Any]] = []
+        for t in wraps:
+            c = int(round(float(t) * sr))
+            if c < 1 or c >= ref_mono.shape[0]:
+                info["reason"] = f"reference_wrap_out_of_range:{c}"
+                return info
+            prev = float(ref_mono[c - 1])
+            curr = float(ref_mono[c])
+            trans = curr - prev
+            if not (math.isfinite(prev) and math.isfinite(curr) and math.isfinite(trans)):
+                info["reason"] = f"reference_transition_non_finite:{c}"
+                return info
+            transitions.append(trans)
+            items.append({
+                "time_sec": round(float(t), 6),
+                "frame": c,
+                "prev": prev,
+                "curr": curr,
+                "reference_transition": trans,
+            })
+        payload = {
+            "kind": "craft5_unrolled_clean_seam_reference",
+            "generator": "tools/craft-acceptance/craft_acceptance.py:generate_craft5_seam_reference",
+            "sample_rate": sr,
+            "seam_samples": int(seam_samples),
+            "loop_start_frame": loop_start,
+            "loop_end_frame": loop_end,
+            "release_at_frame": release if release is not None else None,
+            "reference_wav": "wrap_seam_reference.wav",
+            "straight_ref_wav": "wrap_seam_reference.wav",
+            "reference_wav_sha256": hashlib.sha256(ref_wav.read_bytes()).hexdigest(),
+            "wraps": items,
+            "reference_transitions": transitions,
+        }
+        (out_dir / "wrap_seam_reference.json").write_text(
+            json.dumps(payload, indent=2), encoding="utf-8")
+        info.update({
+            "generated": True,
+            "reference_file": str(out_dir / "wrap_seam_reference.json"),
+            "reference_wav": str(ref_wav),
+            "seam_samples": int(seam_samples),
+            "wraps": items,
+            "max_abs_reference_transition": max((abs(v) for v in transitions), default=None),
+        })
+        return info
+    except subprocess.TimeoutExpired:
+        info["reason"] = "reference_render_timeout"
+        return info
+    except Exception as exc:  # noqa: BLE001 - fail closed on any generator failure
+        info["reason"] = f"error:{type(exc).__name__}:{exc}"
+        return info
+    finally:
+        for p in (ref_f32, ref_script):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def check_craft5_loops(args, env, fixtures, work: Path) -> Dict[str, Any]:
     report: Dict[str, Any] = {"real_loops": [], "fixture": None}
     # Audit every extracted loop in the real corpus.
@@ -719,6 +1041,8 @@ def check_craft5_loops(args, env, fixtures, work: Path) -> Dict[str, Any]:
         report["fixture"] = entry
         report["status"] = "FAIL"
         return report
+    seam_ref = generate_craft5_seam_reference(fdir / "render", args.renderer, env=env)
+    entry["seam_reference"] = seam_ref
     ar = analyze_render(fdir / "render", f["out_wav"], f["in_wav"], out_json, in_json)
     plan = ar["bundle"]["plan"]
     craft = craft_of(plan) or {}
@@ -738,11 +1062,20 @@ def check_craft5_loops(args, env, fixtures, work: Path) -> Dict[str, Any]:
     loop_audit = audit_loop(matched, out_data) if matched else None
     entry["selected_loop_audit"] = loop_audit
     wraps = ar.get("wraps") or []
-    clicks = ar.get("wrap_clicks") or cp.wrap_click_metrics(
-        (lambda sr, st: (st[:, 0].astype(np.float64) + st[:, 1].astype(np.float64)) * 0.5)(
-            *cp.read_wav_stereo(fdir / "render" / "transition.wav")), 48000, wraps) if wraps else None
+    tr_mono_for_wrap = None
+    if wraps:
+        _sr_w, _tr_st = cp.read_wav_stereo(fdir / "render" / "transition.wav")
+        tr_mono_for_wrap = (_tr_st[:, 0].astype(np.float64) + _tr_st[:, 1].astype(np.float64)) * 0.5
+    clicks = ar.get("wrap_clicks") or (
+        cp.wrap_click_metrics(tr_mono_for_wrap, 48000, wraps)
+        if wraps and tr_mono_for_wrap is not None else None)
+    splice = ar.get("wrap_splice")
+    if wraps and splice is None and tr_mono_for_wrap is not None:
+        splice = _wrap_splice_metrics(tr_mono_for_wrap, 48000, wraps,
+                                      out_dir=fdir / "render")
     entry["wraps"] = wraps
     entry["wrap_clicks"] = clicks
+    entry["wrap_splice"] = splice
     checks = {
         "move_PHRASE_LOOP_CARRY": craft.get("move") == "PHRASE_LOOP_CARRY",
         "auto_selected": bool(r["auto_selected"]),
@@ -751,7 +1084,11 @@ def check_craft5_loops(args, env, fixtures, work: Path) -> Dict[str, Any]:
         "loop_boundary_spec": bool(loop_audit and loop_audit["pass_spec_boundary"]),
         "loop_planner_phrase_start": bool(loop_audit and loop_audit["checks"]["phrase_mod4_start"]),
         "wrap_observed": len(wraps) >= 1,
-        "max_1ms_click_lt_0_08": bool(clicks and clicks["max_click"] < 0.08),
+        "wrap_splice_reference_available": bool(
+            wraps and splice and splice.get("reference_available")
+            and not splice.get("inconclusive")),
+        "wrap_splice_discontinuity_lt_0_08": bool(
+            wraps and splice and splice.get("pass")),
     }
     entry["checks"] = checks
     entry["pass"] = all(checks.values())
@@ -1233,7 +1570,8 @@ def write_summary_md(path: Path, report: Dict[str, Any]) -> None:
             lines.append(f"- Fixture 2-bar vocal loop pair: pass={e.get('pass')} auto={e.get('auto_selected_expected_move')} "
                          f"rank={e.get('selected_rank')} checks={e.get('checks')}")
             lines.append(f"  - selected_loop={e.get('selected_loop')} audit={e.get('selected_loop_audit')}")
-            lines.append(f"  - wraps={e.get('wraps')} clicks={e.get('wrap_clicks')}")
+            lines.append(f"  - wraps={e.get('wraps')} splice={e.get('wrap_splice')} "
+                         f"clicks_legacy={e.get('wrap_clicks')} seam_reference={e.get('seam_reference')}")
         elif key == "craft6_hook_drop":
             e = sec.get("fixture") or {}
             lines.append(f"- Fixture HOOK_BUILD_DROP: pass={e.get('pass')} auto={e.get('auto_selected_expected_move')} "
