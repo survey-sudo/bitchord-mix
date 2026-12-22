@@ -84,6 +84,18 @@ class SmartShuffleTest {
     }
 
     @Test
+    fun twoHopObjectiveRejectsAnImmediatelyCheapDeadEnd() {
+        val anchor = track("anchor", bpm = 100.0, key = "8A", artist = "anchor")
+        val trap = track("trap", bpm = 102.0, key = "8A", artist = "anchor")
+        val bridge = track("bridge", bpm = 108.0, key = "8A")
+        val follower = track("follower", bpm = 108.0, key = "8A")
+
+        assertTrue(SmartShuffle.cost(anchor, trap) < SmartShuffle.cost(anchor, bridge))
+        assertTrue(SmartShuffle.twoHopCost(anchor, bridge, follower) < SmartShuffle.twoHopCost(anchor, trap, follower))
+        assertEquals("bridge", SmartShuffle.order(anchor, listOf(trap, bridge, follower)).first().id)
+    }
+
+    @Test
     fun keepsTheOriginalOrderWhenTheShuffleOrderIsAlreadyBest() {
         val anchor = track("anchor", bpm = 120.0, key = "8A", closingLufs = 0.0)
         val pool = listOf(

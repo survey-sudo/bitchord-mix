@@ -401,14 +401,29 @@ object NpuSession {
     internal fun isLegacyVocalModel(fileName: String): Boolean =
         fileName.startsWith("vocals_umx", ignoreCase = true)
 
+    /**
+     * Whether [fileName] keeps ORT's CPU arena allocator and memory-pattern optimization.
+     * Recurrent stem graphs (SCNet/Open-Unmix) run without both: a 476-frame SCNet
+     * computation coincided with a +2,245,694 KB native Heap Alloc jump on device, and
+     * karaoke SCNet measured ~1.6 GB peak with the arena vs ~0.85 GB without. Mirrors
+     * karaoke `StemSeparator` and `InferenceBackend.CpuOrtBackend`; analysis models keep it.
+     */
+    internal fun useCpuArenaAllocator(fileName: String): Boolean {
+        val name = File(fileName).name.lowercase()
+        val stemModel = name.contains("scnet") || name.contains("umx") ||
+            name.startsWith("htdemucs") || name.startsWith("stem_")
+        return !stemModel
+    }
+
     private fun createSession(modelPath: String, ortThreads: Int, xnnThreads: Int?): OrtSession {
         val options = OrtSession.SessionOptions()
         try {
             options.setIntraOpNumThreads(ortThreads.coerceIn(1, 4))
             options.setInterOpNumThreads(1)
             options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            options.setCPUArenaAllocator(true)
-            options.setMemoryPatternOptimization(true)
+            val arena = useCpuArenaAllocator(File(modelPath).name)
+            options.setCPUArenaAllocator(arena)
+            options.setMemoryPatternOptimization(arena)
             try {
                 options.addConfigEntry("session.intra_op.allow_spinning", "0")
             } catch (failure: Throwable) {

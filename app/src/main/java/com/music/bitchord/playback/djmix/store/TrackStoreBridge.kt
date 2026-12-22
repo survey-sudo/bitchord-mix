@@ -281,7 +281,8 @@ class TrackStoreBridge(
             val v3 = TrackAnalysisV3Mapper.toV3(
                 trackId = trackId,
                 contentHash = contentHash,
-                analysis = storedAnalysis,
+                // Craft band frames are an in-memory perception->craft hand-off, never persisted on device.
+                analysis = storedAnalysis.copy(craftBandFrames = null),
                 phraseMap = map,
                 songMap = map,
                 modelVersions = provenance.declaredModelVersions.orEmpty(),

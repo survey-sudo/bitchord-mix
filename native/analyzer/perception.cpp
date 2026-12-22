@@ -3,12 +3,20 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
 #include <functional>
 #include <limits>
+#include <thread>
 #include <utility>
 
 #include "analysis_fft.h"
 #include "k_weighting.h"
+
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__SSE__)
+#include <emmintrin.h>
+#endif
 
 namespace bitchord::smart {
 namespace {
@@ -29,6 +37,100 @@ int64_t Round(double x) { return static_cast<int64_t>(std::floor(x + 0.5)); }
 double Power(const float* packed, int k) {
   const double re = packed[2 * k], im = packed[2 * k + 1];
   return re * re + im * im;
+}
+
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+using PercVec = float32x4_t;
+inline PercVec PercMin(PercVec a, PercVec b) { return vminq_f32(a, b); }
+inline PercVec PercMax(PercVec a, PercVec b) { return vmaxq_f32(a, b); }
+inline PercVec PercLoad(const float* p) { return vld1q_f32(p); }
+inline void PercStore(float* p, PercVec v) { vst1q_f32(p, v); }
+#define PERCUSSIVE_VEC 1
+#elif defined(__SSE__)
+using PercVec = __m128;
+inline PercVec PercMin(PercVec a, PercVec b) { return _mm_min_ps(a, b); }
+inline PercVec PercMax(PercVec a, PercVec b) { return _mm_max_ps(a, b); }
+inline PercVec PercLoad(const float* p) { return _mm_loadu_ps(p); }
+inline void PercStore(float* p, PercVec v) { _mm_storeu_ps(p, v); }
+#define PERCUSSIVE_VEC 1
+#endif
+inline float PercMin(float a, float b) { return a < b ? a : b; }
+inline float PercMax(float a, float b) { return a < b ? b : a; }
+
+// Sorting network for nine inputs: Batcher odd-even mergesort on the first
+// eight (19 comparators) plus an insertion pass for the ninth (8), so s4 is
+// the median. Branchless min/max per comparator; the same list serves the
+// scalar tail and the four-frames-per-vector steps.
+template <typename T>
+inline void MedianOfNineSort(T& s0, T& s1, T& s2, T& s3, T& s4, T& s5, T& s6, T& s7, T& s8) {
+  const auto ce = [](T& a, T& b) {
+    const T lo = PercMin(a, b);
+    const T hi = PercMax(a, b);
+    a = lo;
+    b = hi;
+  };
+  ce(s0, s1); ce(s2, s3); ce(s0, s2); ce(s1, s3); ce(s1, s2);
+  ce(s4, s5); ce(s6, s7); ce(s4, s6); ce(s5, s7); ce(s5, s6);
+  ce(s0, s4); ce(s2, s6); ce(s2, s4); ce(s1, s5); ce(s3, s7); ce(s3, s5);
+  ce(s1, s2); ce(s3, s4); ce(s5, s6);
+  ce(s7, s8); ce(s6, s7); ce(s5, s6); ce(s4, s5); ce(s3, s4); ce(s2, s3); ce(s1, s2); ce(s0, s1);
+}
+
+// CraftFeatureExtractor.percussiveShare over the frame-major ms matrix
+// ([frame][band]): per band, the median of the edge-replicated 9-frame
+// window along time, hit/all accumulated in band-major double order exactly
+// as the Kotlin fallback, so the returned share is bit-identical to it.
+float PercussiveShare(const float* ms, int bands, size_t count) {
+  if (count == 0 || bands <= 0) return 0.0f;
+  double hit = 0.0, all = 0.0;
+  std::vector<float> col(count + 8);
+  for (int b = 0; b < bands; ++b) {
+    col[0] = col[1] = col[2] = col[3] = ms[b];
+    for (size_t f = 0; f < count; ++f) col[f + 4] = ms[f * static_cast<size_t>(bands) + b];
+    const float edge = col[count + 3];
+    col[count + 4] = col[count + 5] = col[count + 6] = col[count + 7] = edge;
+    const auto accumulate = [&](size_t f, float median) {
+      const float v = col[f + 4];
+      const float d = v - median;
+      hit += d > 0.0f ? d : 0.0f;
+      all += v;
+    };
+    size_t f = 0;
+#if defined(PERCUSSIVE_VEC)
+    for (; f + 7 < count; f += 8) {
+      PercVec a0 = PercLoad(&col[f]), a1 = PercLoad(&col[f + 1]), a2 = PercLoad(&col[f + 2]),
+              a3 = PercLoad(&col[f + 3]), a4 = PercLoad(&col[f + 4]), a5 = PercLoad(&col[f + 5]),
+              a6 = PercLoad(&col[f + 6]), a7 = PercLoad(&col[f + 7]), a8 = PercLoad(&col[f + 8]);
+      PercVec b0 = PercLoad(&col[f + 4]), b1 = PercLoad(&col[f + 5]), b2 = PercLoad(&col[f + 6]),
+              b3 = PercLoad(&col[f + 7]), b4 = PercLoad(&col[f + 8]), b5 = PercLoad(&col[f + 9]),
+              b6 = PercLoad(&col[f + 10]), b7 = PercLoad(&col[f + 11]), b8 = PercLoad(&col[f + 12]);
+      MedianOfNineSort(a0, a1, a2, a3, a4, a5, a6, a7, a8);
+      MedianOfNineSort(b0, b1, b2, b3, b4, b5, b6, b7, b8);
+      float med[8];
+      PercStore(med, a4);
+      PercStore(med + 4, b4);
+      for (int l = 0; l < 8; ++l) accumulate(f + static_cast<size_t>(l), med[l]);
+    }
+    for (; f + 3 < count; f += 4) {
+      PercVec s0 = PercLoad(&col[f]), s1 = PercLoad(&col[f + 1]), s2 = PercLoad(&col[f + 2]),
+              s3 = PercLoad(&col[f + 3]), s4 = PercLoad(&col[f + 4]), s5 = PercLoad(&col[f + 5]),
+              s6 = PercLoad(&col[f + 6]), s7 = PercLoad(&col[f + 7]), s8 = PercLoad(&col[f + 8]);
+      MedianOfNineSort(s0, s1, s2, s3, s4, s5, s6, s7, s8);
+      float med[4];
+      PercStore(med, s4);
+      for (int l = 0; l < 4; ++l) accumulate(f + static_cast<size_t>(l), med[l]);
+    }
+#endif
+    for (; f < count; ++f) {
+      float s0 = col[f], s1 = col[f + 1], s2 = col[f + 2], s3 = col[f + 3], s4 = col[f + 4],
+            s5 = col[f + 5], s6 = col[f + 6], s7 = col[f + 7], s8 = col[f + 8];
+      MedianOfNineSort(s0, s1, s2, s3, s4, s5, s6, s7, s8);
+      accumulate(f, s4);
+    }
+  }
+  if (all <= 0.0) return 0.0f;
+  const float share = static_cast<float>(hit / all);
+  return share < 0.0f ? 0.0f : (share > 1.0f ? 1.0f : share);
 }
 
 size_t SampleAt(int64_t ms, size_t samples, int rate) {
@@ -392,6 +494,194 @@ BeatChromas ComputeBeatChromas(const float* pcm, size_t samples, int rate,
     normalize(bass_chroma);
   }
   return result;
+}
+
+CraftBandFrames ComputeCraftBandFrames(const float* pcm, size_t samples, int rate,
+                                       const std::vector<double>& band_edges, int groove_block) {
+  CraftBandFrames out;
+  if (!pcm || rate < 8000 || band_edges.empty() || groove_block <= 0) return out;
+  const int n = rate >= 16000 ? 1024 : 512;
+  const size_t count = samples / static_cast<size_t>(n);
+  if (count == 0) return out;
+  const int bands = static_cast<int>(band_edges.size());
+  const int half = n / 2;
+  // Tukey window, flat in the middle (CraftFeatureExtractor.analyseFrames).
+  const int taper = n / 4;
+  std::vector<float> window(n);
+  for (int i = 0; i < n; ++i) {
+    const int d = std::min(i, n - 1 - i);
+    window[i] = d >= taper
+        ? 1.0f
+        : static_cast<float>(0.5 - 0.5 * std::cos(dsp::kPi * static_cast<double>(d) / static_cast<double>(taper)));
+  }
+  float mean_sq = 0.0f;
+  for (const float w : window) mean_sq += w * w;
+  mean_sq /= static_cast<float>(n);
+  const float fn = static_cast<float>(n);
+  const float scale = 2.0f / (fn * fn * mean_sq);
+  const double bin_hz = static_cast<double>(rate) / n;
+  const auto to_bin = [&](double hz) {
+    return static_cast<int>(Round(hz / bin_hz));
+  };
+  std::vector<int> lo(bands), hi(bands);
+  for (int b = 0; b < bands; ++b) {
+    lo[b] = std::min(half, std::max(1, to_bin(band_edges[b])));
+    hi[b] = b == bands - 1 ? half : std::min(half, std::max(lo[b], to_bin(band_edges[b + 1])));
+  }
+  out.frame_size = n;
+  out.bands = bands;
+  out.ms.assign(count * static_cast<size_t>(bands), 0.0f);
+  out.ssq.assign(count, 0.0f);
+  out.flux.assign(count, 0.0f);
+  // Frames and groove blocks are independent (the groove third difference reads only
+  // the previous three samples), so both passes partition over at most four workers.
+  // Each worker runs the same per-frame operations in the same order and the flux
+  // scan below stays serial, so the result is identical for any worker count.
+  const auto run_partitioned = [](size_t total, unsigned workers,
+                                  const std::function<void(size_t, size_t)>& fn) {
+    if (workers <= 1 || total < 2048) {
+      fn(0, total);
+      return;
+    }
+    const size_t chunk = (total + workers - 1) / workers;
+    std::vector<std::pair<size_t, size_t>> ranges;
+    for (size_t b = 0; b < total; b += chunk) ranges.emplace_back(b, std::min(total, b + chunk));
+    std::vector<std::thread> pool;
+    std::vector<std::exception_ptr> errors(ranges.size());
+    size_t spawned = 0;
+    try {
+      for (size_t r = 1; r < ranges.size(); ++r) {
+        pool.emplace_back([&fn, &ranges, &errors, r] {
+          try {
+            fn(ranges[r].first, ranges[r].second);
+          } catch (...) {
+            errors[r] = std::current_exception();
+          }
+        });
+        ++spawned;
+      }
+    } catch (...) {
+      // Thread creation failed partway: ranges past `spawned` run serially below.
+    }
+    try {
+      fn(ranges[0].first, ranges[0].second);
+    } catch (...) {
+      errors[0] = std::current_exception();
+    }
+    for (auto& t : pool) t.join();
+    for (const auto& e : errors) {
+      if (e) std::rethrow_exception(e);
+    }
+    for (size_t r = spawned + 1; r < ranges.size(); ++r) fn(ranges[r].first, ranges[r].second);
+  };
+  unsigned workers = std::thread::hardware_concurrency();
+  if (workers == 0) workers = 1;
+  if (workers > 4) workers = 4;
+  std::vector<float> db(count * static_cast<size_t>(bands), 0.0f);
+  run_partitioned(count, workers, [&](size_t f0, size_t f1) {
+    dsp::RealFft fft(n);
+    std::vector<float> power(half, 0.0f);
+    float* const input = fft.Input();
+    for (size_t frame = f0; frame < f1; ++frame) {
+      const float* const frame_pcm = pcm + frame * static_cast<size_t>(n);
+      // Four partial sums break the one-add-per-cycle latency chain of a single
+      // accumulator; the combine order is fixed, so every worker rounds identically.
+      float ssq0 = 0.0f, ssq1 = 0.0f, ssq2 = 0.0f, ssq3 = 0.0f;
+      int i = 0;
+      for (; i + 3 < n; i += 4) {
+        const float a0 = frame_pcm[i], a1 = frame_pcm[i + 1], a2 = frame_pcm[i + 2], a3 = frame_pcm[i + 3];
+        ssq0 += a0 * a0;
+        ssq1 += a1 * a1;
+        ssq2 += a2 * a2;
+        ssq3 += a3 * a3;
+        input[i] = a0 * window[i];
+        input[i + 1] = a1 * window[i + 1];
+        input[i + 2] = a2 * window[i + 2];
+        input[i + 3] = a3 * window[i + 3];
+      }
+      for (; i < n; ++i) {
+        const float a = frame_pcm[i];
+        ssq0 += a * a;
+        input[i] = a * window[i];
+      }
+      out.ssq[frame] = (ssq0 + ssq1) + (ssq2 + ssq3);
+      fft.Forward();
+      {
+        const float* pk = fft.Packed();
+        for (int k = 1; k < half; ++k) {
+          const float re = pk[2 * k], im = pk[2 * k + 1];
+          power[k] = re * re + im * im;
+        }
+      }
+      float* const ms = out.ms.data() + frame * static_cast<size_t>(bands);
+      float* const dbrow = db.data() + frame * static_cast<size_t>(bands);
+      for (int b = 0; b < bands; ++b) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int k = lo[b];
+        const int kend = hi[b];
+        for (; k + 3 < kend; k += 4) {
+          s0 += power[k];
+          s1 += power[k + 1];
+          s2 += power[k + 2];
+          s3 += power[k + 3];
+        }
+        for (; k < kend; ++k) s0 += power[k];
+        const float sum = (s0 + s1) + (s2 + s3);
+        const float value = sum * scale;
+        ms[b] = value;
+        float dbv = 10.0f * std::log10(value + 1e-12f);
+        if (dbv < -80.0f) dbv = -80.0f;
+        dbrow[b] = dbv;
+      }
+    }
+  });
+  {
+    std::vector<float> previous(bands, -80.0f);
+    for (size_t frame = 0; frame < count; ++frame) {
+      float flux = 0.0f;
+      const float* const dbrow = db.data() + frame * static_cast<size_t>(bands);
+      for (int b = 0; b < bands; ++b) {
+        if (dbrow[b] > previous[b]) flux += dbrow[b] - previous[b];
+        previous[b] = dbrow[b];
+      }
+      out.flux[frame] = flux;
+    }
+  }
+  // Percussive share while the ms matrix is still hot from the FFT pass
+  // (the flux scan above reads only the dB rows). Stored frames never
+  // reach here; they keep the extractor's identical Kotlin fallback.
+  out.percussive_share = PercussiveShare(out.ms.data(), bands, count);
+  const size_t blocks = samples / static_cast<size_t>(groove_block);
+  out.groove_env.assign(blocks, 0.0f);
+  run_partitioned(blocks, workers, [&](size_t b0, size_t b1) {
+    const auto third_diff = [&](size_t idx) {
+      const float x1 = idx >= 1 ? pcm[idx - 1] : 0.0f;
+      const float x2 = idx >= 2 ? pcm[idx - 2] : 0.0f;
+      const float x3 = idx >= 3 ? pcm[idx - 3] : 0.0f;
+      return pcm[idx] - 3.0f * x1 + 3.0f * x2 - x3;
+    };
+    for (size_t b = b0; b < b1; ++b) {
+      float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+      const size_t base = b * static_cast<size_t>(groove_block);
+      int i = 0;
+      for (; i + 3 < groove_block; i += 4) {
+        const float y0 = third_diff(base + static_cast<size_t>(i));
+        const float y1 = third_diff(base + static_cast<size_t>(i + 1));
+        const float y2 = third_diff(base + static_cast<size_t>(i + 2));
+        const float y3 = third_diff(base + static_cast<size_t>(i + 3));
+        g0 += y0 * y0;
+        g1 += y1 * y1;
+        g2 += y2 * y2;
+        g3 += y3 * y3;
+      }
+      for (; i < groove_block; ++i) {
+        const float y = third_diff(base + static_cast<size_t>(i));
+        g0 += y * y;
+      }
+      out.groove_env[b] = std::sqrt(((g0 + g1) + (g2 + g3)) / static_cast<float>(groove_block));
+    }
+  });
+  return out;
 }
 
 Perception ComputePerception(const float* pcm, size_t samples, int rate,

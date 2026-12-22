@@ -26,6 +26,7 @@ import com.music.bitchord.djmix.core.contracts.TelemetryEventType
 import com.music.bitchord.djmix.core.contracts.TerminalHandoffState
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.djmix.core.learning.TransitionTasteAttribution
 import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
 import com.music.bitchord.playback.CrossfadeController
@@ -312,6 +313,8 @@ internal class EnginePlayer(
     private var anchor: TransitionPlanV1? = null
     /** The last mix that handed over (plan, generation, output frame) while its audio can still be in the capture ring. */
     private var handedOver: Triple<String, Long, Long>? = null
+    /** Exact completed identity for the short post-handover skip-attribution window. */
+    private var completedFeedback: Pair<TransitionPlanV1, EngineMixReceipt>? = null
     private var boundary: LongArray? = null
     private var lastDrops = 0
     private var lastLead = -1
@@ -427,6 +430,12 @@ internal class EnginePlayer(
         return if (out.head - LATENCY >= pending[1]) ownEnd(pending) ?: source else source
     }
 
+    /** [ownSource] on one atomic [AudioPresentation] reading, for what controllers are shown. */
+    private fun ownSource(sourceFrames: Long, headFrames: Long): Long {
+        val pending = boundary ?: return sourceFrames
+        return if (headFrames - LATENCY >= pending[1]) ownEnd(pending) ?: sourceFrames else sourceFrames
+    }
+
     /**
      * What controllers are shown: [position] on the engine's own deck, except across a mix. From the
      * takeover it is B's heard position (B is the item shown); while a script runs before that, A's
@@ -436,16 +445,23 @@ internal class EnginePlayer(
     private fun shownPosition(): Long {
         if (state != Player.STATE_READY || inPlaceSeeking) return targetMs
         val out = output ?: return targetMs
+        // One atomic audio-clock reading, advanced to this build instant: the session stamps
+        // the position it is sent with its own elapsed-realtime now, so the published pair
+        // must describe that same instant (see ShownPositionClock). Internal bookkeeping
+        // keeps reading [position] on the writer's raw frames.
+        val shown = ShownPositionClock.extrapolate(
+            out.presentation, SystemClock.elapsedRealtimeNanos(), playing = play,
+        )
         presented?.let {
             // B is the current item from the takeover: its own heard position, never A's.
-            val heard = out.incoming.takeIf { it >= 0 } ?: timeline?.let { t ->
-                t.takeoverInSource + (out.head - LATENCY - t.takeover).coerceAtLeast(0L)
+            val heard = shown.incomingFrames.takeIf { it >= 0 } ?: timeline?.let { t ->
+                t.takeoverInSource + (shown.headFrames - LATENCY - t.takeover).coerceAtLeast(0L)
             } ?: return targetMs
             return heard / 48
         }
-        val sourceMs = ownSource(out) / 48
+        val sourceMs = ownSource(shown.sourceFrames, shown.headFrames) / 48
         val running = timeline?.takeIf { it.generation == generation && !it.safetyNet && it.running }
-        if (running == null || out.head - LATENCY < running.firstIn) {
+        if (running == null || shown.headFrames - LATENCY < running.firstIn) {
             shownScriptMs = -1L
             return sourceMs
         }
@@ -744,6 +760,7 @@ internal class EnginePlayer(
         preparing = false
         anchor = null
         handedOver = null
+        completedFeedback = null
         entryFrame = 0L
         active = null
         successor = null
@@ -1356,14 +1373,30 @@ internal class EnginePlayer(
      * working dry renderer installed while the ordinary exact-cache planner and verifier run. */
     private fun tryStemUpgrade(request: PrepRequest, dry: TransitionPlanV1, hint: EngineStemTarget,
         frozen: PreparedPair?, a: Tape, b: Tape, out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
-        if (request.preferNoStemVariant || !analyzer.stemsEnabled()) return
-        val prep = controller.enginePreparer() ?: return
         val gen = dry.generation
+        fun missed(reason: String, detail: String = "") {
+            if (generation == gen) log("STEM_UPGRADE_MISSED",
+                "reason=$reason $detail recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs}")
+        }
+        if (request.preferNoStemVariant || !analyzer.stemsEnabled()) {
+            missed("stems_disabled", "preferNoStem=${request.preferNoStemVariant}")
+            return
+        }
+        val prep = controller.enginePreparer() ?: run { missed("no_preparer"); return }
         val outToken = activeToken
         val inToken = incomingToken
         val cutoff = hint.deadlineMs()
         fun expired() = generation != gen || committed || out.source / 48 >= cutoff
-        if (expired()) return
+        fun expiryReason() = when {
+            generation != gen -> "superseded"
+            committed -> "committed"
+            out.source / 48 >= cutoff -> "deadline"
+            else -> null
+        }
+        if (expired()) {
+            missed(expiryReason() ?: "expired", "posMs=${out.source / 48} cutoffMs=$cutoff")
+            return
+        }
         log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs} samePlan=${hint.samePlan} " +
             "decks=${hint.requiredStemDecks.joinToString(",")}")
         scope.launch {
@@ -1377,39 +1410,95 @@ internal class EnginePlayer(
                     analyzer.prepareEngineStems(a, b, outgoing, incoming) { !expired() }
                     true
                 }
-                if (!targeted) return@launch
-                if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled()) return@launch
+                if (!targeted) {
+                    missed("targeted_windows_unavailable", "samePlan=${hint.samePlan}")
+                    return@launch
+                }
+                if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled()) {
+                    missed(expiryReason() ?: when {
+                        !armed -> "not_armed"
+                        anchor !== dry -> "anchor_changed"
+                        else -> "stems_disabled"
+                    }, "posMs=${out.source / 48} cutoffMs=$cutoff")
+                    return@launch
+                }
                 val live = controller.engineRequest(this@EnginePlayer)?.copy(machineGeneration = gen, sampleRate = 48000)
-                    ?: return@launch
-                if (live.copy(positionSec = request.positionSec) != request) return@launch
+                    ?: run { missed("no_live_request"); return@launch }
+                if (live.copy(positionSec = request.positionSec) != request) {
+                    missed("request_changed", "livePos=${live.positionSec} reqPos=${request.positionSec}")
+                    return@launch
+                }
                 withContext(Dispatchers.Default) {
                     var built: PreparedPair? = null
                     val session = if (frozen != null) prep.engineStemSession(frozen, ::expired) { built = it }
                         else prep.engineSession(live, a, b, prior, EngineStep.UPGRADE, null, {},
                             aborted = ::expired, ready = { built = it })
-                    if (session == null) return@withContext
+                    if (session == null) {
+                        missed(expiryReason() ?: "no_upgrade_session", "posMs=${out.source / 48} cutoffMs=$cutoff")
+                        return@withContext
+                    }
                     try {
-                        val pair = built ?: return@withContext
-                        val plan = pair.transitionPlanV1 ?: return@withContext
-                        if (pair.preparedSessionNoStem || !hint.accepts(plan) ||
-                            !session.attachedRenderStems.containsAll(plan.requiredStems)) return@withContext
+                        val pair = built ?: run {
+                            missed(expiryReason() ?: "no_built_pair", "posMs=${out.source / 48} cutoffMs=$cutoff")
+                            return@withContext
+                        }
+                        val plan = pair.transitionPlanV1 ?: run {
+                            missed(expiryReason() ?: "no_transition_plan", "posMs=${out.source / 48} cutoffMs=$cutoff")
+                            return@withContext
+                        }
+                        if (pair.preparedSessionNoStem) {
+                            missed("prepared_session_no_stem", "plan=${plan.planId} recipe=${plan.recipeId}")
+                            return@withContext
+                        }
+                        hint.refusalReason(plan)?.let { refusal ->
+                            missed("accepts_refused", "refusal=$refusal plan=${plan.planId} " +
+                                "planRecipe=${plan.recipeId} planExit=${plan.frozenExitMs} " +
+                                "planEntry=${plan.frozenEntryMs} planOverlap=${plan.overlapDurationMs}")
+                            return@withContext
+                        }
+                        if (!session.attachedRenderStems.containsAll(plan.requiredStems)) {
+                            missed("render_stems_not_attached",
+                                "plan=${plan.planId} missing=${plan.requiredStems - session.attachedRenderStems}")
+                            return@withContext
+                        }
                         val deadline = hint.deadlineMs(plan)
                         withContext(Dispatchers.Main.immediate) publish@{
                             if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled() ||
                                 controller.engineRequest(this@EnginePlayer)?.copy(machineGeneration = gen,
-                                    sampleRate = 48000, positionSec = request.positionSec) != request) return@publish
+                                    sampleRate = 48000, positionSec = request.positionSec) != request) {
+                                missed(expiryReason() ?: when {
+                                    !armed -> "not_armed"
+                                    anchor !== dry -> "anchor_changed"
+                                    !analyzer.stemsEnabled() -> "stems_disabled"
+                                    else -> "request_changed"
+                                }, "posMs=${out.source / 48} cutoffMs=$cutoff deadlineMs=$deadline")
+                                return@publish
+                            }
                             // Install the receipt before submitting: the render thread may acknowledge
                             // the swap before the control coroutine resumes. Never withdraw the dry slot.
                             pendingStemMix = pair
+                            var submitRefusal = ""
                             val sent = withContext(serial) submit@{
                                 if (expired() || out.source / 48 >= deadline || !matchesAnalysis(a) || !matchesAnalysis(b) ||
-                                    b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) return@submit false
+                                    b.needsCanonicalRestage(analyzer::hasCanonicalTapeSource)) {
+                                    submitRefusal = when {
+                                        expiryReason() != null -> expiryReason()!!
+                                        out.source / 48 >= deadline -> "deadline"
+                                        !matchesAnalysis(a) -> "analysis_a_changed"
+                                        !matchesAnalysis(b) -> "analysis_b_changed"
+                                        else -> "canonical_restage_needed"
+                                    } + " posMs=${out.source / 48} deadlineMs=$deadline"
+                                    return@submit false
+                                }
                                 val renderer = session.renderer.takeForEngine()
                                 renderer != 0L && NativeEngine.arm(out.handle, renderer, plan.planId, gen, origin,
                                     session.handoverMixSec, session.handoverTrack, a.path, b.path, loudness(a.id), loudness(b.id),
                                     outToken, inToken)
                             }
-                            if (!sent && pendingStemMix === pair) pendingStemMix = null
+                            if (!sent) {
+                                missed("submit_refused", submitRefusal.ifEmpty { "arm_refused" } + " plan=${plan.planId}")
+                                if (pendingStemMix === pair) pendingStemMix = null
+                            }
                         }
                     } finally { session.close() }
                 }
@@ -1626,6 +1715,7 @@ internal class EnginePlayer(
                     plannedOverlapMs = it.overlapDurationMs,
                 )
                 handedOver = Triple(it.planId, it.generation, v[1])
+                completedFeedback = if (receipt.safetyNet) null else it to receipt
                 controller.enginePreparer()?.completeEngineMix(it, outcome = "DONE", receipt = receipt)
             }
         } else if (activePlan != null || (activeTimeline?.safetyNet == true && (wasFading || wasFallbackFade || activeTimeline.running))) {
@@ -1660,6 +1750,7 @@ internal class EnginePlayer(
                 heardTakeoverFrame = heardTakeover,
                 plannedOverlapMs = plan.overlapDurationMs,
             )
+            completedFeedback = null
             controller.enginePreparer()?.completeEngineMix(plan, outcome = "FALLBACK", receipt = receipt)
         }
         val needsResolver = needsExoSource(items[next].item)
@@ -1703,6 +1794,10 @@ internal class EnginePlayer(
     }
 
     override fun getState(): State {
+        // Shown position travels only through the content-position supplier below: readers
+        // (the UI poll, the session at its own publish instants) pull the atomic clock pair
+        // on demand. Building state must not evaluate it eagerly or emit anything for
+        // position alone — transport-state emissions stay event-driven, exactly as before.
         val builder = State.Builder().setAvailableCommands(commands)
             .setPlaylist(items.map { e -> MediaItemData.Builder(e).setMediaItem(e.item).setIsSeekable(true)
                 .setDurationUs(durationUs(e))
@@ -1840,9 +1935,45 @@ internal class EnginePlayer(
         }
     }
 
+    /** Capture the audible frozen identity before a skip/seek invalidates its native timeline. */
+    private fun recordUserFeedback(mediaItemIndex: Int, positionMs: Long, skip: Boolean) {
+        val prep = controller.enginePreparer() ?: return
+        val atFrame = heardFrame ?: return
+        val live = timeline
+        val plan = anchor?.takeIf { it.generation == live?.generation && it.planId == live.id }
+        if (skip) {
+            val signal = if (plan != null && live != null) {
+                TransitionTasteAttribution.skip(
+                    firstInFrame = live.firstIn,
+                    takeoverFrame = live.takeover,
+                    eventFrame = atFrame,
+                    outgoingPositionMs = position(),
+                    outgoingDurationMs = active?.frames?.div(48) ?: 0L,
+                )
+            } else completedFeedback?.let { (_, receipt) ->
+                TransitionTasteAttribution.completedSkip(receipt.firstInFrame, receipt.takeoverFrame, atFrame)
+            }
+            if (signal != null) {
+                val target = plan ?: completedFeedback?.first ?: return
+                prep.recordEngineFeedback(target, signal)
+            }
+            return
+        }
+        if (plan == null || live == null) return
+        val targetFrame = when {
+            presented != null && mediaItemIndex == shownIndex() ->
+                live.takeover + positionMs * 48L - live.takeoverInSource
+            mediaItemIndex == index -> base + positionMs * 48L
+            else -> return
+        }
+        val signal = TransitionTasteAttribution.seek(live.firstIn, live.takeover, atFrame, targetFrame) ?: return
+        prep.recordEngineFeedback(plan, signal, fromMs = shownPosition(), toMs = positionMs)
+    }
+
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
         val skip = mediaItemIndex == nextIndex() && mediaItemIndex != index &&
             seekCommand in listOf(Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+        recordUserFeedback(mediaItemIndex, positionMs, skip)
         if (!skip && mediaItemIndex == index && state == Player.STATE_READY &&
             active != null && output != null && boundary == null && !pruned
         ) {

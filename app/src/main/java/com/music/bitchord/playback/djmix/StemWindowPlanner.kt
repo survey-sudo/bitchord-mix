@@ -72,6 +72,8 @@ internal interface StemWindowHost {
     fun sungFor(trackId: String): List<LoopMix.Span>?
     fun canUseStems(): Boolean
     fun stemsEnabled(): Boolean = true
+    /** Craft 7 fresh-inference budget (NOMINAL thermal, battery > 20%, >= 45 s lead); null admits. */
+    fun freshStemDeferReason(plan: TransitionPlanV1?, positionSec: Double): String? = null
     fun capabilities(): Int
     fun recentRecipeIdsSnapshot(): List<String>
     fun currentTransitionsSinceLastAbrupt(): Int
@@ -239,6 +241,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 it.plan != null
         }
         val caps = host.capabilities()
+        val readinessLogged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val metadata = mutableMapOf<Pair<Boolean, List<StemKind>>, Boolean>()
         fun possible(outgoing: Boolean, kinds: List<StemKind>) = metadata.getOrPut(outgoing to kinds) {
             host.mayHaveStems(if (outgoing) request.outTrack else request.inTrack, if (outgoing) outA else inA,
@@ -258,13 +261,23 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 (inKinds.isEmpty() || possible(false, inKinds))
         }
         fun concreteStems(considered: SelectedPlan): Boolean {
-            if (!stemsAllowed || isAborted() || !host.awaitPrepThermalBudget(gen)) return false
-            val v1 = considered.transitionPlanV1 ?: return false
-            val plan = considered.v2Prep?.plan ?: considered.plan ?: return false
+            fun refuse(reason: String, extra: Map<String, Any?> = emptyMap()): Boolean {
+                val v1 = considered.transitionPlanV1
+                if (v1 != null && v1.requiredStems.isNotEmpty() &&
+                    readinessLogged.add("${v1.planId}|$reason")) {
+                    host.telemetryEvent("mix.stems.readiness", mapOf(
+                        "generation" to gen, "outId" to request.outTrack.id, "inId" to request.inTrack.id,
+                        "planId" to v1.planId, "recipeId" to v1.recipeId, "reason" to reason) + extra)
+                }
+                return false
+            }
+            if (!stemsAllowed || isAborted() || !host.awaitPrepThermalBudget(gen)) return refuse("stems_not_allowed_or_aborted")
+            val v1 = considered.transitionPlanV1 ?: return refuse("no_transition_plan_v1")
+            val plan = considered.v2Prep?.plan ?: considered.plan ?: return refuse("no_concrete_plan")
             val rate = request.sampleRate
             val outKinds = requiredSharedKinds(v1.requiredStems, CoreDeckTarget.OUT)
             val inKinds = requiredSharedKinds(v1.requiredStems, CoreDeckTarget.IN)
-            if (!mayHaveInputs(v1)) return false
+            if (!mayHaveInputs(v1)) return refuse("may_have_inputs_false")
             val (outBounds, inBounds) = computeDecodeWindows(plan, considered.exitWindowSec, plan.inn.loopStart,
                 outA.duration, inA.duration, outA, inA, rate, considered.straightRateMode, request.djLevel,
                 landingTailEndSec = RecipeInterpreter.landingTailEndSec(v1))
@@ -273,14 +286,21 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     sliceLoopRegion(held, rate, bounds.first, bounds.second)
                         ?: host.decodeRegion(track, bounds.first, bounds.second, rate)
             val outRegion = decode(request.outTrack, retained?.outRegion, outBounds, outKinds)
-            if (outKinds.isNotEmpty() && outRegion == null) return false
+            if (outKinds.isNotEmpty() && outRegion == null) return refuse("out:decode_null")
             val inRegion = decode(request.inTrack, retained?.inRegion, inBounds, inKinds)
-            if (inKinds.isNotEmpty() && inRegion == null) return false
+            if (inKinds.isNotEmpty() && inRegion == null) return refuse("in:decode_null")
             val (ow, iw) = computeStemOverlapWindows(plan, outRegion, inRegion, outA, inA, rate,
                 considered.straightRateMode, request.djLevel, plan.out.loopStart, plan.out.loopEnd, plan.inn.loopStart,
                 outExtraSec = gracefulStemExtra(considered.frozenRecipe?.name ?: v1.recipeName, outKinds.isNotEmpty()))
-            return (outKinds.isEmpty() || loadExactWindow(request.outTrack.id, outRegion, ow, rate, outKinds, host::lookupStems) != null) &&
-                (inKinds.isEmpty() || loadExactWindow(request.inTrack.id, inRegion, iw, rate, inKinds, host::lookupStems) != null)
+            if (outKinds.isNotEmpty()) {
+                loadExactWindowChecked(request.outTrack.id, outRegion, ow, rate, outKinds, host::lookupStems).second
+                    ?.let { return refuse("out:$it", mapOf("outWindow" to ow?.let { w -> "${w.first}-${w.second}" })) }
+            }
+            if (inKinds.isNotEmpty()) {
+                loadExactWindowChecked(request.inTrack.id, inRegion, iw, rate, inKinds, host::lookupStems).second
+                    ?.let { return refuse("in:$it", mapOf("inWindow" to iw?.let { w -> "${w.first}-${w.second}" })) }
+            }
+            return true
         }
         val input = PlanInput(
             outTrack = request.outTrack,
@@ -751,9 +771,19 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         // but must first try the same recipe and then the floor at its frozen exit/cue.
         var preparedRequest = request
         var preparedSelected = selected
+        val freshStemDefer = planV1?.let { host.freshStemDeferReason(it, host.positionSec()) }
+        val freshStemDeferred = freshStemDefer != null
+        if (freshStemDeferred && (needSepOut || needSepIn)) {
+            host.telemetryEvent("mix.stems.deferred", mapOf(
+                "generation" to gen, "planId" to planV1?.planId, "recipeId" to planV1?.recipeId,
+                "outId" to request.outTrack.id, "inId" to request.inTrack.id,
+                "reason" to freshStemDefer,
+            ))
+        }
         // A stem move cannot wait on live separation: its exact stems come from the queue lane or the plan
-        // was not executable to begin with. Anything else may still compute when the device can.
-        if (!host.canUseStems() && (needSepOut || needSepIn) && !forceNoStem && !request.preferNoStemVariant) {
+        // was not executable to begin with. Anything else may still compute when the device can; fresh
+        // Craft 7 stems additionally need the NOMINAL/battery/lead budget, else use the filter/ERB fallback.
+        if ((!host.canUseStems() || freshStemDeferred) && (needSepOut || needSepIn) && !forceNoStem && !request.preferNoStemVariant) {
             val partialStemsCanCompile = (effectiveOutStems != null || effectiveInStems != null) &&
                 compileVariant(noStem = false) is MixOutcome.Ok
             if (!partialStemsCanCompile) {
@@ -924,9 +954,12 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                 var stemMsOut = 0L
                 var stemMsIn = 0L
 
+                val freshBudgetOk = {
+                    planV1?.let { host.freshStemDeferReason(it, host.positionSec()) } == null
+                }
                 if (needSepOut && outRegion != null && outStemInput != null) {
                     val t0 = host.nowMs()
-                    val rawOutStems = separateBounded(gen, request.outTrack.id, outStemInput, request.sampleRate)
+                    val rawOutStems = separateBounded(gen, request.outTrack.id, outStemInput, request.sampleRate, freshBudgetOk)
                         ?.takeIf { StemAdapter.matchesRegion(it, outStemInput.left.size, request.sampleRate) }
                     outStems = rawOutStems
                         ?.let { compositeStemSetForRegion(outRegion, it, request.sampleRate) }
@@ -937,7 +970,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
 
                 if (needSepIn && inRegion != null && inStemInput != null) {
                     val t0 = host.nowMs()
-                    val rawInStems = separateBounded(gen, request.inTrack.id, inStemInput, request.sampleRate)
+                    val rawInStems = separateBounded(gen, request.inTrack.id, inStemInput, request.sampleRate, freshBudgetOk)
                         ?.takeIf { StemAdapter.matchesRegion(it, inStemInput.left.size, request.sampleRate) }
                     inStems = rawInStems
                         ?.let { compositeStemSetForRegion(inRegion, it, request.sampleRate) }
@@ -1030,7 +1063,13 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
     }
 
     /** Await the dedicated worker without charging heavy-lock queueing against compute budget. */
-    private suspend fun separateBounded(gen: Long, trackId: String, region: LoopRegion, sampleRate: Int): StemSet? =
+    private suspend fun separateBounded(
+        gen: Long,
+        trackId: String,
+        region: LoopRegion,
+        sampleRate: Int,
+        freshBudgetOk: () -> Boolean,
+    ): StemSet? =
         suspendCancellableCoroutine { continuation ->
             val cancelled = AtomicBoolean(false)
             val resumed = AtomicBoolean(false)
@@ -1038,7 +1077,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             val stemToken = DjmixHeavyJobLock.openStemWork()
             val preLockAbort = {
                 cancelled.get() || stemToken.isCancelled || host.isAborted(gen) ||
-                    !host.canUseStems() || !host.awaitPrepThermalBudget(gen)
+                    !host.canUseStems() || !host.awaitPrepThermalBudget(gen) || !freshBudgetOk()
             }
             val shouldAbort = {
                 !stemToken.beforeChunk() || preLockAbort() || System.nanoTime() >= computeDeadlineNs.get()
@@ -1329,6 +1368,14 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         val leadSec = (windowStartSec - host.positionSec()).coerceAtLeast(0.0)
         val readyAtMs = host.nowMs()
 
+        // Queue the main-dispatcher artwork prefetch before publishing PREPARED, so any observer
+        // that reacts to the published state can drain the main dispatcher and see it queued.
+        request.inTrack.mediaItem?.let { item ->
+            host.scope.launch(host.mainDispatcher) {
+                if (!host.isAborted(gen)) host.onArtworkPrefetch(item)
+            }
+        }
+
         host.publishIfCurrent(gen) { cur ->
             cur.copy(
                 state = if (cur.state.ordinal < PrepState.PREPARED.ordinal) PrepState.PREPARED else cur.state,
@@ -1363,12 +1410,6 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                     },
                 ),
             )
-        }
-
-        request.inTrack.mediaItem?.let { item ->
-            host.scope.launch(host.mainDispatcher) {
-                if (!host.isAborted(gen)) host.onArtworkPrefetch(item)
-            }
         }
 
         if (planV1 != null) {
@@ -1962,14 +2003,45 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
 
         private fun loadExactWindow(id: String, region: LoopRegion?, bounds: Pair<Double, Double>?, rate: Int,
             kinds: Collection<StemKind>, lookup: (String, LoopRegion, Int, Collection<StemKind>) -> StemSet?,
-        ): Pair<StemSet, LoopRegion>? {
-            if (region == null || bounds == null) return null
-            val window = sliceLoopRegion(region, rate, bounds.first, bounds.second) ?: return null
-            val stems = lookup(id, window, rate, kinds)?.takeIf {
-                StemAdapter.matchesRegion(it, window.left.size, rate) && hasRequiredKinds(it, kinds) &&
-                    it.regionStartSec.isFinite() && abs(it.regionStartSec - window.start) <= 0.5 / rate
-            } ?: return null
-            return (compositeStemSetForRegion(region, stems, rate) ?: return null) to window
+        ): Pair<StemSet, LoopRegion>? = loadExactWindowChecked(id, region, bounds, rate, kinds, lookup).first
+
+        /** [loadExactWindow] plus the first sub-check that refused, for readiness telemetry. */
+        private fun loadExactWindowChecked(id: String, region: LoopRegion?, bounds: Pair<Double, Double>?, rate: Int,
+            kinds: Collection<StemKind>, lookup: (String, LoopRegion, Int, Collection<StemKind>) -> StemSet?,
+        ): Pair<Pair<StemSet, LoopRegion>?, String?> {
+            if (region == null) return null to "no_region"
+            if (bounds == null) return null to "no_bounds"
+            val window = sliceLoopRegion(region, rate, bounds.first, bounds.second) ?: return null to "slice_null"
+            val stems = lookup(id, window, rate, kinds) ?: return null to "lookup_null"
+            if (!StemAdapter.matchesRegion(stems, window.left.size, rate)) return null to "size_mismatch"
+            if (!hasRequiredKinds(stems, kinds)) {
+                val missing = kinds.filter { stems.left[it]?.size != stems.frames || stems.right[it]?.size != stems.frames }
+                return null to "kinds_missing:${missing.joinToString(",")}"
+            }
+            if (!stems.regionStartSec.isFinite()) return null to "start_not_finite"
+            if (abs(stems.regionStartSec - window.start) > 0.5 / rate) return null to "misaligned"
+            return (compositeStemSetForRegion(region, stems, rate) to window) to null
+        }
+
+        /** First reason [attachFrozenCache] would refuse [pair], or null when it would attach. Telemetry only. */
+        internal fun attachFrozenCacheRefusal(
+            pair: PreparedPair,
+            lookup: (String, LoopRegion, Int, Collection<StemKind>) -> StemSet?,
+        ): String? {
+            pair.transitionPlanV1 ?: return "no_frozen_plan"
+            val out = pair.outRegion ?: return "out:no_region"
+            val incoming = pair.inRegion ?: return "in:no_region"
+            val rate = pair.sampleRate
+            val outKinds = requiredSharedKinds(pair.transitionPlanV1!!.requiredStems, CoreDeckTarget.OUT)
+            val inKinds = requiredSharedKinds(pair.transitionPlanV1!!.requiredStems, CoreDeckTarget.IN)
+            val (outBounds, inBounds) = frozenStemWindows(pair) ?: return "no_frozen_windows"
+            if (outKinds.isNotEmpty()) {
+                loadExactWindowChecked(pair.outId, out, outBounds, rate, outKinds, lookup).second?.let { return "out:$it" }
+            }
+            if (inKinds.isNotEmpty()) {
+                loadExactWindowChecked(pair.inId, incoming, inBounds, rate, inKinds, lookup).second?.let { return "in:$it" }
+            }
+            return null
         }
 
         /** True when [stems] carries every required kind at full width (as [countCompletedAndRequiredStems] counts). */

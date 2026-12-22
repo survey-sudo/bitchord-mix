@@ -23,6 +23,9 @@ object PlanSurvey {
         val refusal: String?,
         val evaluatedPlacements: Int = 0,
         val verdict: MixVerdict,
+        /** Full plan trace (including the hook funnel), rendered after scoring so rank outcomes are included.
+         * Present on success as well as refusal: a winning non-hook plan still records why the hook move was absent. */
+        val trace: String = "",
     )
 
     fun explain(request: PlannerRequest, catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries): Result {
@@ -73,6 +76,7 @@ object PlanSurvey {
             top.isFloor -> MixVerdict.Floor(top)
             else -> MixVerdict.Planned(top)
         }
-        return Result(rows, generated.candidates.size, refusal, stats.evaluatedPlacements, verdict)
+        return Result(rows, generated.candidates.size, refusal, stats.evaluatedPlacements, verdict,
+            trace.detail(request))
     }
 }

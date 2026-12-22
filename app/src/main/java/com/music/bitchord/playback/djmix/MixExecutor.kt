@@ -315,6 +315,7 @@ class MixExecutor(
     private val completedMixes = LinkedHashSet<String>()
     private val heardReceipts = LinkedHashMap<Pair<String, Long>, EngineMixReceipt>()
     private val implicitTasteTracker = ImplicitTasteTracker()
+    private val engineSkipTimesMs = ArrayDeque<Long>()
     private val workerJob: CompletableJob = SupervisorJob()
     private val tasteScope = CoroutineScope(workerJob + tasteCallbackDispatcher)
     private val tasteChanges = Channel<TastePersistenceSnapshot>(Channel.CONFLATED)
@@ -418,6 +419,34 @@ class MixExecutor(
         if (terminalWrites.trySend(write).isFailure) {
             pendingTerminalWrites.decrementAndGet()
             asyncWorkFailures.incrementAndGet()
+        }
+    }
+
+    /**
+     * Native playback owns its own state machine, so its already-classified user signal is bound
+     * directly to the exact frozen plan. No recipe-only or reconstructed preference is updated.
+     */
+    internal fun recordEngineFeedback(
+        plan: TransitionPlanV1,
+        signal: TasteSignal,
+        fromMs: Long? = null,
+        toMs: Long? = null,
+    ) {
+        synchronized(lock) {
+            if (closed || !callbackAdmission() || plan.planId.isBlank() || plan.generation < 0L ||
+                !tasteSignalAllowed(plan.recipeId)
+            ) return
+            if (signal == TasteSignal.EarlySkipWithin15s) {
+                val now = monotonicClockMs()
+                while (engineSkipTimesMs.firstOrNull()?.let { now - it > RAPID_BROWSE_WINDOW_MS } == true) {
+                    engineSkipTimesMs.removeFirst()
+                }
+                engineSkipTimesMs.addLast(now)
+                if (engineSkipTimesMs.size >= RAPID_BROWSE_SKIP_COUNT) return
+            }
+            onContextFeedback?.invoke(
+                plan.planId, plan.generation, signal, clockMs(), fromMs, toMs, tasteEpochProvider(),
+            )
         }
     }
 
@@ -1300,6 +1329,8 @@ class MixExecutor(
         const val RECENT_EVENT_LIMIT = 256
         const val TERMINAL_DEDUPE_LIMIT = 512
         const val TERMINAL_QUEUE_CAPACITY = 64
+        const val RAPID_BROWSE_WINDOW_MS = 10_000L
+        const val RAPID_BROWSE_SKIP_COUNT = 3
         // Diagnostic grace only; do not change the machine's countdownToleranceMs.
         const val COUNTDOWN_FIRE_GRACE_MS = 50L
     }

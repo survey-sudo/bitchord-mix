@@ -44,6 +44,7 @@ import com.music.bitchord.playback.djmix.prep.CanonicalResourceCache
 import com.music.bitchord.playback.djmix.prep.performanceStamp
 import com.music.bitchord.playback.djmix.store.DjmixAnalysisStore
 import com.music.bitchord.playback.djmix.diagnostics.FlagsSnapshot
+import com.music.bitchord.djmix.core.learning.TasteSignal
 import com.music.bitchord.djmix.core.learning.TasteSnapshot
 import java.security.MessageDigest
 import java.nio.ByteBuffer
@@ -474,7 +475,8 @@ class PairPreparer(
     private val inspectorLearningEnabled: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow(),
     private val plannerWeightsProvider: (genreClass: String) -> Map<String, Double> = { emptyMap() },
     private val plannerTasteShapeProvider: () -> List<Double>? = { null },
-    private val thermalStatus: () -> Int? = { null },
+    private val thermalStatus: () -> Int? = { PowerManager.THERMAL_STATUS_NONE },
+    private val batteryPercent: () -> Int? = { 100 },
     private val requestLookaheadAnalysis: (PrepTrack) -> Boolean = { false },
     private val fullStructureWaitMs: Long = 12_000L,
     private val planlessPrepDeadlineMs: Long = MixMachineConfig.DEFAULT.planlessPrepDeadlineMs,
@@ -504,6 +506,7 @@ class PairPreparer(
     private val pcmRetryLock = Any()
     private var pcmRetryJob: Job? = null
     private val historyLock = Any()
+    private val readinessRefusalsLogged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val recentRecipeIds = ArrayDeque<String>()
     private var transitionsSinceLastAbrupt: Int = 999
     private var lastRecordedDoneGen: Long = -1L
@@ -616,6 +619,8 @@ class PairPreparer(
         override fun sungFor(trackId: String): List<LoopMix.Span>? = this@PairPreparer.sungFor(trackId)
         override fun canUseStems(): Boolean = this@PairPreparer.canUseStems()
         override fun stemsEnabled(): Boolean = this@PairPreparer.stemsEnabled()
+        override fun freshStemDeferReason(plan: TransitionPlanV1?, positionSec: Double): String? =
+            this@PairPreparer.freshStemDeferReason(plan, positionSec)
         override fun capabilities(): Int = this@PairPreparer.capabilities()
         override fun recentRecipeIdsSnapshot(): List<String> = this@PairPreparer.recentRecipeIdsSnapshot()
         override fun currentTransitionsSinceLastAbrupt(): Int = this@PairPreparer.currentTransitionsSinceLastAbrupt()
@@ -1484,16 +1489,18 @@ class PairPreparer(
                 inRegion = null,
             )
         } ?: return
-        if (updated.generation != lastRecordedDoneGen) {
-            lastRecordedDoneGen = updated.generation
-            val completed = updated.transitionPlanV1
-            val craft = completed?.choreography?.craft?.move
-            recordCompletedRecipe(when (craft) {
-                com.music.bitchord.djmix.core.contracts.CraftMove.PHRASE_LOOP_CARRY,
-                com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP -> craft.name
-                else -> completed?.recipeId ?: updated.script?.recipeId
-            })
-        }
+        recordCompletedPlan(updated.generation, updated.transitionPlanV1, updated.script?.recipeId)
+    }
+
+    private fun recordCompletedPlan(generation: Long, plan: TransitionPlanV1?, fallbackRecipeId: String? = null) {
+        if (generation == lastRecordedDoneGen) return
+        lastRecordedDoneGen = generation
+        val craft = plan?.choreography?.craft?.move
+        recordCompletedRecipe(when (craft) {
+            com.music.bitchord.djmix.core.contracts.CraftMove.PHRASE_LOOP_CARRY,
+            com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP -> craft.name
+            else -> plan?.recipeId ?: fallbackRecipeId
+        })
     }
 
     fun recordTiming(
@@ -1757,6 +1764,15 @@ class PairPreparer(
             stemWindowHost.mayHaveStems(request.inTrack, incoming, outgoing = false, rate = request.sampleRate, kinds = emptyList())
     }
 
+    /**
+     * Craft 7 fresh windowed-stem budget: NOMINAL thermal, battery > 20%, and >= 45 s lead
+     * before the transition starts. Cached stems bypass this; only fresh SCNet/UMX is deferred.
+     */
+    private fun freshStemDeferReason(plan: TransitionPlanV1?, positionSec: Double): String? {
+        val leadMs = StemBudgetGate.leadTimeMs(plan, positionSec) ?: return "plan"
+        return StemBudgetGate.deferReason(thermalStatus(), batteryPercent(), leadMs)
+    }
+
     /** Non-executing feasibility/inspector probes may use retained versioned PCM, but never decode on the UI thread. */
     private fun stemReadinessFor(request: PrepRequest, pair: PreparedPair): StemReadiness = StemReadiness { candidate ->
         val input = planInput(request, pair)
@@ -1814,16 +1830,36 @@ class PairPreparer(
             floorFrom = request.floorFrom,
             previousHandoff = previousHandoffFor(request.outTrack.id),
             exactStemInputs = exact@{ selected ->
-                val plan = selected.v2Prep?.plan ?: selected.plan ?: return@exact false
-                if (current.outRegion == null || current.inRegion == null ||
-                    current.outPcmVersion != pcmAssetVersion(request.outTrack) ||
-                    current.inPcmVersion != pcmAssetVersion(request.inTrack) ||
-                    LoopMixSession.preparedCoverageRefusal(plan, current.sampleRate, current.outRegion, current.inRegion,
-                        outA, inA, selected.straightRateMode, request.djLevel) != null) return@exact false
-                StemWindowPlanner.attachFrozenCache(current.copy(
+                fun refuse(reason: String): Boolean {
+                    val v1 = selected.transitionPlanV1
+                    if (v1 != null && v1.requiredStems.isNotEmpty()) {
+                        val key = "${current.generation}|${v1.planId}|$reason"
+                        if (readinessRefusalsLogged.size > 1024) readinessRefusalsLogged.clear()
+                        if (readinessRefusalsLogged.add(key)) {
+                            telemetryEvent("mix.stems.readiness", mapOf(
+                                "generation" to current.generation, "outId" to request.outTrack.id,
+                                "inId" to request.inTrack.id, "planId" to v1.planId,
+                                "recipeId" to v1.recipeId, "reason" to reason))
+                        }
+                    }
+                    return false
+                }
+                val plan = selected.v2Prep?.plan ?: selected.plan ?: return@exact refuse("no_concrete_plan")
+                if (current.outRegion == null) return@exact refuse("out_region_null")
+                if (current.inRegion == null) return@exact refuse("in_region_null")
+                if (current.outPcmVersion != pcmAssetVersion(request.outTrack)) return@exact refuse("out_pcm_version_mismatch")
+                if (current.inPcmVersion != pcmAssetVersion(request.inTrack)) return@exact refuse("in_pcm_version_mismatch")
+                LoopMixSession.preparedCoverageRefusal(plan, current.sampleRate, current.outRegion, current.inRegion,
+                    outA, inA, selected.straightRateMode, request.djLevel)?.let { return@exact refuse("coverage:$it") }
+                val staged = current.copy(
                     plan = plan, transitionPlanV1 = selected.transitionPlanV1,
                     frozenRecipe = selected.frozenRecipe, straightRateMode = selected.straightRateMode,
-                ), ::lookupExactStems) != null
+                )
+                StemWindowPlanner.attachFrozenCacheRefusal(staged, ::lookupExactStems)?.let {
+                    return@exact refuse("attach:$it")
+                }
+                if (StemWindowPlanner.attachFrozenCache(staged, ::lookupExactStems) != null) true
+                else refuse("attach_null_after_refusal_null")
             },
         )
     }
@@ -2160,6 +2196,7 @@ class PairPreparer(
     /** The engine reached the handover (or fell back after arming): the retained mix becomes the last completed one. */
     internal fun completeEngineMix(plan: TransitionPlanV1, outcome: String = "DONE", receipt: EngineMixReceipt? = null) {
         if (released) return
+        if (outcome == "DONE" && receipt?.safetyNet != true) recordCompletedPlan(plan.generation, plan)
         if (receipt != null) {
             synchronized(heardReceipts) {
                 heardReceipts[plan.planId to plan.generation] = receipt
@@ -2169,6 +2206,15 @@ class PairPreparer(
         }
         retainedMixOwner?.completeRetainedMix(plan.planId, plan.generation, playerEpoch = retainedPlayerEpoch)
         mixExecutor?.recordEngineMix(plan, outcome = outcome, receipt = receipt)
+    }
+
+    internal fun recordEngineFeedback(
+        plan: TransitionPlanV1,
+        signal: TasteSignal,
+        fromMs: Long? = null,
+        toMs: Long? = null,
+    ) {
+        if (!released) mixExecutor?.recordEngineFeedback(plan, signal, fromMs, toMs)
     }
 
     private fun abandonPreparation(

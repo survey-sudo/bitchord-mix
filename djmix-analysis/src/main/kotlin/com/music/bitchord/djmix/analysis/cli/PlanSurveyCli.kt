@@ -67,6 +67,7 @@ object PlanSurveyCli {
                     "generated" to JsonPrimitive(result.generated),
                     "evaluatedPlacements" to JsonPrimitive(result.evaluatedPlacements),
                     "refusal" to (result.refusal?.let(::JsonPrimitive) ?: JsonNull),
+                    "trace" to JsonPrimitive(result.trace),
                     "rows" to JsonArray(result.rows.map { row ->
                         JsonObject(mapOf(
                             "technique" to JsonPrimitive(row.technique), "recipe" to JsonPrimitive(row.recipeId),

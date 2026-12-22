@@ -37,6 +37,7 @@ class TasteModelDeterminismTest {
             TasteSignal.ExplicitThumbsDown to -0.05,
             TasteSignal.EarlySkipWithin15s to -0.05,
             TasteSignal.SeekBackDuringMix to -0.05,
+            TasteSignal.TransitionReplay to 0.30,
             TasteSignal.ThreeConsecutivePlaythroughs to 0.20,
             TasteSignal.PostMixPlayedThrough to 0.25,
         )
