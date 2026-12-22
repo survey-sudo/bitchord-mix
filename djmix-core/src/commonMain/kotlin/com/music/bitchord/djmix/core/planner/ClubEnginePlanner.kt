@@ -750,18 +750,27 @@ internal object ClubEnginePlanner {
             fun SongPulse.At.usable(requirePeak: Boolean = true) =
                 evidence == SongPulse.Evidence.HELD && jitterMs <= limit && (!requirePeak || peakJitterMs <= limit)
             val flooredHooks = if (looping) {
-                // The hard window is the spec take-off window CraftAnchors.outgoing enforces for
-                // unlooped anchors (strike bar at or after 55% of A's bars, 50% on long songs;
-                // a loop's strike bar is its start plus the tease it repeats through). The
-                // landing/routine floors stay soft preferences below, exactly as the unlooped
-                // chain treats them, instead of silently discarding every earlier hook.
-                val share = if (out.durationMs > 300_000L) .50 else .55
-                val hard = hooks.filter {
-                    it.startMs >= exitFloor && it.endMs <= context.outEnd &&
-                        it.startBar + tease >= share * (out.craft?.bars ?: 0)
+                if (isHook) {
+                    // HOOK_BUILD_DROP only: the hard window is the spec take-off window
+                    // CraftAnchors.outgoing enforces for unlooped anchors (strike bar at or
+                    // after 55% of A's bars, 50% on long songs; a loop's strike bar is its
+                    // start plus the tease it repeats through). The landing/routine floors
+                    // stay soft preferences below, exactly as the unlooped chain treats them,
+                    // instead of silently discarding every earlier hook.
+                    val share = if (out.durationMs > 300_000L) .50 else .55
+                    val hard = hooks.filter {
+                        it.startMs >= exitFloor && it.endMs <= context.outEnd &&
+                            it.startBar + tease >= share * (out.craft?.bars ?: 0)
+                    }
+                    hard.filter { it.startMs >= landingFloor }.ifEmpty { hard }
+                        .let { preferred -> preferred.filter { it.startMs >= routineFloor }.ifEmpty { preferred } }
+                } else {
+                    // PHRASE_LOOP_CARRY keeps the hard exit/routine/landing take-off floor:
+                    // it carries A's phrase under B's tease and never had a selection bug.
+                    hooks.filter {
+                        it.startMs >= maxOf(exitFloor, routineFloor, landingFloor) && it.endMs <= context.outEnd
+                    }
                 }
-                hard.filter { it.startMs >= landingFloor }.ifEmpty { hard }
-                    .let { preferred -> preferred.filter { it.startMs >= routineFloor }.ifEmpty { preferred } }
             } else hooks
             val pulsesOut = if (looping) {
                 flooredHooks.mapNotNull { hook ->
@@ -792,12 +801,14 @@ internal object ClubEnginePlanner {
                 if (flooredHooks.isEmpty()) ht?.hit("hooks-below-floor")
                 else if (pulsesOut.isEmpty()) ht?.hit("hooks-pulse")
             }
-            // Craft tease starts keep the recommended-cue and decode floors. The silent-intro
-            // end is an ordinary-placement opening rule, not a Stage 2 window bound: anchors
-            // already start at bar 8+ with post-landing salience enforced, and a build landing's
-            // tease legitimately traverses B's quiet intro into its drop.
+            // HOOK_BUILD_DROP only: a build landing's tease legitimately traverses B's quiet
+            // intro into its DROP (the verified DROP with positive build tension), so the
+            // silent-intro end drops for the hook; every other craft move keeps the ordinary
+            // opening floor (silent intro, recommended cue and decode start together).
             val inAnchors = CraftAnchors.incoming(incoming, tease)
-            val craftCueFloor = maxOf(incoming.recommendedCueInMs, request.inDecodeRangeMs?.startMs ?: 0L)
+            val craftCueFloor = if (isHook)
+                maxOf(incoming.recommendedCueInMs, request.inDecodeRangeMs?.startMs ?: 0L)
+            else context.baseInFloor
             val inFloored = inAnchors.filter { it.startMs - typical.inLeadMs >= craftCueFloor }
             val pulsesIn = inFloored
                 .filter { CraftPlanner.landing(incoming, it, kind, trace) }
