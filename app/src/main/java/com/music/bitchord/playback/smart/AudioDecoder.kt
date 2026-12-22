@@ -27,6 +27,7 @@ import android.media.MediaCodec
 import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.Process
 import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -59,6 +60,18 @@ internal interface TapeReadStatus {
 }
 
 object AudioDecoder {
+    /** Decode work must never compete with the audio callback (Wave 5 cbMax):
+     * run at THREAD_PRIORITY_BACKGROUND and restore the caller's priority. */
+    private inline fun <T> atBackgroundPriority(block: () -> T): T {
+        val previous = Process.getThreadPriority(Process.myTid())
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+        try {
+            return block()
+        } finally {
+            Process.setThreadPriority(previous)
+        }
+    }
+
     /**
      * A view of [source] that survives [MediaExtractor.release].
      *
@@ -298,7 +311,7 @@ object AudioDecoder {
             left.clear()
             right.clear()
         }
-        return runTapeDecode(
+        return atBackgroundPriority { runTapeDecode(
             abort = abort,
             readFailed = { tracked.readFailure() != null },
             telemetry = telemetry,
@@ -322,6 +335,7 @@ object AudioDecoder {
                     emit(rate)
                 }
             },
+        )
         )
     }
 
@@ -743,6 +757,20 @@ object AudioDecoder {
      */
     @OptIn(UnstableApi::class)
     private fun decodeRawFfmpeg(
+        source: MediaDataSource,
+        startSeconds: Double,
+        endSeconds: Double,
+        abort: () -> Boolean,
+        attempt: DecodeTelemetry.Attempt,
+        firstTimestamp: ((Double) -> Unit)? = null,
+        containerDuration: ((Double) -> Unit)? = null,
+        onFloatBuffer: (ByteBuffer, Int, Int) -> Unit,
+    ): Pair<Double, Double>? = atBackgroundPriority {
+        decodeRawFfmpegBody(source, startSeconds, endSeconds, abort, attempt, firstTimestamp, containerDuration, onFloatBuffer)
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun decodeRawFfmpegBody(
         source: MediaDataSource,
         startSeconds: Double,
         endSeconds: Double,

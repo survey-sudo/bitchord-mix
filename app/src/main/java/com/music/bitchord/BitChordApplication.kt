@@ -314,6 +314,10 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
             // (hundreds of MB of GL mtrack PSS after a long session); only
             // freed caches are purged, never anything on screen.
             com.music.bitchord.ui.player.GraphicsMemoryTrim.trim(level)
+            // Wave 5 PSS: system pressure is also a reap trigger — return
+            // freed native-heap pages to the OS here as well as at the
+            // analyzer's idle reap. No-op when the JNI helper is absent.
+            runCatching { com.music.bitchord.playback.smart.NativeMemoryTrim.purgeNativeHeap() }
         }
     }
 

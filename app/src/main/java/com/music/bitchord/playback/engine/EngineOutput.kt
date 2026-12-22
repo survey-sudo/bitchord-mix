@@ -24,6 +24,7 @@ import com.music.bitchord.playback.audio.DspChain
 import com.music.bitchord.playback.audio.OutputMeter
 import com.music.bitchord.playback.audio.OutputMeters
 import com.music.bitchord.playback.audio.PreSinkTruePeakMeter
+import com.music.bitchord.playback.smart.NativeMemoryTrim
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.RandomAccessFile
@@ -215,7 +216,30 @@ internal class EngineOutput(
             LockSupport.unpark(writer)
         }
     }
-    private val capture = FloatArray(30 * 48000 * 2)
+    /**
+     * QA capture ring (~29 s stereo float). Wave 5 PSS: allocated lazily by
+     * the writer on its first rendered block (not at construction, so a
+     * constructed-but-never-played engine holds nothing) and released when
+     * the writer parks for pause or on [halt] — 11.5 MiB of Dalvik heap that
+     * used to stay resident through every idle sample. [capture] snapshots
+     * this volatile reference, so a concurrent release never tears a read:
+     * the in-flight caller keeps the array it already grabbed. The writer
+     * re-acquires per block, so resuming playback re-allocates a fresh ring
+     * (the pre-pause window is gone; [capture] reports -1 meanwhile, its
+     * existing "window unavailable" result).
+     */
+    @Volatile private var captureRing: FloatArray? = null
+
+    /** Path of the tape most recently handed to [move]/[seekActive], for page-cache eviction. */
+    @Volatile private var lastTapePath: String? = null
+
+    private fun captureRingForWriter(): FloatArray =
+        captureRing ?: FloatArray(30 * 48000 * 2).also { captureRing = it }
+
+    /** Drops the QA capture ring. Writer-thread (parked) or post-join ([halt]) only. */
+    private fun releaseCaptureRing() {
+        captureRing = null
+    }
     @Volatile private var written = 0L
     /** QA-only continuous pre-sink tap; null unless explicitly armed by [startQaPreSinkCapture]. */
     @Volatile private var qaTap: QaPreSinkWavTap? = null
@@ -223,6 +247,7 @@ internal class EngineOutput(
     /** [gain] is the track's loudness-normalization gain, the one the ExoPlayer path applies. */
     fun move(tape: Tape, frame: Long, skip: Boolean, gain: Float, token: Long): Long {
         halt()
+        lastTapePath = tape.path
         val start = NativeEngine.move(handle, tape.path, frame, skip, gain, token)
         check(start >= 0) { "Tape move rejected" }
         return startOutput(start, frame)
@@ -231,6 +256,7 @@ internal class EngineOutput(
     /** Same-track seek preserving the standby deck and any armed script still ahead of the new playhead. */
     fun seekActive(tape: Tape, frame: Long, gain: Float, token: Long): Pair<Long, Boolean> {
         halt()
+        lastTapePath = tape.path
         val kept = BooleanArray(1)
         val start = NativeEngine.seekActive(handle, tape.path, frame, gain, kept, token)
         if (start < 0) return -1L to false
@@ -356,6 +382,9 @@ internal class EngineOutput(
         // rebuilt one is filled to its start threshold while stopped, then started, so it never
         // begins playback with only the first block queued.
         var primed = false
+        // Wave 5 PSS: set once the parked-writer release (capture ring +
+        // tape page cache) has run for this pause; cleared on resume.
+        var pauseReaped = false
         var primeFrames = OutputBuffering.startThresholdFrames(ringFrames, device.bufferSizeInFrames)
         var primeStartNs = 0L
         var gain = -1f
@@ -460,11 +489,22 @@ internal class EngineOutput(
                 if (!playing || noisyTripped.get()) {
                     if (running && !dead) { device.pause(); running = false }
                     primeStartNs = 0L
+                    if (!pauseReaped) {
+                        pauseReaped = true
+                        // Wave 5 PSS (writer parked, off the audio path):
+                        // free the QA capture ring and evict the active
+                        // tape's clean page-cache pages while idle. Both
+                        // are transparent on resume — the ring reallocates,
+                        // evicted pages fault back in.
+                        releaseCaptureRing()
+                        lastTapePath?.let { runCatching { NativeMemoryTrim.dropFilePageCache(it) } }
+                    }
                     writerParked = true
                     LockSupport.park()
                     writerParked = false
                     continue
                 }
+                pauseReaped = false
                 writerParked = false
                 // Apply the latest volume before restarting a primed device. Its full
                 // buffer won't accept a write until playback resumes.
@@ -483,7 +523,7 @@ internal class EngineOutput(
                         if (!running && !primed && playing && !noisyTripped.get() && primeTimedOut()) startPlayback()
                         waitForAudio(); continue
                     }
-                    copyIntoRing(block.samples, capture, cursor * 2, n * 2)
+                    copyIntoRing(block.samples, captureRingForWriter(), cursor * 2, n * 2)
                     block.reset(n)
                     // Normalization is applied per deck inside the engine and the native true-peak limiter
                     // already sits in front of this chain, so the end-of-chain limiter stays off unless
@@ -505,6 +545,11 @@ internal class EngineOutput(
                     if (processedBlock) hint?.reportWorkDuration(System.nanoTime() - workStartNs)
                     if (running && !dead) { device.pause(); running = false }
                     primeStartNs = 0L
+                    if (!pauseReaped) {
+                        pauseReaped = true
+                        releaseCaptureRing()
+                        lastTapePath?.let { runCatching { NativeMemoryTrim.dropFilePageCache(it) } }
+                    }
                     writerParked = true
                     LockSupport.park()
                     writerParked = false
@@ -579,16 +624,18 @@ internal class EngineOutput(
 
     /** The last ~29 s the engine rendered before the user DSP chain, as raw f32le 48 kHz stereo, or as an
      * IEEE-float WAV when [wav] is set (the flag bundle's `mix_capture.wav`). Returns the frame count, or -1
-     * (no file written) when [includes], an output frame the caller needs in the window, has already left the ring. */
+     * (no file written) when [includes], an output frame the caller needs in the window, has already left the ring,
+     * or when the ring is currently released (paused-idle/[halt] — Wave 5 PSS; it reallocates on the next block). */
     fun capture(file: File, since: Long, wav: Boolean = false, includes: Long? = null): Long {
+        val ring = captureRing ?: return -1L
         val end = minOf(written, head)
-        val start = maxOf(since, written - capture.size / 2 + 48000)
+        val start = maxOf(since, written - ring.size / 2 + 48000)
         if (includes != null && includes < start) return -1L
         val bytes = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
         file.outputStream().buffered().use { out ->
             if (wav) out.write(wavHeader((end - start).coerceAtLeast(0)))
             for (sample in start * 2 until end * 2) {
-                bytes.putFloat(capture[(sample % capture.size).toInt()])
+                bytes.putFloat(ring[(sample % ring.size).toInt()])
                 if (!bytes.hasRemaining()) { out.write(bytes.array()); bytes.clear() }
             }
             out.write(bytes.array(), 0, bytes.position())
@@ -640,6 +687,12 @@ internal class EngineOutput(
         renderer = null
         writer = null
         stopQaPreSinkCapture()
+        // Wave 5 PSS: writer and renderer are joined and the native engine
+        // is stopped, so releasing the capture ring cannot race a writer,
+        // and the outgoing tape's clean pages can leave the page cache
+        // (they fault back in if this same tape is moved to again).
+        releaseCaptureRing()
+        lastTapePath?.let { runCatching { NativeMemoryTrim.dropFilePageCache(it) } }
     }
     fun close() {
         halt()

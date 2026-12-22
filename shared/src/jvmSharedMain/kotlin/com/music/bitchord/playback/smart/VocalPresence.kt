@@ -136,9 +136,10 @@ class VocalPresence(
     /**
      * Runs Syvenu over [spectrogram]. The graph's frame axis is dynamic (`mel: [1, frames, 128]`).
      * A 1500-frame chunk with a 250-frame border on each side throws away a third of every interior
-     * chunk; the border matches the measured receptive field (~249 frames) and is not tightened.
-     * Dynamic graphs use [CHUNK_FRAMES] (6000) so a whole-track pass is a few forwards instead of
-     * one per 20 seconds. A fixed-shape session still uses its declared frame count.
+     * chunk; the border matches the measured receptive field (~249 frames) and is not tightened,
+     * so the kept interior is numerically the same as any larger chunk's. Dynamic graphs use
+     * [CHUNK_FRAMES] (1500, Batch 8A native-peak bound). A fixed-shape session still uses its
+     * declared frame count.
      *
      * Inspected contract for `syvenu.ort`:
      * - Input: `mel` float32`[1, frames, 128]` (dynamic frames)
@@ -320,12 +321,17 @@ class VocalPresence(
     companion object {
         const val MODEL_ASSET = "syvenu.ort"
         /**
-         * Dynamic-frame chunk. 6000 frames is 120 s at 50 fps. The kept interior is
-         * `CHUNK_FRAMES - 2 * BORDER_FRAMES`, so redundant border work drops from ~33% (1500-frame
-         * chunks) to ~8%. An impulse through `syvenu.ort` moved output frames 238 left and 249
-         * right of the spike, so [BORDER_FRAMES] stays at the receptive-field radius.
+         * Dynamic-frame chunk: 1500 frames is 30 s at 50 fps, matching [BeatTracker.CHUNK_FRAMES].
+         * Batch 8A bounds the transient native peak: one forward's activation workspace scales
+         * with its frame count, so 1500 frames cuts `syvenu.ort`'s transient native memory ~4x
+         * vs the former 6000-frame (120 s) chunk (~48 MiB solo on POCO M6 Pro, Wave 4) — the
+         * input tensor alone drops from 3.07 MiB to 0.73 MiB. The cost is redundant border work
+         * (~33% of each chunk discarded vs ~8% at 6000), accepted for the `<= 25 MiB` peak gate.
+         * An impulse through `syvenu.ort` moved output frames 238 left and 249 right of the
+         * spike, so [BORDER_FRAMES] stays at the receptive-field radius and every kept frame is
+         * still computed with its full 250-frame context — predictions are unchanged.
          */
-        const val CHUNK_FRAMES = 6_000
+        const val CHUNK_FRAMES = 1_500
         const val BORDER_FRAMES = 250
         const val DEFAULT_INTRA_OP_THREADS = 2
 

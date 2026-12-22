@@ -51,6 +51,9 @@ add_library(bitchord_analysis SHARED
     jni/npu_bridge.cpp
     # AUTOMIX-V2(B)
     jni/stem_jni.cpp
+    # Wave 5 PSS: idle-reap mallopt purge + page-cache eviction, inside this
+    # existing library (no new .so; see tools/apk-so-allowlist.json).
+    jni/memory_trim_jni.cpp
 )
 
 target_include_directories(bitchord_analysis PRIVATE

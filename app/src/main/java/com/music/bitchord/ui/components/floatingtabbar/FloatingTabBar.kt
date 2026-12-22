@@ -885,7 +885,12 @@ private fun SharedTransitionScope.ExpandedTabs(
                     modifier = Modifier
                         .fillMaxWidth()
                         .onSizeChanged { rowSize = it }
-                        .layerBackdrop(tabRow)
+                        // Wave 5 PSS: tabRow is only sampled by the glass
+                        // pill (gated on glassPill below); recording the row
+                        // into a layer on every draw when no glass surface
+                        // can sample it was pure GPU churn through HWUI's
+                        // size-keyed freed-buffer caches.
+                        .then(if (glassPill) Modifier.layerBackdrop(tabRow) else Modifier)
                         .pointerInput(Unit) {
                             var totalDrag = 0f
                             var dragStartIndex = currentSelectedTabIndex

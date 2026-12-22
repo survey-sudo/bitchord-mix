@@ -104,7 +104,40 @@ class OrtStemEngine(
     @Volatile private var releasePending = false
     private var idleClose: ScheduledFuture<*>? = null
 
+    /**
+     * Stem inference must never compete with the audio callback (Wave 5 cbMax):
+     * lower this thread to THREAD_PRIORITY_BACKGROUND before any ORT session
+     * is created or run, so ORT's intra-op pool inherits +10 instead of 0,
+     * then restore the caller's priority. Reflective like
+     * SharedSpectrogramInference (this module has no Android dependency).
+     */
+    private fun lowerToBackgroundPriority(): Int? = runCatching {
+        val process = Class.forName("android.os.Process")
+        val myTid = process.getMethod("myTid").invoke(null) as Int
+        val previous = process.getMethod("getThreadPriority", Int::class.javaPrimitiveType).invoke(null, myTid) as Int
+        process.getMethod("setThreadPriority", Int::class.javaPrimitiveType).invoke(null, 10)
+        previous
+    }.getOrNull()
+
+    private fun restoreThreadPriority(previous: Int?) {
+        if (previous == null) return
+        runCatching {
+            Class.forName("android.os.Process")
+                .getMethod("setThreadPriority", Int::class.javaPrimitiveType)
+                .invoke(null, previous)
+        }
+    }
+
     override fun separate(left: FloatArray, right: FloatArray, shouldStop: () -> Boolean): RawStems? {
+        val previous = lowerToBackgroundPriority()
+        try {
+            return separateInternal(left, right, shouldStop)
+        } finally {
+            restoreThreadPriority(previous)
+        }
+    }
+
+    private fun separateInternal(left: FloatArray, right: FloatArray, shouldStop: () -> Boolean): RawStems? {
         if (shouldStop() || releasePending || Thread.currentThread().isInterrupted ||
             !dsp.available || left.isEmpty() || left.size != right.size) return null
         val active = acquireSessions() ?: return null
