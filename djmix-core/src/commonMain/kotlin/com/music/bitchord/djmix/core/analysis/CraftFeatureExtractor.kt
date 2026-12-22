@@ -117,7 +117,7 @@ object CraftFeatureExtractor {
         val downs = LongArray(nDowns)
         var di = 0
         for (v in downbeatsMs) if (v in 0 until pcmEndMs) downs[di++] = v
-        downs.sort()
+        insertionSort(downs)
         var nDistinct = 0
         var prevDown = 0L
         for (i in downs.indices) {
@@ -127,7 +127,7 @@ object CraftFeatureExtractor {
         }
         if (nDistinct < MIN_BARS) return null
         val gaps = LongArray(nDistinct - 1) { downs[it + 1] - downs[it] }
-        gaps.sort()
+        insertionSort(gaps)
         val medianBar = gaps[gaps.size / 2]
         if (medianBar < 600L) return null
         // A trailing sliver is not a bar.
@@ -372,6 +372,27 @@ object CraftFeatureExtractor {
     private fun FloatArray.rounded(): List<Float> =
         ArrayList<Float>(size).also { out -> for (v in this) out.add(r2(v)) }
 
+    // Small hand sorts for the handful of values the extractor orders: the same sorted
+    // values the library sorts produced, without compiling the JDK sort machinery on
+    // the first timed calls (steadyBeats already sorts its gaps this way).
+    private fun insertionSort(a: LongArray) {
+        for (i in 1 until a.size) {
+            val v = a[i]
+            var j = i
+            while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; j-- }
+            a[j] = v
+        }
+    }
+
+    private fun insertionSort(a: FloatArray) {
+        for (i in 1 until a.size) {
+            val v = a[i]
+            var j = i
+            while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; j-- }
+            a[j] = v
+        }
+    }
+
     private fun aggregate(
         s: Song, fr: Frames, rate: Int, vocal50: FloatArray, beatsMs: List<Long>,
         perBeatChroma: List<List<Float>>, pcm: FloatArray,
@@ -551,7 +572,7 @@ object CraftFeatureExtractor {
     /** Median level of the bars within 6 dB of the loud end: the body of the song, not its intro or outro. */
     private fun coreRms(rms: FloatArray): Float {
         val sorted = rms.copyOf()
-        sorted.sort()
+        insertionSort(sorted)
         val top = sorted[((sorted.size - 1) * .9f).toInt()]
         // The filtered body is the ascending suffix from the first value >= top-6; its
         // middle element is at that offset plus half its size, as the list version picked.
@@ -581,9 +602,14 @@ object CraftFeatureExtractor {
             return if (count == 0) 0f else sum / count
         }
         val phases = FloatArray(4) { phaseMean(it, 4) }
-        val order = phases.indices.sortedByDescending { phases[it] }
-        s.phrase = if (phases[order[0]] > 1e-4f) order[0] else 0
-        s.confidence = if (phases[order[0]] > 1e-4f) ((phases[order[0]] - phases[order[1]]) / phases[order[0]]).coerceIn(0f, 1f) else 0f
+        // Top two phases by descending value, ties to the earliest index: the first two
+        // entries of the stable descending sort this replaces.
+        var best = 0
+        for (i in 1..3) if (phases[i] > phases[best]) best = i
+        var second = if (best == 0) 1 else 0
+        for (i in 0..3) if (i != best && phases[i] > phases[second]) second = i
+        s.phrase = if (phases[best] > 1e-4f) best else 0
+        s.confidence = if (phases[best] > 1e-4f) ((phases[best] - phases[second]) / phases[best]).coerceIn(0f, 1f) else 0f
         s.phrase8 = if (phaseMean(s.phrase + 4, 8) > phaseMean(s.phrase, 8)) s.phrase + 4 else s.phrase
     }
 
@@ -613,9 +639,22 @@ object CraftFeatureExtractor {
     }
 
     private fun nearestBar(s: Song, ms: Long, within: Long): Int? {
-        var best = 0
-        for (b in 1 until s.bars) if (abs(s.start[b] - ms) < abs(s.start[best] - ms)) best = b
-        return best.takeIf { abs(s.start[it] - ms) <= within }
+        // starts are strictly ascending, so the nearest bar neighbours the lower bound;
+        // an exact tie goes to the earlier bar, as the linear scan's strict < did.
+        val starts = s.start
+        var lo = 0
+        var hi = s.bars
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (starts[mid] < ms) lo = mid + 1 else hi = mid
+        }
+        val best = when {
+            lo == 0 -> 0
+            lo == s.bars -> s.bars - 1
+            abs(starts[lo - 1] - ms) <= abs(starts[lo] - ms) -> lo - 1
+            else -> lo
+        }
+        return best.takeIf { abs(starts[it] - ms) <= within }
     }
 
     // ---- payoff bars -----------------------------------------------------------------------------------------
@@ -670,7 +709,16 @@ object CraftFeatureExtractor {
             liftedChorus[b] = hinted[b] == Hint.CHORUS && rise >= 1.5f
         }
         val picked = ArrayList<PayoffBar>()
-        for (b in (4..(s.bars - 4)).sortedByDescending { s.payoff[it] }) {
+        // Bar indices by descending payoff, ties to the earlier bar: the stable sort this
+        // replaces kept the ascending-bar generation order among equal payoffs.
+        val byPayoff = IntArray(s.bars - 7) { it + 4 }
+        for (i in 1 until byPayoff.size) {
+            val v = byPayoff[i]
+            var j = i
+            while (j > 0 && s.payoff[byPayoff[j - 1]] < s.payoff[v]) { byPayoff[j] = byPayoff[j - 1]; j-- }
+            byPayoff[j] = v
+        }
+        for (b in byPayoff) {
             val kind = when {
                 s.payoff[b] >= .70f && s.subTerm[b] >= .45f && avg(s.cont, b, b + 4) >= .60f -> PayoffKind.DROP
                 // A drop that cuts in with no build before it: the section model hears one here and the bass proves it.
@@ -682,7 +730,16 @@ object CraftFeatureExtractor {
             if (picked.any { abs(it.bar - b) < 4 }) continue
             picked += PayoffBar(b, s.start[b], kind, r2(s.payoff[b]), r2(s.subRise[b]), r2(s.tension[b]))
         }
-        s.payoffs = picked.sortedBy { it.bar }
+        // Ascending bar order for the stored list; picked bars are distinct, so the
+        // stable ascending sort this replaces is reproduced exactly.
+        val byBar = IntArray(picked.size) { it }
+        for (i in 1 until byBar.size) {
+            val v = byBar[i]
+            var j = i
+            while (j > 0 && picked[byBar[j - 1]].bar > picked[v].bar) { byBar[j] = byBar[j - 1]; j-- }
+            byBar[j] = v
+        }
+        s.payoffs = ArrayList<PayoffBar>(picked.size).also { out -> for (i in byBar) out.add(picked[i]) }
     }
 
     // ---- hook loops ------------------------------------------------------------------------------------------
@@ -734,7 +791,17 @@ object CraftFeatureExtractor {
             found += HookLoop(start, len, from, until, r2(score), r2(closure), r2(salience), r2(mean(s.vocal, start, start + len)))
         }
         val kept = ArrayList<HookLoop>()
-        for (l in found.sortedByDescending { it.score }) {
+        // Generation order by descending score, ties to the earlier candidate: the
+        // stable descending sort this replaces.
+        val byScore = IntArray(found.size) { it }
+        for (i in 1 until byScore.size) {
+            val v = byScore[i]
+            var j = i
+            while (j > 0 && found[byScore[j - 1]].score < found[v].score) { byScore[j] = byScore[j - 1]; j-- }
+            byScore[j] = v
+        }
+        for (idx in byScore) {
+            val l = found[idx]
             if (kept.size < MAX_LOOPS && kept.none { l.startBar < it.startBar + it.bars && it.startBar < l.startBar + l.bars }) kept += l
         }
         s.loops = kept
@@ -862,14 +929,26 @@ object CraftFeatureExtractor {
      * triplet swing (.67). Anything without a clear off-sixteenth peak reads straight.
      */
     private fun swing(h: FloatArray): Float {
+        if (h.isEmpty()) return .5f
         fun at(i: Int) = h[i.mod(h.size)]
-        fun mass(c: Int): Float { var m = 0f; for (k in -4..4) m += at(c + k); return m }
         fun centre(c: Int): Float { var m = 0f; var w = 0f; for (k in -4..4) { m += k * at(c + k); w += at(c + k) }; return c + m / w }
-        val hit = h.indices.maxByOrNull { mass(it) } ?: return .5f
+        // Window masses computed once (same ascending sums the per-tap mass() made); the
+        // hit and off scans keep the first maximum, as maxByOrNull did.
+        val masses = FloatArray(h.size)
+        for (c in h.indices) {
+            var m = 0f
+            for (k in -4..4) m += at(c + k)
+            masses[c] = m
+        }
+        var hit = 0
+        for (i in 1 until h.size) if (masses[i] > masses[hit]) hit = i
         // The off-sixteenth lies 16-31 bins (.8-1.55 sixteenths) after the hit, clear of the next one.
-        val off = (hit + 16..hit + 31).maxByOrNull { mass(it) } ?: return .5f
-        val floor = h.sortedArray()[h.size / 2]
-        if (mass(off) < .15f * mass(hit) || mass(off) / 9f < 2.5f * floor) return .5f
+        var off = hit + 16
+        for (i in hit + 17..hit + 31) if (masses[i.mod(h.size)] > masses[off.mod(h.size)]) off = i
+        val sorted = h.copyOf()
+        insertionSort(sorted)
+        val floor = sorted[h.size / 2]
+        if (masses[off.mod(h.size)] < .15f * masses[hit] || masses[off.mod(h.size)] / 9f < 2.5f * floor) return .5f
         return ((centre(off) - centre(hit)) / 20f / 2f).coerceIn(.5f, .72f)
     }
 
