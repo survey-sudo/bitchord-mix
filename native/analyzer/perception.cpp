@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
 #include <functional>
 #include <limits>
+#include <thread>
 #include <utility>
 
 #include "analysis_fft.h"
@@ -431,54 +433,150 @@ CraftBandFrames ComputeCraftBandFrames(const float* pcm, size_t samples, int rat
   out.ms.assign(count * static_cast<size_t>(bands), 0.0f);
   out.ssq.assign(count, 0.0f);
   out.flux.assign(count, 0.0f);
-  dsp::RealFft fft(n);
-  std::vector<float> power(half, 0.0f);
-  std::vector<float> previous(bands, -80.0f);
-  float* const input = fft.Input();
-  for (size_t frame = 0; frame < count; ++frame) {
-    const float* const frame_pcm = pcm + frame * static_cast<size_t>(n);
-    float ssq = 0.0f;
-    for (int i = 0; i < n; ++i) {
-      const float a = frame_pcm[i];
-      ssq += a * a;
-      input[i] = a * window[i];
+  // Frames and groove blocks are independent (the groove third difference reads only
+  // the previous three samples), so both passes partition over at most four workers.
+  // Each worker runs the same per-frame operations in the same order and the flux
+  // scan below stays serial, so the result is identical for any worker count.
+  const auto run_partitioned = [](size_t total, unsigned workers,
+                                  const std::function<void(size_t, size_t)>& fn) {
+    if (workers <= 1 || total < 2048) {
+      fn(0, total);
+      return;
     }
-    out.ssq[frame] = ssq;
-    fft.Forward();
-    for (int k = 1; k < half; ++k) {
-      const float re = fft.Real(k), im = fft.Imag(k);
-      power[k] = re * re + im * im;
+    const size_t chunk = (total + workers - 1) / workers;
+    std::vector<std::pair<size_t, size_t>> ranges;
+    for (size_t b = 0; b < total; b += chunk) ranges.emplace_back(b, std::min(total, b + chunk));
+    std::vector<std::thread> pool;
+    std::vector<std::exception_ptr> errors(ranges.size());
+    size_t spawned = 0;
+    try {
+      for (size_t r = 1; r < ranges.size(); ++r) {
+        pool.emplace_back([&fn, &ranges, &errors, r] {
+          try {
+            fn(ranges[r].first, ranges[r].second);
+          } catch (...) {
+            errors[r] = std::current_exception();
+          }
+        });
+        ++spawned;
+      }
+    } catch (...) {
+      // Thread creation failed partway: ranges past `spawned` run serially below.
     }
-    float flux = 0.0f;
-    float* const ms = out.ms.data() + frame * static_cast<size_t>(bands);
-    for (int b = 0; b < bands; ++b) {
-      float sum = 0.0f;
-      for (int k = lo[b]; k < hi[b]; ++k) sum += power[k];
-      const float value = sum * scale;
-      ms[b] = value;
-      float db = 10.0f * static_cast<float>(std::log10(static_cast<double>(value + 1e-12f)));
-      if (db < -80.0f) db = -80.0f;
-      if (db > previous[b]) flux += db - previous[b];
-      previous[b] = db;
+    try {
+      fn(ranges[0].first, ranges[0].second);
+    } catch (...) {
+      errors[0] = std::current_exception();
     }
-    out.flux[frame] = flux;
+    for (auto& t : pool) t.join();
+    for (const auto& e : errors) {
+      if (e) std::rethrow_exception(e);
+    }
+    for (size_t r = spawned + 1; r < ranges.size(); ++r) fn(ranges[r].first, ranges[r].second);
+  };
+  unsigned workers = std::thread::hardware_concurrency();
+  if (workers == 0) workers = 1;
+  if (workers > 4) workers = 4;
+  std::vector<float> db(count * static_cast<size_t>(bands), 0.0f);
+  run_partitioned(count, workers, [&](size_t f0, size_t f1) {
+    dsp::RealFft fft(n);
+    std::vector<float> power(half, 0.0f);
+    float* const input = fft.Input();
+    for (size_t frame = f0; frame < f1; ++frame) {
+      const float* const frame_pcm = pcm + frame * static_cast<size_t>(n);
+      // Four partial sums break the one-add-per-cycle latency chain of a single
+      // accumulator; the combine order is fixed, so every worker rounds identically.
+      float ssq0 = 0.0f, ssq1 = 0.0f, ssq2 = 0.0f, ssq3 = 0.0f;
+      int i = 0;
+      for (; i + 3 < n; i += 4) {
+        const float a0 = frame_pcm[i], a1 = frame_pcm[i + 1], a2 = frame_pcm[i + 2], a3 = frame_pcm[i + 3];
+        ssq0 += a0 * a0;
+        ssq1 += a1 * a1;
+        ssq2 += a2 * a2;
+        ssq3 += a3 * a3;
+        input[i] = a0 * window[i];
+        input[i + 1] = a1 * window[i + 1];
+        input[i + 2] = a2 * window[i + 2];
+        input[i + 3] = a3 * window[i + 3];
+      }
+      for (; i < n; ++i) {
+        const float a = frame_pcm[i];
+        ssq0 += a * a;
+        input[i] = a * window[i];
+      }
+      out.ssq[frame] = (ssq0 + ssq1) + (ssq2 + ssq3);
+      fft.Forward();
+      {
+        const float* pk = fft.Packed();
+        for (int k = 1; k < half; ++k) {
+          const float re = pk[2 * k], im = pk[2 * k + 1];
+          power[k] = re * re + im * im;
+        }
+      }
+      float* const ms = out.ms.data() + frame * static_cast<size_t>(bands);
+      float* const dbrow = db.data() + frame * static_cast<size_t>(bands);
+      for (int b = 0; b < bands; ++b) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        int k = lo[b];
+        const int kend = hi[b];
+        for (; k + 3 < kend; k += 4) {
+          s0 += power[k];
+          s1 += power[k + 1];
+          s2 += power[k + 2];
+          s3 += power[k + 3];
+        }
+        for (; k < kend; ++k) s0 += power[k];
+        const float sum = (s0 + s1) + (s2 + s3);
+        const float value = sum * scale;
+        ms[b] = value;
+        float dbv = 10.0f * std::log10(value + 1e-12f);
+        if (dbv < -80.0f) dbv = -80.0f;
+        dbrow[b] = dbv;
+      }
+    }
+  });
+  {
+    std::vector<float> previous(bands, -80.0f);
+    for (size_t frame = 0; frame < count; ++frame) {
+      float flux = 0.0f;
+      const float* const dbrow = db.data() + frame * static_cast<size_t>(bands);
+      for (int b = 0; b < bands; ++b) {
+        if (dbrow[b] > previous[b]) flux += dbrow[b] - previous[b];
+        previous[b] = dbrow[b];
+      }
+      out.flux[frame] = flux;
+    }
   }
   const size_t blocks = samples / static_cast<size_t>(groove_block);
   out.groove_env.assign(blocks, 0.0f);
-  float x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
-  for (size_t b = 0; b < blocks; ++b) {
-    float acc = 0.0f;
-    const size_t base = b * static_cast<size_t>(groove_block);
-    for (int i = 0; i < groove_block; ++i) {
-      const float x = pcm[base + static_cast<size_t>(i)];
-      const float y = x - 3.0f * x1 + 3.0f * x2 - x3;
-      acc += y * y;
-      x3 = x2;
-      x2 = x1;
-      x1 = x;
+  run_partitioned(blocks, workers, [&](size_t b0, size_t b1) {
+    const auto third_diff = [&](size_t idx) {
+      const float x1 = idx >= 1 ? pcm[idx - 1] : 0.0f;
+      const float x2 = idx >= 2 ? pcm[idx - 2] : 0.0f;
+      const float x3 = idx >= 3 ? pcm[idx - 3] : 0.0f;
+      return pcm[idx] - 3.0f * x1 + 3.0f * x2 - x3;
+    };
+    for (size_t b = b0; b < b1; ++b) {
+      float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+      const size_t base = b * static_cast<size_t>(groove_block);
+      int i = 0;
+      for (; i + 3 < groove_block; i += 4) {
+        const float y0 = third_diff(base + static_cast<size_t>(i));
+        const float y1 = third_diff(base + static_cast<size_t>(i + 1));
+        const float y2 = third_diff(base + static_cast<size_t>(i + 2));
+        const float y3 = third_diff(base + static_cast<size_t>(i + 3));
+        g0 += y0 * y0;
+        g1 += y1 * y1;
+        g2 += y2 * y2;
+        g3 += y3 * y3;
+      }
+      for (; i < groove_block; ++i) {
+        const float y = third_diff(base + static_cast<size_t>(i));
+        g0 += y * y;
+      }
+      out.groove_env[b] = std::sqrt(((g0 + g1) + (g2 + g3)) / static_cast<float>(groove_block));
     }
-    out.groove_env[b] = std::sqrt(acc / static_cast<float>(groove_block));
-  }
+  });
   return out;
 }
 
