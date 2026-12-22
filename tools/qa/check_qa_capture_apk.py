@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Prove the qaRelease APK carries the narrow QA receiver and no DEVCTL.
+
+Companion to tools/devctl/check_release.py, which proves DEVCTL is absent
+from prodRelease. This script proves the positive and the negative for the
+signed capture-QA build at the artifact level (actual DEX class definitions
+and binary manifest strings, not source-set intent):
+
+  positive: QaCaptureReceiver class present; manifest names the receiver,
+            android.permission.DUMP, and the ARM_CAPTURE action.
+  negative: no devctl class, manifest entry, or R8 mapping entry anywhere.
+
+Identity (package, versionCode 170, versionName, signer certificate,
+non-debuggable) is proven separately by tools/audit-apk.sh with
+AUDIT_EXPECTED_* overrides plus an apksigner digest comparison against the
+prodRelease APK built in the same job (see android-ci.yml QA steps).
+"""
+import argparse
+import json
+import struct
+import zipfile
+from pathlib import Path
+
+
+def u32(data, offset):
+    return struct.unpack_from('<I', data, offset)[0]
+
+
+def dex_classes(data):
+    # Mirrors tools/devctl/check_release.py: walk one DEX class-def table.
+    if not data.startswith(b'dex\n'):
+        raise ValueError('Not a DEX file')
+    strings_count, strings_offset = u32(data, 56), u32(data, 60)
+    types_count, types_offset = u32(data, 64), u32(data, 68)
+    classes_count, classes_offset = u32(data, 96), u32(data, 100)
+    for index in range(classes_count):
+        type_index = u32(data, classes_offset + index * 32)
+        if type_index >= types_count:
+            raise ValueError("DEX class has an invalid type index")
+        string_index = u32(data, types_offset + type_index * 4)
+        if string_index >= strings_count:
+            raise ValueError("DEX type has an invalid string index")
+        offset = u32(data, strings_offset + string_index * 4)
+        while data[offset] & 0x80:
+            offset += 1
+        offset += 1  # skip uleb128 UTF-16 length
+        yield data[offset:data.index(b'\0', offset)].decode('utf-8')
+
+
+def contains(blob: bytes, text: str) -> bool:
+    return text.encode() in blob or text.encode('utf-16le') in blob
+
+
+def check(apk_path: Path, mapping_path: Path | None) -> dict:
+    errors = []
+    with zipfile.ZipFile(apk_path) as apk:
+        names = [n for n in apk.namelist() if n.startswith('classes') and n.endswith('.dex')]
+        if not names:
+            raise ValueError('No DEX entries')
+        classes = [c for name in names for c in dex_classes(apk.read(name))]
+        manifest = apk.read('AndroidManifest.xml')
+
+    devctl_classes = sorted(c for c in classes if 'devctl' in c.lower())
+    if devctl_classes:
+        errors.append(f'DEVCTL classes in QA APK: {devctl_classes}')
+    if not any(c == 'Lcom/music/bitchord/qa/QaCaptureReceiver;' for c in classes):
+        errors.append('QaCaptureReceiver class missing from QA DEX')
+    if contains(manifest, 'devctl'):
+        errors.append('DEVCTL component/authority in QA APK manifest')
+    for needle, why in [
+        ('QaCaptureReceiver', 'receiver class name'),
+        ('android.permission.DUMP', 'DUMP permission'),
+        ('com.music.bitchord.qa.ARM_CAPTURE', 'ARM_CAPTURE action'),
+        ('com.music.bitchord.qa.PAIR_ONKISS', 'PAIR_ONKISS action'),
+    ]:
+        if not contains(manifest, needle):
+            errors.append(f'manifest missing {why}: {needle}')
+    if mapping_path is not None:
+        if 'com.music.bitchord.devctl.' in mapping_path.read_text(errors='replace'):
+            errors.append('DEVCTL was obfuscated into the QA R8 mapping')
+    if errors:
+        raise ValueError('; '.join(errors))
+    return {
+        'apk': str(apk_path),
+        'dexFiles': len(names),
+        'classes': len(classes),
+        'qaReceiverPresent': True,
+        'devctlClasses': [],
+        'manifestHasDumpReceiver': True,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--apk', type=Path, required=True)
+    parser.add_argument('--mapping', type=Path)
+    args = parser.parse_args()
+    try:
+        result = check(args.apk, args.mapping)
+    except (ValueError, KeyError, OSError) as error:
+        parser.exit(1, f"QA capture APK check FAILED: {error}\n")
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == '__main__':
+    main()

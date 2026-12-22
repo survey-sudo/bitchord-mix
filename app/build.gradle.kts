@@ -145,7 +145,11 @@ android {
 
     // DEVCTL exists only in the intersection of the dev flavor and debug build type.
     // Every other variant gets an empty lifecycle hook, not the control implementation.
-    listOf("prodDebug", "prodRelease", "devRelease", "prodBenchmark", "devBenchmark").forEach { variant ->
+    // The qa flavor is a signed release QA build (test/m6-qa-capture): it must get
+    // the empty hooks too — its only control surface is the narrow DUMP-gated
+    // QaCaptureReceiver in src/qaRelease, never generic DEVCTL.
+    listOf("prodDebug", "prodRelease", "devRelease", "prodBenchmark", "devBenchmark",
+        "qaDebug", "qaRelease", "qaBenchmark").forEach { variant ->
         sourceSets.maybeCreate(variant).java.srcDir("src/withoutDevctl/java")
     }
 
@@ -172,6 +176,21 @@ android {
             resValue("string", "app_name", "Bitchord Mix")
             // Matches defaultConfig: com.music.bitchord.loopfix, so this build
             // installs beside the official com.music.bitchord package.
+        }
+        create("qa") {
+            dimension = "env"
+            // Capture-QA flavor for the test/m6-qa-capture branch only (see
+            // scratch/m6-vc169b/QA-BUILD.md): same applicationId and release
+            // signing as prod so it installs -r over the installed vc169 with
+            // its data/library intact, at vc170 so the upgrade is accepted.
+            // Root bitchordVersionCode stays 169 — prod is unaffected; only
+            // this flavor overrides. The release build type keeps it
+            // non-debuggable (assembleQaRelease); src/qaRelease adds exactly
+            // one DUMP-gated receiver and no DEVCTL.
+            applicationId = "com.music.bitchord.loopfix"
+            versionCode = 170
+            versionNameSuffix = "-qa"
+            resValue("string", "app_name", "BitChord QA Capture")
         }
     }
 
