@@ -15,7 +15,7 @@ name: GHA Craft Acceptance (branch-only, craft-accept-fixes)
 
 on:
   push:
-    branches: [test/craft-accept-fixes]
+    branches: [test/craft-accept-fixes, test/craft-accept-fixes-2]
   workflow_dispatch:
 
 permissions:

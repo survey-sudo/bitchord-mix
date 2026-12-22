@@ -174,6 +174,38 @@ class MarriedBlendTest {
         assertTrue(!CraftPlanner.spaced(request.copy(recentRecipeIds = listOf("HOOK_BUILD_DROP"))))
     }
 
+    @Test fun vocalMaskedPhraseLoopCarryIsGeneratedButCrossingFiltersIsNot() {
+        // A loops its late hook (vocal .8 there); B is instrumental through the run-up and
+        // sings the chorus landing and carry (vocal .8 from bar 8). Both decks sing through
+        // the carry, so Tier 2 resolves vocalClash on every loop plan: PHRASE_LOOP_CARRY
+        // must still be generated (its curves dip the secondary vocal), while
+        // CROSSING_FILTERS_8 (spec gate bothVocalSec <= 0.8s) stays excluded.
+        val hook = HookLoop(76, 2, 182400, 187200, .9f, .95f, .8f, .5f)
+        val barsA = craft(90, 0).copy(percussive = .8f,
+            vocal = List(90) { if (it >= 64) .8f else 0f },
+            loops = listOf(hook))
+        val chorus = PayoffBar(8, 19200, PayoffKind.CHORUS_PAYOFF, .9f, 0f, 0f)
+        val barsB = craft(90, 0).copy(percussive = .8f,
+            vocal = List(90) { if (it >= 8) .8f else 0f },
+            payoffs = listOf(chorus))
+        val out = track("a", 100.0).copy(craft = barsA,
+            vocalPresence50fps = List(11_000) { i -> if (i * 20L >= 153_600L) .8f else 0f })
+        val incoming = track("b", 100.0).copy(craft = barsB,
+            vocalPresence50fps = List(11_000) { i -> if (i * 20L >= 19_200L) .8f else 0f })
+        val request = PlannerRequest(1, out, incoming, djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val candidates = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+        val carry = candidates.filter { it.choreography?.craft?.move == CraftMove.PHRASE_LOOP_CARRY }
+        assertTrue(carry.isNotEmpty(), "vocal-masked PHRASE_LOOP_CARRY must be generated: " +
+            candidates.mapNotNull { it.choreography?.craft?.move }.distinct())
+        assertTrue(carry.all { assertNotNull(it.choreography?.craft).mask.vocalClash }, "carry rides the vocal mask")
+        // The looped outgoing voice is present during the tease: spans must show OUT as the
+        // sole singer there (and therefore both-singing, dip-eligible, during the carry).
+        val spans = assertNotNull(carry.first().choreography).vocalForeground
+        assertTrue(spans.any { it.deck == DeckTarget.OUT && it.startMs == 0L }, "looped OUT voice spans the tease: $spans")
+        assertTrue(candidates.none { it.choreography?.craft?.move == CraftMove.CROSSING_FILTERS },
+            "CROSSING_FILTERS_8 keeps its bothVocalSec gate")
+    }
+
     private fun married(out: TrackAnalysisV3, incoming: TrackAnalysisV3): List<TransitionPlanV1> {
         val request = PlannerRequest(1, out, incoming, djLevel = DjLevel.CLUB, positionMs = 20_000)
         return ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates

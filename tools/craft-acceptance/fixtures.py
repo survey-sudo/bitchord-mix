@@ -58,7 +58,7 @@ def _add_sine_layer(buf: np.ndarray, sr: int, start: int, n: int, t_abs: np.ndar
     buf[start:end, 1] += acc[:m] * 1.02
 
 
-def _add_kick(buf: np.ndarray, sr: int, at: int, amp: float, freq: float = 55.0, seed: int = 0) -> None:
+def _add_kick(buf: np.ndarray, sr: int, at: int, amp: float, freq: float = 55.0, seed: int = 0, decay: float = 0.055) -> None:
     if amp <= 0.0:
         return
     n = int(0.20 * sr)
@@ -67,7 +67,7 @@ def _add_kick(buf: np.ndarray, sr: int, at: int, amp: float, freq: float = 55.0,
     if m <= 0:
         return
     t = np.arange(m, dtype=np.float64) / sr
-    env = np.exp(-t / 0.055)
+    env = np.exp(-t / decay)
     # Pitch drop from ~1.6x to base gives a clear downbeat transient.
     phase = 2.0 * np.pi * (freq * t + freq * 0.35 * (1.0 - np.exp(-t / 0.025)) * 0.025)
     body = np.sin(phase) * env
@@ -144,7 +144,7 @@ def synth_track(bars: int, bpm: float, seed: int,
         beat_len = beat_sec * SR
         for b in spec.get("kick_beats", []):
             _add_kick(buf, SR, start + int(round(b * beat_len)), spec.get("kick_amp", 0.0),
-                      spec.get("kick_hz", 55.0), seed + bar * 31)
+                      spec.get("kick_hz", 55.0), seed + bar * 31, decay=spec.get("kick_decay", 0.055))
         for b in spec.get("snare_beats", []):
             _add_snare(buf, SR, start + int(round(b * beat_len)), spec.get("snare_amp", 0.0), seed + bar * 17)
         for pos in spec.get("hat_positions", []):
@@ -206,12 +206,16 @@ def build_base_analysis(track_id: str, decoded: np.ndarray, bpm: float,
         else:
             seg = sub[a:b].astype(np.float64)
             sub_db.append(round(20.0 * math.log10(max(float(np.sqrt(np.mean(seg * seg))), 1e-9)), 3))
-    # Short-term loudness curve at 1 s resolution.
-    secs = int(math.ceil(duration_ms / 1000.0)) + 2
+    # Short-term loudness curve in the planner's convention: 3 s windows at a 1 s hop,
+    # index s covering [s*1000, s*1000+3000) ms (centered s*1000+1500), which is how
+    # TrackAnalysisV3.shortTermLufsAt samples it ((ms-1500)/1000) and how real analyses
+    # are shaped (length ~= durationSec-2). Emitting 1 s windows here sampled the
+    # envelope simulation 1.5 s stale, corrupting its pre/post baselines at drops.
+    secs = max(1, int(math.ceil(duration_ms / 1000.0)) - 2)
     st: List[float] = []
     for s in range(secs):
         a = max(0, int(s * SR))
-        b = min(frames, int((s + 1) * SR))
+        b = min(frames, int((s + 3) * SR))
         if b <= a:
             st.append(lufs)
         else:
@@ -449,11 +453,12 @@ def _hook_a_bar_spec(bar: int, bar_sec: float, seed_base: int = 707) -> Dict[str
         vocal_freqs = []
     body = [chord[0] * 2, chord[1] * 2, chord[2] * 2, 880.0, 1320.0]
     return {
-        "pad": chord, "pad_amp": .07, "body": body, "body_amp": .04,
-        "vocal": vocal_freqs, "vocal_amp": .16 if in_hook else 0.0,
-        "sub_hz": 55.0 if not (in_hook and ((bar - HOOK_START_BAR) % 2) == 1) else 65.41,
-        "sub_amp": .16,
-        "kick_beats": [0, 1, 2, 3], "kick_amp": .82,
+        "pad": chord, "pad_amp": .22 if in_hook else .084,
+        "body": body, "body_amp": .18 if in_hook else .048,
+        "vocal": vocal_freqs, "vocal_amp": .70 if in_hook else 0.0,
+        "sub_hz": (49.0 if ((bar - HOOK_START_BAR) % 2) == 1 else 65.41) if in_hook else 55.0,
+        "sub_amp": .12 if in_hook else .192, "kick_decay": .14,
+        "kick_beats": [0, 1, 2, 3], "kick_amp": .68 if in_hook else .82,
         "snare_beats": [1, 3], "snare_amp": .36,
         "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .34,
     }
@@ -502,8 +507,8 @@ def make_loop_pair(out_dir: Path) -> Dict[str, Any]:
     body_b = [220.0, 330.0, 440.0, 660.0, 880.0, 1320.0, 1760.0, 2640.0]
 
     def spec_b(bar: int, bar_sec: float) -> Dict[str, Any]:
-        return {"pad": chord_b, "pad_amp": .09, "body": body_b, "body_amp": .05,
-                "sub_hz": 55.0, "sub_amp": .16, "kick_beats": [0, 1, 2, 3], "kick_amp": .80,
+        return {"pad": chord_b, "pad_amp": .108, "body": body_b, "body_amp": .06,
+                "sub_hz": 55.0, "sub_amp": .192, "kick_decay": .14, "kick_beats": [0, 1, 2, 3], "kick_amp": .80,
                 "snare_beats": [1, 3], "snare_amp": .30,
                 "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .32}
 
@@ -532,24 +537,24 @@ def _drop_b_bar_spec(bar: int, bar_sec: float, drop_bar: int = 16) -> Dict[str, 
     chord = [220.0, 329.63, 440.0]
     body = [220.0, 330.0, 440.0, 660.0, 880.0, 1320.0, 1760.0, 2640.0]
     if bar < drop_bar - 8:
-        return {"pad": chord, "pad_amp": .10, "body": body, "body_amp": .04,
+        return {"pad": chord, "pad_amp": .25, "body": body, "body_amp": .10,
                 "sub_hz": 55.0, "sub_amp": 0.0, "kick_beats": [], "kick_amp": 0.0,
-                "hat_positions": [0, 4, 8, 12], "hat_amp": .08}
+                "hat_positions": [0, 4, 8, 12], "hat_amp": .22}
     if bar < drop_bar:
         # 8-bar build-up: hats grow and double; no sub bass; pad thins.
         k = bar - (drop_bar - 8)
         if k < 4:
             hats = [0, 4, 8, 12]
-            hat_amp = .08 + .05 * k
+            hat_amp = .22 + .08 * k
         else:
             hats = [0, 2, 4, 6, 8, 10, 12, 14]
-            hat_amp = .20 + .055 * (k - 4)
-        return {"pad": chord, "pad_amp": max(.02, .10 - .012 * k), "body": body, "body_amp": .03,
+            hat_amp = .42 + .08 * (k - 4)
+        return {"pad": chord, "pad_amp": max(.09, .25 - .02 * k), "body": body, "body_amp": .10,
                 "sub_hz": 55.0, "sub_amp": 0.0, "kick_beats": [], "kick_amp": 0.0,
                 "hat_positions": hats, "hat_amp": hat_amp}
     # Drop and following chorus: full sub + kick, steady loud body.
-    return {"pad": chord, "pad_amp": .08, "body": body, "body_amp": .05,
-            "sub_hz": 55.0, "sub_amp": .22, "kick_beats": [0, 1, 2, 3], "kick_amp": .88,
+    return {"pad": chord, "pad_amp": .096, "body": body, "body_amp": .06,
+            "sub_hz": 55.0, "sub_amp": .264, "kick_decay": .14, "kick_beats": [0, 1, 2, 3], "kick_amp": .88,
             "snare_beats": [1, 3], "snare_amp": .38,
             "hat_positions": [0, 2, 4, 6, 8, 10, 12, 14], "hat_amp": .36}
 

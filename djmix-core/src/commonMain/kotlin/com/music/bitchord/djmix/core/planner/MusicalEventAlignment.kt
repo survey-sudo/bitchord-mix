@@ -105,10 +105,22 @@ object MusicalEventAlignment {
         val outUntil = listOfNotNull(move.outgoingLoopStartMixSec?.times(1000)?.toLong(), move.outgoingVocalMuteMs,
             move.vocalFinishOffsetMs, plan.overlapDurationMs).min()
         val inFrom = maxOf(move.incomingVocalDelayMs, move.incomingLoopReleaseMixSec?.times(1000)?.toLong() ?: 0L)
+        // A looped outgoing voice repeats inside [loopStart, loopEnd): sample it with the
+        // loop-aware rhythm clock instead of treating it as silent after the loop starts.
+        // Zeroing it made every looping plan look single-singer during the carry, so the
+        // Tier-2 band dip (CraftCurves, keyed on both-singing spans) never engaged and the
+        // scorer charged the full un-dipped dual-vocal clash against looping moves.
+        val loopedOut = move.outgoingLoopStartSec != null && move.outgoingLoopStartMixSec != null
+        val muteAt = listOfNotNull(move.outgoingVocalMuteMs, move.vocalFinishOffsetMs).minOrNull()
         fun owner(ms: Long): DeckTarget? {
             fun presence(track: TrackAnalysisV3, at: Long) =
                 TrackSignalOps.meanVocalInWindow(track, at - VOCAL_WINDOW_MS / 2, at + VOCAL_WINDOW_MS / 2)
-            val a = if (ms < outUntil) presence(out, plan.outgoingAt(ms.toDouble())) ?: return null else 0f
+            val a = when {
+                muteAt != null && ms >= muteAt -> 0f
+                loopedOut -> presence(out, plan.outgoingRhythmAt(ms.toDouble())) ?: return null
+                ms < outUntil -> presence(out, plan.outgoingAt(ms.toDouble())) ?: return null
+                else -> 0f
+            }
             val b = if (ms >= inFrom) presence(incoming, plan.incomingAt(ms.toDouble())) ?: return null else 0f
             return when {
                 a >= SUNG && b < UNSUNG -> DeckTarget.OUT
