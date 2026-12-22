@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.analysis
 
+import com.music.bitchord.djmix.core.analysis.CraftFeatureExtractor
 import com.music.bitchord.playback.smart.NativeTrackDsp
 import kotlin.math.PI
 import kotlin.math.sin
@@ -29,6 +30,33 @@ class CraftFramesGateTest {
         val beats = (0 until seconds * 2).map { it * 500L }
         val downs = (0 until seconds / 2).map { it * 2_000L }
         return beats to downs
+    }
+
+    @Test
+    fun nativePercussiveShareMatchesSortedWindowsAcrossVectorTails() {
+        val size = CraftFeatureExtractor.frameSizeForRate(rate)
+        for (count in (1..17).toList() + 100) {
+            // Uneven attacks plus repeated silent frames exercise ties and both padded edges.
+            val pcm = FloatArray(count * size) { i ->
+                val amplitude = (i / size * 7 % 11 - 2).coerceAtLeast(0)
+                (amplitude * 0.08 * sin(2 * PI * 220 * i / rate)).toFloat()
+            }
+            val frames = assertNotNull(NativeTrackDsp.craftFrames(pcm, rate), "frames=$count")
+            assertEquals(count, frames.count)
+            val bands = frames.ms.size / count
+            var hit = 0.0
+            var all = 0.0
+            for (band in 0 until bands) {
+                fun energy(f: Int) = frames.ms[f.coerceIn(0, count - 1) * bands + band]
+                for (f in 0 until count) {
+                    val median = (f - 4..f + 4).map { energy(it) }.sorted()[4]
+                    hit += maxOf(0f, energy(f) - median)
+                    all += energy(f)
+                }
+            }
+            val expected = if (all > 0.0) (hit / all).toFloat() else 0f
+            assertEquals(expected, assertNotNull(frames.nativePercussiveShare), "frames=$count")
+        }
     }
 
     @Test
