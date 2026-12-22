@@ -1140,6 +1140,8 @@ internal class PrepCoordinator(
                 if (remainingMs < MixMachineConfig.DEFAULT.remixMinLeadMs) return false
                 val (nextState, _) = mixExecutor.dispatch(MixEvent.RemixRequested)
                 if (nextState.generation <= mState.generation) return false
+                // §4.2: the tap itself is a −1.0 rejection of the replaced archetype.
+                mixExecutor.recordRemixRejection(mPlan)
                 AutomixTelemetry.event(
                     "mix.remix",
                     mapOf(

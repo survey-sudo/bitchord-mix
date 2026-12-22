@@ -15,6 +15,7 @@ import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.learning.RapidBrowseFilter
 import com.music.bitchord.djmix.core.learning.TasteModel
 import com.music.bitchord.djmix.core.learning.TasteSignal
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
@@ -319,7 +320,7 @@ class MixExecutor(
     private val completedMixes = LinkedHashSet<String>()
     private val heardReceipts = LinkedHashMap<Pair<String, Long>, EngineMixReceipt>()
     private val implicitTasteTracker = ImplicitTasteTracker()
-    private val engineSkipTimesMs = ArrayDeque<Long>()
+    private val rapidBrowseFilter = RapidBrowseFilter()
     private val workerJob: CompletableJob = SupervisorJob()
     private val tasteScope = CoroutineScope(workerJob + tasteCallbackDispatcher)
     private val tasteChanges = Channel<TastePersistenceSnapshot>(Channel.CONFLATED)
@@ -442,16 +443,32 @@ class MixExecutor(
             if (closed || !callbackAdmission() || plan.planId.isBlank() || plan.generation < 0L ||
                 !tasteSignalAllowed(plan.recipeId)
             ) return
+            // §4.2 rapid-browse burst: ≥3 skips in 10 s discounts the negative reward
+            // to 0.0. Backward seeks are discounted by the same burst without counting
+            // as skips; replays and explicit signals always pass.
             if (signal == TasteSignal.EarlySkipWithin15s) {
-                val now = monotonicClockMs()
-                while (engineSkipTimesMs.firstOrNull()?.let { now - it > RAPID_BROWSE_WINDOW_MS } == true) {
-                    engineSkipTimesMs.removeFirst()
-                }
-                engineSkipTimesMs.addLast(now)
-                if (engineSkipTimesMs.size >= RAPID_BROWSE_SKIP_COUNT) return
+                if (rapidBrowseFilter.recordSkip(monotonicClockMs())) return
+            } else if (signal == TasteSignal.SeekBackDuringMix) {
+                if (rapidBrowseFilter.isSuppressed(monotonicClockMs())) return
             }
             onContextFeedback?.invoke(
                 plan.planId, plan.generation, signal, clockMs(), fromMs, toMs, tasteEpochProvider(),
+            )
+        }
+    }
+
+    /**
+     * Explicit "Remix / Different Transition" tap (§4.2): a direct −1.0 rejection of
+     * the frozen [plan]'s archetype. Never rapid-browse discounted.
+     */
+    internal fun recordRemixRejection(plan: TransitionPlanV1) {
+        synchronized(lock) {
+            if (closed || !callbackAdmission() || plan.planId.isBlank() || plan.generation < 0L ||
+                !tasteSignalAllowed(plan.recipeId)
+            ) return
+            onContextFeedback?.invoke(
+                plan.planId, plan.generation, TasteSignal.RemixRejected, clockMs(), null, null,
+                tasteEpochProvider(),
             )
         }
     }
@@ -1104,14 +1121,19 @@ class MixExecutor(
         val model = tasteModel ?: return
         runCatching {
             synchronized(model) {
+                val nowMs = runCatching { monotonicClockMs() }.getOrNull()
                 val observation = implicitTasteTracker.observe(
                     state = previous,
-                    nowMs = runCatching { monotonicClockMs() }.getOrNull(),
+                    nowMs = nowMs,
                     tasteEpoch = runCatching { tasteEpochProvider() }.getOrNull(),
                     executorCurrent = !closed && callbackAdmission(),
                     learningAllowed = ::tasteSignalAllowed,
                     userSkip = event is MixEvent.UserSkip,
                 ) ?: return@synchronized
+                // §4.2 rapid-browse burst discounts post-completion skip negatives to 0.0.
+                if (observation.signal == ImplicitTasteTracker.Signal.EARLY_SKIP &&
+                    nowMs != null && rapidBrowseFilter.recordSkip(nowMs)
+                ) return@synchronized
                 val signal = when (observation.signal) {
                     ImplicitTasteTracker.Signal.EARLY_SKIP -> TasteSignal.EarlySkipWithin15s
                     ImplicitTasteTracker.Signal.PLAYED_THROUGH -> TasteSignal.PostMixPlayedThrough
@@ -1191,7 +1213,9 @@ class MixExecutor(
                     }
                 }
                 if (event.toMs < positionMs) {
-                    if (signalPlan != null && tasteSignalAllowed(signalPlan.recipeId)) onContextFeedback?.invoke(
+                    if (signalPlan != null && tasteSignalAllowed(signalPlan.recipeId) &&
+                        !rapidBrowseFilter.isSuppressed(monotonicClockMs())
+                    ) onContextFeedback?.invoke(
                         signalPlan.planId, signalPlan.generation, TasteSignal.SeekBackDuringMix,
                         clockMs(), positionMs, event.toMs, tasteEpochProvider())
                 }
@@ -1202,9 +1226,10 @@ class MixExecutor(
                     is MixState.HandingOver -> active.plan
                     else -> null
                 } ?: return@run
-                if (tasteSignalAllowed(plan.recipeId)) onContextFeedback?.invoke(
-                    plan.planId, plan.generation, TasteSignal.EarlySkipWithin15s,
-                    clockMs(), null, null, tasteEpochProvider())
+                if (tasteSignalAllowed(plan.recipeId) && !rapidBrowseFilter.recordSkip(monotonicClockMs()))
+                    onContextFeedback?.invoke(
+                        plan.planId, plan.generation, TasteSignal.EarlySkipWithin15s,
+                        clockMs(), null, null, tasteEpochProvider())
             }
             else -> Unit
         }
@@ -1335,8 +1360,8 @@ class MixExecutor(
         const val RECENT_EVENT_LIMIT = 256
         const val TERMINAL_DEDUPE_LIMIT = 512
         const val TERMINAL_QUEUE_CAPACITY = 64
-        const val RAPID_BROWSE_WINDOW_MS = 10_000L
-        const val RAPID_BROWSE_SKIP_COUNT = 3
+        const val RAPID_BROWSE_WINDOW_MS = RapidBrowseFilter.WINDOW_MS
+        const val RAPID_BROWSE_SKIP_COUNT = RapidBrowseFilter.SKIP_COUNT
         // Diagnostic grace only; do not change the machine's countdownToleranceMs.
         const val COUNTDOWN_FIRE_GRACE_MS = 50L
     }
