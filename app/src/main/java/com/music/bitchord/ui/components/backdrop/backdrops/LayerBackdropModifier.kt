@@ -11,6 +11,7 @@ package com.music.bitchord.ui.components.backdrop.backdrops
 
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.node.DrawModifierNode
@@ -83,8 +84,37 @@ private class LayerBackdropNode(
             drawContent()
             return
         }
-        recordLayer(this@LayerBackdropNode, backdrop.graphicsLayer) { backdrop.onDraw(this@draw) }
-        drawLayer(backdrop.graphicsLayer)
+        val scale = backdrop.resolutionScale
+        if (scale == 1f) {
+            recordLayer(this@LayerBackdropNode, backdrop.graphicsLayer) { backdrop.onDraw(this@draw) }
+            drawLayer(backdrop.graphicsLayer)
+        } else {
+            // Wave 5 PSS: record at resolutionScale of the layout size
+            // (quarter the pixels at 0.5), drawing the content scaled down
+            // into the smaller target — the same approach
+            // DrawBackdropModifier uses for its own layers — then stretch
+            // the recording back over the node's bounds for the screen.
+            // Consumers stretch it the same way in LayerBackdrop.drawBackdrop.
+            recordLayer(
+                this@LayerBackdropNode,
+                backdrop.graphicsLayer,
+                size = androidx.compose.ui.unit.IntSize(
+                    (size.width * scale).toInt().coerceAtLeast(1),
+                    (size.height * scale).toInt().coerceAtLeast(1),
+                ),
+            ) {
+                withTransform({
+                    scale(scale, scale, pivot = androidx.compose.ui.geometry.Offset.Zero)
+                }) {
+                    backdrop.onDraw(this@draw)
+                }
+            }
+            withTransform({
+                scale(1f / scale, 1f / scale, pivot = androidx.compose.ui.geometry.Offset.Zero)
+            }) {
+                drawLayer(backdrop.graphicsLayer)
+            }
+        }
     }
 
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {

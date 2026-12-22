@@ -16,6 +16,12 @@ package com.music.bitchord.ui.player
  * reflection and quietly does nothing where hidden-API enforcement blocks
  * it. The framework's own trim propagation on `onTrimMemory` remains the
  * backstop in that case.
+ *
+ * Wave 5 PSS: also tries `WindowManagerGlobal.trimMemory` defensively
+ * (guarded; absent/blocked on some builds) — on builds that expose it, it
+ * propagates the trim to window/session GPU resources the renderer call
+ * does not reach. Both calls are best-effort: this object never throws,
+ * on any build, host JVM included.
  */
 internal object GraphicsMemoryTrim {
 
@@ -23,6 +29,11 @@ internal object GraphicsMemoryTrim {
         runCatching {
             val cls = Class.forName("android.graphics.HardwareRenderer")
             cls.getMethod("trimMemory", Int::class.javaPrimitiveType).invoke(null, level)
+        }
+        runCatching {
+            val cls = Class.forName("android.view.WindowManagerGlobal")
+            val instance = cls.getMethod("getInstance").invoke(null) ?: return@runCatching
+            cls.getMethod("trimMemory", Int::class.javaPrimitiveType).invoke(instance, level)
         }
     }
 }

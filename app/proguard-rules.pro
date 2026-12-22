@@ -56,6 +56,10 @@
 # nativeInitAdspPath throws UnsatisfiedLinkError at startup.
 # FORK-HOOK(proguard-npu): keep QNN pre-flight native method
 -keep class com.music.bitchord.playback.smart.NpuNative { *; }
+# Wave 5 PSS: NativeMemoryTrim's JNI symbols (memory_trim_jni.cpp, inside
+# the existing bitchord_analysis library) are resolved by class/method
+# name; stripping it would silently disable the idle native-heap purge.
+-keep class com.music.bitchord.playback.smart.NativeMemoryTrim { *; }
 # The vendored FFmpeg extension's JNI calls back into this by name to grow
 # its output buffer (native/ffmpeg/ffmpeg_jni.cc, JNI_OnLoad).
 -keep,includedescriptorclasses class androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder {
