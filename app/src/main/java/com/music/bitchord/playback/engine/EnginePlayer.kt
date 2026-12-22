@@ -430,6 +430,12 @@ internal class EnginePlayer(
         return if (out.head - LATENCY >= pending[1]) ownEnd(pending) ?: source else source
     }
 
+    /** [ownSource] on one atomic [AudioPresentation] reading, for what controllers are shown. */
+    private fun ownSource(sourceFrames: Long, headFrames: Long): Long {
+        val pending = boundary ?: return sourceFrames
+        return if (headFrames - LATENCY >= pending[1]) ownEnd(pending) ?: sourceFrames else sourceFrames
+    }
+
     /**
      * What controllers are shown: [position] on the engine's own deck, except across a mix. From the
      * takeover it is B's heard position (B is the item shown); while a script runs before that, A's
@@ -439,16 +445,23 @@ internal class EnginePlayer(
     private fun shownPosition(): Long {
         if (state != Player.STATE_READY || inPlaceSeeking) return targetMs
         val out = output ?: return targetMs
+        // One atomic audio-clock reading, advanced to this build instant: the session stamps
+        // the position it is sent with its own elapsed-realtime now, so the published pair
+        // must describe that same instant (see ShownPositionClock). Internal bookkeeping
+        // keeps reading [position] on the writer's raw frames.
+        val shown = ShownPositionClock.extrapolate(
+            out.presentation, SystemClock.elapsedRealtimeNanos(), playing = play,
+        )
         presented?.let {
             // B is the current item from the takeover: its own heard position, never A's.
-            val heard = out.incoming.takeIf { it >= 0 } ?: timeline?.let { t ->
-                t.takeoverInSource + (out.head - LATENCY - t.takeover).coerceAtLeast(0L)
+            val heard = shown.incomingFrames.takeIf { it >= 0 } ?: timeline?.let { t ->
+                t.takeoverInSource + (shown.headFrames - LATENCY - t.takeover).coerceAtLeast(0L)
             } ?: return targetMs
             return heard / 48
         }
-        val sourceMs = ownSource(out) / 48
+        val sourceMs = ownSource(shown.sourceFrames, shown.headFrames) / 48
         val running = timeline?.takeIf { it.generation == generation && !it.safetyNet && it.running }
-        if (running == null || out.head - LATENCY < running.firstIn) {
+        if (running == null || shown.headFrames - LATENCY < running.firstIn) {
             shownScriptMs = -1L
             return sourceMs
         }
@@ -1709,6 +1722,10 @@ internal class EnginePlayer(
     }
 
     override fun getState(): State {
+        // Shown position travels only through the content-position supplier below: readers
+        // (the UI poll, the session at its own publish instants) pull the atomic clock pair
+        // on demand. Building state must not evaluate it eagerly or emit anything for
+        // position alone — transport-state emissions stay event-driven, exactly as before.
         val builder = State.Builder().setAvailableCommands(commands)
             .setPlaylist(items.map { e -> MediaItemData.Builder(e).setMediaItem(e.item).setIsSeekable(true)
                 .setDurationUs(durationUs(e))

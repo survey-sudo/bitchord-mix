@@ -163,6 +163,9 @@ internal class EngineOutput(
         private set
     @Volatile var incoming = -1L
         private set
+    /** [head]/[source]/[incoming] as one atomic reading with the wall instant the writer read the head; see [ShownPositionClock]. */
+    @Volatile var presentation: AudioPresentation = AudioPresentation(0L, 0L, -1L, 0L, 0L)
+        private set
     /** Underruns of the engine's AudioTrack, counted once however many writer threads have come and gone. */
     val underruns: Int get() = ledger.total
     /** What the writer saw the last time it found a new underrun: ms since its previous pass, and ms of audio the
@@ -217,6 +220,7 @@ internal class EngineOutput(
     private fun startOutput(start: Long, frame: Long): Long {
         head = start
         source = frame
+        presentation = AudioPresentation(start, frame, -1L, SystemClock.elapsedRealtimeNanos(), 0L)
         written = start
         val device = track ?: newTrack().also { track = it }
         device.flush()
@@ -333,6 +337,7 @@ internal class EngineOutput(
         // Publish what the device has actually played. Everything that maps the playback head to a
         // source position (skips, seeks, route rewrites, the next handover) reads what this stored.
         fun account() {
+            val sampledAt = SystemClock.elapsedRealtimeNanos()
             val low = device.playbackHeadPosition.toLong() and 0xffffffffL
             if (low < last && last - low > 0x80000000L) base += 0x100000000L
             last = low
@@ -343,6 +348,10 @@ internal class EngineOutput(
             source = own
             incoming = next
             head = played
+            // The same pass's wall instant, published last as the commit point: one volatile
+            // read by a controller-facing reader returns head, source and incoming from this
+            // pass alone, plus when the pass read the device head.
+            presentation = AudioPresentation(played, own, next, sampledAt, if (running && !dead) cursor - played else 0L)
         }
         // Wait at most one block, and at most a quarter of the queued device audio
         // (48 frames/ms). While priming a stopped device nothing is draining, so only yield briefly
