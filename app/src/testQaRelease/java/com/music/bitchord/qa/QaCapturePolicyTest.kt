@@ -1,6 +1,7 @@
 package com.music.bitchord.qa
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -68,6 +69,57 @@ class QaCapturePolicyTest {
             ),
         )
         assertTrue(twoIns is QaCapturePolicy.PairMatch.Refused)
+    }
+
+    @Test fun rawFramesConvertAtEngineRateTruncating() {
+        // 48 frames per ms at the fixed engine rate; truncation mirrors the
+        // engine's own /48 (sub-ms), including toward zero for negatives.
+        assertEquals(0L, QaCapturePolicy.framesToMsRaw(0L))
+        assertEquals(0L, QaCapturePolicy.framesToMsRaw(47L))
+        assertEquals(1L, QaCapturePolicy.framesToMsRaw(48L))
+        assertEquals(1_000L, QaCapturePolicy.framesToMsRaw(48_000L))
+        assertEquals(1_000L, QaCapturePolicy.framesToMsRaw(48_047L))
+        assertEquals(0L, QaCapturePolicy.framesToMsRaw(-47L))
+        assertEquals(-1L, QaCapturePolicy.framesToMsRaw(-48L))
+    }
+
+    @Test fun liveIdentityGuardMatchesUiPollRule() {
+        // Same item + entry (or entry unknown on a side): match.
+        assertEquals(
+            true,
+            QaCapturePolicy.liveMatchesController("in1", "entry-b", "in1", "entry-b"),
+        )
+        assertEquals(true, QaCapturePolicy.liveMatchesController("in1", null, "in1", "entry-b"))
+        assertEquals(true, QaCapturePolicy.liveMatchesController("in1", "entry-b", "in1", null))
+        // Different mediaId, or same media queued as a different entry: no match.
+        assertEquals(
+            false,
+            QaCapturePolicy.liveMatchesController("out1", "entry-a", "in1", "entry-a"),
+        )
+        assertEquals(
+            false,
+            QaCapturePolicy.liveMatchesController("song", "entry-1", "song", "entry-2"),
+        )
+        // A missing mediaId on either side is unknown, not a mismatch.
+        assertNull(QaCapturePolicy.liveMatchesController(null, "entry-b", "in1", "entry-b"))
+        assertNull(QaCapturePolicy.liveMatchesController("in1", "entry-b", null, "entry-b"))
+        assertNull(QaCapturePolicy.liveMatchesController(null, null, null, null))
+    }
+
+    @Test fun displayedMinusLiveOnlyOnIdentityMatch() {
+        assertEquals(
+            7L,
+            QaCapturePolicy.displayedMinusLiveMs(1_007L, 1_000L, identityMatchesController = true),
+        )
+        assertEquals(
+            -3L,
+            QaCapturePolicy.displayedMinusLiveMs(997L, 1_000L, identityMatchesController = true),
+        )
+        // Mismatch or unknown identity: never diff two tracks' playheads.
+        assertNull(QaCapturePolicy.displayedMinusLiveMs(1_007L, 1_000L, identityMatchesController = false))
+        assertNull(QaCapturePolicy.displayedMinusLiveMs(1_007L, 1_000L, identityMatchesController = null))
+        assertNull(QaCapturePolicy.displayedMinusLiveMs(null, 1_000L, identityMatchesController = true))
+        assertNull(QaCapturePolicy.displayedMinusLiveMs(1_007L, null, identityMatchesController = true))
     }
 
     @Test fun lookalikeTitlesDoNotMatch() {

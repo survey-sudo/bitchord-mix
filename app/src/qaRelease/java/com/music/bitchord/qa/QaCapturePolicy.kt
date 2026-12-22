@@ -14,6 +14,58 @@ object QaCapturePolicy {
     /** One-shot bound: an arm always auto-stops; durations outside 5..300 s clamp. */
     fun clampDurationSec(raw: Int): Int = raw.coerceIn(MIN_DURATION_SEC, MAX_DURATION_SEC)
 
+    /** Engine frames per millisecond at the engine's fixed 48 kHz rate (its own /48). */
+    const val FRAMES_PER_MS = 48L
+
+    /**
+     * Raw engine-axis milliseconds for an engine frame count: `frame / 48`,
+     * truncating toward zero exactly as the engine's own ms conversions do
+     * (error < 1 ms). The result is ms on the ENGINE's timeline — cumulative
+     * for head/heard, per-active-deck for source — NOT a song position. It is
+     * comparable to another raw clock or a MixTimeline frame on the same axis
+     * and generation, and (only in steady state on one deck) sourceClockMsRaw
+     * to that deck's song position. Across a takeover/handover the raw axes
+     * belong to different songs: never diff a raw clock against a displayed
+     * song position there.
+     */
+    fun framesToMsRaw(frame: Long): Long = frame / FRAMES_PER_MS
+
+    /**
+     * Whether the UI's live reading and the controller's reading describe the
+     * same queue item: same mediaId, and same queue entry when both sides know
+     * one (a track queued twice is two entries; an unknown entry on either
+     * side cannot disprove the match — the same guard the UI poll applies).
+     * Null when either mediaId is missing: identity unknown, not mismatched.
+     */
+    fun liveMatchesController(
+        liveMediaId: String?,
+        liveQueueEntryId: String?,
+        controllerMediaId: String?,
+        controllerQueueEntryId: String?,
+    ): Boolean? {
+        if (liveMediaId == null || controllerMediaId == null) return null
+        return liveMediaId == controllerMediaId &&
+            (liveQueueEntryId == null || controllerQueueEntryId == null ||
+                liveQueueEntryId == controllerQueueEntryId)
+    }
+
+    /**
+     * `displayedPositionMs - livePositionMs`, recorded only on an identity
+     * match: the controller's extrapolation error against the live reading at
+     * the same sample instant. Null on mismatch/unknown identity or a missing
+     * reading, so track B's playhead is never diffed against track A's.
+     */
+    fun displayedMinusLiveMs(
+        displayedPositionMs: Long?,
+        livePositionMs: Long?,
+        identityMatchesController: Boolean?,
+    ): Long? =
+        if (identityMatchesController == true && displayedPositionMs != null && livePositionMs != null) {
+            displayedPositionMs - livePositionMs
+        } else {
+            null
+        }
+
     sealed interface PairMatch {
         data class Found(
             val outId: String,
