@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace bitchord::loopmix {
 
@@ -23,6 +24,17 @@ constexpr double kHandoverHoldSec = 0.025;
 constexpr double kHandoverGlideSec = 2.0;
 constexpr int kMaxBlockFrames = 1024;
 std::string_view tapeId(const TapeSource* tape) { return tape ? std::string_view(tape->id()) : std::string_view{}; }
+// Queue readahead for [fromFrame, toFrame) in 8 s chunks (control/worker
+// threads only). Capped at maxSeconds ahead of fromFrame so a long tape span
+// does not flood the page cache at load/prepare time.
+void prefetchWindow(const TapeSource* tape, int64_t fromFrame, int64_t toFrame, int maxSeconds = 48) {
+  if (!tape || toFrame <= fromFrame) return;
+  const int64_t rate = tape->sampleRate();
+  if (rate <= 0) return;
+  const int64_t cappedEnd = std::min(toFrame, fromFrame + int64_t(maxSeconds) * rate);
+  for (int64_t f = fromFrame; f < cappedEnd; f += int64_t(rate) * 8)
+    tape->prefetch(f, int64_t(rate) * 8);
+}
 template<size_t N> void copyText(char (&dst)[N], std::string_view src) {
   const size_t count = std::min(src.size(), N - 1);
   if (count) std::memcpy(dst, src.data(), count);
@@ -54,6 +66,8 @@ void TapeSource::close() {
   sharedTotal_ = nullptr;
   totalFrames_ = 0;
   decodedFrames_.store(0, std::memory_order_release);
+  prefetchFrom_.store(0, std::memory_order_relaxed);
+  prefetchUpTo_.store(0, std::memory_order_relaxed);
 }
 
 bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& err) {
@@ -116,6 +130,9 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
     munmap(ptr, mapBytes); ::close(fd); err = "evicting tape"; return false;
   }
   madvise(ptr, std::min(mapBytes, fileBytes), MADV_SEQUENTIAL);
+  // Queue readahead for the first seconds now (control thread): the first frames
+  // a deck plays are the likeliest to be touched cold on the render thread.
+  // The rest is prefetched ahead of the read position by prefetch() callers.
   fd_ = fd;
   mapped_ = ptr;
   mappedBytes_ = mapBytes;
@@ -129,6 +146,7 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
   if (!tapeHeader) decodedFrames_.store(totalFrames_, std::memory_order_release);
   sampleRate_ = sampleRate;
   id_ = path;
+  prefetch(0, int64_t(sampleRate_) * 8);
   return true;
 }
 
@@ -159,6 +177,44 @@ bool TapeSource::slicePlanar(int64_t startFrame, int count,
   return true;
 }
 
+void TapeSource::prefetch(int64_t fromFrame, int64_t framesAhead) const {
+  if (mapped_ == nullptr || mapped_ == MAP_FAILED || data_ == nullptr ||
+      fromFrame < 0 || framesAhead <= 0) return;
+  const int64_t toReq = fromFrame + framesAhead;
+  const int64_t winFrom = prefetchFrom_.load(std::memory_order_relaxed);
+  const int64_t winTo = prefetchUpTo_.load(std::memory_order_relaxed);
+  // Fire on forward progress past the watermark's half-window, on a forward
+  // jump past it, or on a backward jump to before the current window (seek /
+  // loop wrap) — a plain "from < watermark" test would disable prefetch
+  // forever after the first backward seek.
+  const bool extend = toReq > winTo && fromFrame >= winTo - framesAhead / 2;
+  const bool backward = toReq < winFrom - framesAhead / 2;
+  const bool jump = fromFrame >= winTo;
+  if (!extend && !backward && !jump) return;
+  prefetchFrom_.store(fromFrame, std::memory_order_relaxed);
+  prefetchUpTo_.store(toReq, std::memory_order_relaxed);
+  const int64_t cov = std::min(decodedFrames(), totalFrames());
+  if (fromFrame >= cov) return;
+  const int64_t toFrame = std::min(cov, toReq);
+  if (toFrame <= fromFrame) return;
+  const auto* base = static_cast<const uint8_t*>(mapped_);
+  // Byte offset of the data span inside the mapping (pointer difference of
+  // uint8_t all the way — a float* difference would count floats, not bytes).
+  const size_t dataOffset = static_cast<size_t>(reinterpret_cast<const uint8_t*>(data_) - base);
+  const size_t startByte = dataOffset + static_cast<size_t>(fromFrame) * 2 * sizeof(float);
+  if (startByte >= mappedBytes_) return;
+  static const size_t kPageSize = [] {
+    const long p = ::sysconf(_SC_PAGESIZE);
+    return p > 0 ? static_cast<size_t>(p) : size_t(4096);
+  }();
+  const size_t pageDelta = startByte % kPageSize;
+  const size_t alignedStart = startByte - pageDelta;
+  size_t length = static_cast<size_t>(toFrame - fromFrame) * 2 * sizeof(float) + pageDelta;
+  if (alignedStart + length > mappedBytes_) length = mappedBytes_ - alignedStart;
+  if (length == 0) return;
+  madvise(const_cast<uint8_t*>(base) + alignedStart, length, MADV_WILLNEED);
+}
+
 ContinuousEngine::ContinuousEngine(int sampleRate, float ceilingDbtp)
     : sampleRate_(sampleRate),
       joinFadeFrames_(std::max(1, sampleRate / 100)) {
@@ -183,19 +239,25 @@ void ContinuousEngine::setTransducerHighPassHz(float hz) {
 
 void ContinuousEngine::loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain,
                                       uint64_t token) {
-  auto* resource = retain(std::move(tape));
+  auto* resource = retain(std::move(tape), {}, startSourceFrame);
   Command command{Command::ACTIVE, resource, startSourceFrame, gain};
   command.token = token;
   if (resource && !commands_.push(command)) resources_.pop_back();
+  else if (resource) prefetchWindow(resource->tape.get(), startSourceFrame,
+                                    startSourceFrame + int64_t(sampleRate_) * 48);
 }
 
 bool ContinuousEngine::loadNextDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain,
                                     uint64_t token) {
-  auto* resource = retain(std::move(tape));
+  auto* resource = retain(std::move(tape), {}, startSourceFrame);
   if (!resource) return false;
   Command command{Command::NEXT, resource, startSourceFrame, gain};
   command.token = token;
-  if (commands_.push(command)) return true;
+  if (commands_.push(command)) {
+    prefetchWindow(resource->tape.get(), startSourceFrame,
+                   startSourceFrame + int64_t(sampleRate_) * 48);
+    return true;
+  }
   resources_.pop_back(); return false;
 }
 
@@ -239,27 +301,45 @@ void ContinuousEngine::clearFallback(bool restoreStandby) {
 }
 
 bool ContinuousEngine::moveTo(std::shared_ptr<TapeSource> tape, int64_t frame, float gain, uint64_t token) {
-  auto* resource = retain(std::move(tape));
+  auto* resource = retain(std::move(tape), {}, frame);
   if (!resource) return false;
   Command command{Command::MOVE, resource, frame, gain};
   command.token = token;
-  if (commands_.push(command)) return true;
+  if (commands_.push(command)) {
+    prefetchWindow(resource->tape.get(), frame, frame + int64_t(sampleRate_) * 48);
+    return true;
+  }
   resources_.pop_back();
   return false;
 }
 
 bool ContinuousEngine::seekActiveDeck(int64_t sourceFrame, float gain) {
-  return commands_.push({Command::SEEK_ACTIVE, nullptr, sourceFrame, gain, false});
+  if (!commands_.push({Command::SEEK_ACTIVE, nullptr, sourceFrame, gain, false})) return false;
+  // Control thread: queue the seek neighbourhood now (backward jumps included).
+  // publishedActiveTape_ is a raw pointer published by the render thread; it
+  // may name a tape this thread already freed via collectRetired() (the next
+  // block has not published its replacement yet). Only dereference it when a
+  // live resource still owns that tape — resources_ is control-thread-owned
+  // and erasure happens on this thread, so a match keeps the tape alive for
+  // the prefetch. No match just skips the optimization (collectRetired's
+  // rolling prefetch follows the published source frame after the seek).
+  const TapeSource* active = publishedActiveTape_.load(std::memory_order_acquire);
+  if (active && std::any_of(resources_.begin(), resources_.end(),
+                            [active](const auto& item) { return item->tape.get() == active; }))
+    prefetchWindow(active, sourceFrame, sourceFrame + int64_t(sampleRate_) * 48);
+  return true;
 }
 
 ContinuousEngine::~ContinuousEngine() = default;  // caller joins render before destruction
 
 ContinuousEngine::Resource* ContinuousEngine::retain(std::shared_ptr<TapeSource> tape,
-                                                    std::shared_ptr<PreparedScript> script) {
+                                                    std::shared_ptr<PreparedScript> script,
+                                                    int64_t controlStartFrame) {
   collectRetired();
   if (resources_.size() >= 64) return nullptr;
   auto resource = std::make_unique<Resource>();
   resource->tape = std::move(tape); resource->script = std::move(script);
+  resource->controlStartFrame = controlStartFrame;
   auto* raw = resource.get();
   resources_.push_back(std::move(resource));
   return raw;
@@ -271,6 +351,28 @@ void ContinuousEngine::collectRetired() {
     const auto found = std::find_if(resources_.begin(), resources_.end(),
         [resource](const auto& item) { return item.get() == resource; });
     if (found != resources_.end()) resources_.erase(found);
+  }
+  // Rolling readahead, control thread only (never the audio thread): the
+  // active tape follows the render thread's published source frame, standby
+  // tapes stay queued from their load frame, and script windows are topped
+  // up if pages were evicted since prepare time. prefetch()'s watermark
+  // makes steady-state calls no-ops (no syscall) until playback crosses
+  // the queued window's half-way point.
+  const TapeSource* active = publishedActiveTape_.load(std::memory_order_acquire);
+  const int64_t publishedSource = publishedSource_.load(std::memory_order_acquire);
+  for (const auto& item : resources_) {
+    if (item->tape) {
+      if (item->tape.get() == active)
+        item->tape->prefetch(publishedSource, int64_t(sampleRate_) * 8);
+      else if (item->controlStartFrame >= 0)
+        item->tape->prefetch(item->controlStartFrame, int64_t(sampleRate_) * 8);
+    }
+    if (item->script) {
+      prefetchWindow(item->script->outTape.get(), item->script->outStartSourceFrame,
+                     item->script->outEndSourceFrame);
+      prefetchWindow(item->script->inTape.get(), item->script->inStartSourceFrame,
+                     item->script->handoverInSourceFrame);
+    }
   }
 }
 
@@ -483,17 +585,23 @@ std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer
       script->inDeckEndGain = renderer->matchedIncomingGain(handoverSec);
     }
   }
-  std::array<float, 2048> prime{};
-  for (int64_t frame = renderer->firstFrame(); frame < 0; frame += 1024) {
-    renderer->render(frame, prime.data(), 1024);
-    if (frame + 1024 > 0) {
-      script->primedHeadFrames = int(frame + 1024);
-      script->primedHead.assign(prime.begin() + int(-frame) * 2, prime.end());
+  std::array<float, PreparedScript::kRenderChunkFrames * 2> prime{};
+  for (int64_t frame = renderer->firstFrame(); frame < 0; frame += PreparedScript::kRenderChunkFrames) {
+    renderer->render(frame, prime.data(), PreparedScript::kRenderChunkFrames);
+    if (frame + PreparedScript::kRenderChunkFrames > 0) {
+      script->primedHeadFrames = int(frame + PreparedScript::kRenderChunkFrames);
+      script->primedHead.assign(prime.begin() + int(-frame) * 2,
+                                prime.begin() + PreparedScript::kRenderChunkFrames * 2);
     }
   }
   script->timeline = readScriptTimeline(*renderer, script->handoverMixFrame, rate);
   script->idHash = scriptIdHash(script->scriptId);
   script->outTape = std::move(out); script->inTape = std::move(in); script->renderer = std::move(renderer);
+  // Worker thread (never the audio thread): page in the whole transition
+  // window now so deck reads during playback fault on resident pages.
+  // collectRetired() tops this up from the control thread while armed.
+  prefetchWindow(script->outTape.get(), script->outStartSourceFrame, script->outEndSourceFrame);
+  prefetchWindow(script->inTape.get(), script->inStartSourceFrame, script->handoverInSourceFrame);
   return script;
 }
 
@@ -587,6 +695,9 @@ void renderFromPreparedScript(PreparedScript& s, int64_t localFrame, float* dst,
       continue;
     }
     if (s.chunkReadPos >= s.chunkValidFrames) {
+      // No readahead here: madvise must never run on the audio thread. The
+      // script's tape windows were paged in at prepare time (worker thread)
+      // and are topped up by collectRetired() on the control thread.
       s.renderer->render(s.nextRenderFrame, s.chunkBuf.data(), PreparedScript::kRenderChunkFrames);
       s.nextRenderFrame += PreparedScript::kRenderChunkFrames;
       s.chunkReadPos = 0;
@@ -907,6 +1018,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     offset += sub;
   }
   publishedSource_.store(decks_[activeDeck_].sourceFrame, std::memory_order_release);
+  publishedActiveTape_.store(decks_[activeDeck_].tape, std::memory_order_release);
   publishedFinished_.store(finished_, std::memory_order_release);
   publishedFrame_.store(engineFrame_, std::memory_order_release);
   publishLiveMix();
