@@ -336,7 +336,7 @@ object AudioDecoder {
                 }
             },
         )
-        )
+        }
     }
 
     /** Shared fallback, EOF and read-failure verdict for production and focused JVM tests. */
