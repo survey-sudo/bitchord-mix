@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import struct
+from bisect import bisect_right
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -470,38 +471,148 @@ def probe_loudness_span_db(probe: Dict[str, Any], sr: int, overlap_sec: float) -
 
 
 def loop_wrap_times(plan: Dict[str, Any], geometry: Optional[Dict[str, Any]], sr: int) -> List[float]:
-    """Mix times (seconds) where the outgoing deck's source position wraps inside its loop."""
+    """Mix times (seconds) of the outgoing deck's loop-wrap destination samples.
+
+    Sample-accurate against the renderer position model (Deck::knotHeard /
+    playbackPosition composed with the canonicalPhysicalPosition loop rules):
+    the unwrapped position is piecewise linear between knots (cubic-Hermite
+    rate-shaped when adjacent segment rates differ, as in
+    Deck::prepareKnotRateCurves), extrapolated before the first knot at the
+    first segment rate and after the last knot at rate 1.0 for run-on decks or
+    clamp(last knot rate, 0.85, 1.15) otherwise. A wrap destination is the
+    first integer mix frame whose unwrapped position reaches
+    loopEndFrame + k*loopLength while still looping (position < releaseAt).
+    A crossing landing within 1e-6 frames above an integer frame is float
+    representation noise in the knots (e.g. knot0 153599.99999999945 for a
+    boundary at frame 192000) and snaps to that frame.
+    """
     out_geom = _deck_geom(geometry, "out")
     loop_start = float(out_geom.get("loopStartFrame", 0) or 0)
     loop_end = float(out_geom.get("loopEndFrame", 0) or 0)
     if loop_end <= loop_start:
         return []
-    release_sec = float(plan.get("overlapDurationMs", 0)) / 1000.0
-    # Sample mix time finely; knots are piecewise linear so 1 ms is exact enough for a wrap.
-    step = max(1, sr // 1000)
-    frames = np.arange(0, int(round((release_sec + 0.5) * sr)) + 1, step, dtype=np.float64)
-    rel = _unwrapped_relative_frames(out_geom, sr, frames)
-    # Apply the same loop rules as deck_source_positions but on the relative coordinates.
-    release_at = out_geom.get("releaseAtFrame")
     length = loop_end - loop_start
+    release_raw = out_geom.get("releaseAtFrame")
+    release_at = float(release_raw) if release_raw is not None else None
+    release_sec = float(plan.get("overlapDurationMs", 0)) / 1000.0
+    f_max = int(round((release_sec + 0.5) * sr))
+    if f_max < 1:
+        return []
+    snap = 1e-6  # frames
+
+    kf: Optional[List[float]] = None
+    kp: Optional[List[float]] = None
+    raw_kf = out_geom.get("knotFrames")
+    raw_kp = out_geom.get("knotPositions")
+    if (isinstance(raw_kf, list) and isinstance(raw_kp, list)
+            and len(raw_kf) >= 2 and len(raw_kf) == len(raw_kp)):
+        cand_kf = [float(v) for v in raw_kf]
+        cand_kp = [float(v) for v in raw_kp]
+        if (all(math.isfinite(v) for v in cand_kf)
+                and all(math.isfinite(v) for v in cand_kp)
+                and all(cand_kf[i] > cand_kf[i - 1] for i in range(1, len(cand_kf)))):
+            kf, kp = cand_kf, cand_kp
+
+    # Deck::prepareKnotRateCurves. Approach-ramp slope shaping is not carried
+    # by render geometry, so it cannot arise here.
+    curves: List[Tuple[float, float, float]] = []
+    if kf is not None and kp is not None:
+        rates: List[float] = []
+        shaped_ok = True
+        for i in range(1, len(kf)):
+            span = kf[i] - kf[i - 1]
+            rate = (kp[i] - kp[i - 1]) / span
+            if not span > 0.0 or not math.isfinite(rate) or rate < 0.0 or rate > 2.0:
+                shaped_ok = False
+                break
+            rates.append(rate)
+        if shaped_ok:
+            def _slope_at(knot_i: int, mean: float) -> float:
+                if knot_i == 0 or knot_i == len(kf) - 1:
+                    return mean
+                before, after = rates[knot_i - 1], rates[knot_i]
+                if before < 0.5 or after < 0.5:
+                    return mean
+                return 2.0 * before * after / (before + after)
+
+            tmp: List[Tuple[float, float, float]] = []
+            shaped = False
+            for i, mean in enumerate(rates):
+                if mean >= 0.5:
+                    start_s, end_s = _slope_at(i, mean), _slope_at(i + 1, mean)
+                else:
+                    start_s = end_s = mean
+                shaped = shaped or abs(start_s - mean) > 1e-9 or abs(end_s - mean) > 1e-9
+                tmp.append((start_s,
+                            6.0 * (mean - start_s) - 2.0 * (end_s - start_s),
+                            3.0 * (start_s + end_s - 2.0 * mean)))
+            if shaped:
+                curves = tmp
+
+    def _knot_rate(t: float) -> float:
+        if kf is None or kp is None or len(kf) < 2:
+            return 1.0
+        i = min(max(bisect_right(kf, t), 1), len(kf) - 1)
+        span = kf[i] - kf[i - 1]
+        if not span > 0.0:
+            return 1.0
+        rate = (kp[i] - kp[i - 1]) / span
+        if not (0.5 <= rate <= 2.0):
+            return 1.0
+        if curves:
+            u = min(1.0, max(0.0, (t - kf[i - 1]) / span))
+            s_coef, lin_coef, quad_coef = curves[i - 1]
+            return s_coef + u * (lin_coef + u * quad_coef)
+        return rate
+
+    tail_rate = 1.0
+    if kf is not None and kp is not None:
+        tail_rate = 1.0 if bool(out_geom.get("runOn", False)) else \
+            min(1.15, max(0.85, _knot_rate(kf[-1])))
+
+    def _position(frame_f: float) -> float:
+        if kf is None or kp is None:
+            return float(frame_f)
+        if frame_f <= kf[0]:
+            return kp[0] + (frame_f - kf[0]) * _knot_rate(kf[0])
+        if frame_f >= kf[-1]:
+            return kp[-1] + (frame_f - kf[-1]) * tail_rate
+        i = bisect_right(kf, frame_f)
+        span = kf[i] - kf[i - 1]
+        u = (frame_f - kf[i - 1]) / span
+        if curves:
+            s_coef, lin_coef, quad_coef = curves[i - 1]
+            return kp[i - 1] + span * (u * (s_coef + u * (0.5 * lin_coef + u * quad_coef / 3.0)))
+        return kp[i - 1] + (kp[i] - kp[i - 1]) * u
+
+    r_max = _position(float(f_max))
+    r_zero = _position(0.0)
     wraps: List[float] = []
-    prev = None
-    for f, r in zip(frames, rel):
-        if r < loop_end:
-            pos = r
-        elif release_at is not None and r >= float(release_at):
-            pos = loop_end + (r - float(release_at))
-        else:
-            pos = loop_start + ((r - loop_start) % length)
-        if prev is not None and abs(pos - prev) > length * 0.5:
-            wraps.append(float(f) / sr)
-        prev = pos
-    # Deduplicate near-identical times.
-    out: List[float] = []
-    for t in wraps:
-        if not out or abs(t - out[-1]) > 0.002:
-            out.append(t)
-    return out
+    last_frame = -1
+    k = 0
+    while True:
+        threshold = loop_end + k * length
+        k += 1
+        if release_at is not None and not threshold < release_at:
+            break
+        if threshold - snap > r_max:
+            break
+        if r_zero >= threshold - snap:
+            continue
+        lo_i, hi_i = 1, f_max
+        while lo_i < hi_i:
+            mid = (lo_i + hi_i) // 2
+            if _position(float(mid)) >= threshold - snap:
+                hi_i = mid
+            else:
+                lo_i = mid + 1
+        dest = lo_i
+        if release_at is not None and _position(float(dest)) >= release_at - snap:
+            break
+        if dest != last_frame:
+            wraps.append(dest / sr)
+            last_frame = dest
+    return wraps
 
 
 def wrap_click_metrics(mono: np.ndarray, sr: int, wrap_times_sec: Sequence[float],
@@ -526,13 +637,15 @@ def wrap_click_metrics(mono: np.ndarray, sr: int, wrap_times_sec: Sequence[float
         bhi = min(n - 1, c + base_half)
         bseg = mono[blo - 1:bhi + 1].astype(np.float64)
         bd = np.abs(np.diff(bseg))
-        # Exclude the wrap window from the baseline.
+        # Exclude the wrap window from the baseline. bd[j] is the transition
+        # into destination frame blo + j, so click destinations lo..hi map to
+        # mask indices lo-blo .. hi-blo inclusive.
         mask = np.ones(bd.size, dtype=bool)
-        cut_lo = max(0, (c - half) - (blo - 1))
-        cut_hi = min(bd.size, (c + half) - (blo - 1))
+        cut_lo = max(0, lo - blo)
+        cut_hi = min(bd.size, hi - blo + 1)
         mask[cut_lo:cut_hi] = False
         baseline = float(bd[mask].max()) if mask.any() else 0.0
-        wraps_out.append({"time_sec": round(t, 4), "click": round(click, 6),
+        wraps_out.append({"time_sec": round(t, 6), "click": round(click, 6),
                           "baseline_max_delta": round(baseline, 6)})
         worst = max(worst, click)
         worst_baseline = max(worst_baseline, baseline)
