@@ -1,5 +1,7 @@
 package com.music.bitchord.playback.smart
 
+import com.music.bitchord.djmix.core.contracts.MixVerdict
+
 /**
  * What the now-playing Automix line draws.
  *
@@ -43,4 +45,8 @@ data class AutomixStatus(
     val honestMove: String = "",
     /** Native 4-Stem, Native Vocal-Stem, Native LR4 EQ, or Clean Handover. */
     val engineTierLabel: String = "",
+    /** Closed engine verdict for the live/upcoming transition, null while still preparing. */
+    val verdict: MixVerdict? = null,
+    /** Read-only receipt projection shown by the EngineMixReceipt sheet. */
+    val receipt: AutomixReceiptUi? = null,
 )

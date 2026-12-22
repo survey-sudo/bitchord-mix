@@ -129,6 +129,7 @@ import com.music.bitchord.data.settings.MixDeck
 import com.music.bitchord.data.settings.MixTransitionView
 import com.music.bitchord.data.settings.StemLaneView
 import com.music.bitchord.playback.smart.AutomixStatus
+import com.music.bitchord.playback.smart.AutomixRankingNudge
 import com.music.bitchord.playback.smart.LastMixFeed
 import com.music.bitchord.playback.smart.LastMixHeard
 import com.music.bitchord.playback.smart.MixInspectorPhase
@@ -215,6 +216,12 @@ object MixInspectorActions {
 
     /** Jump cleanly to ~4 bars before the inspected transition when ready. */
     var mixNow: ((view: MixTransitionView?) -> Boolean)? = null
+
+    /**
+     * Subtle post-firewall ranking nudges from the EngineMixReceipt sheet. Returns true when the
+     * platform accepted the bounded taste update. Desktop registers nothing and hides the actions.
+     */
+    var nudge: ((nudge: AutomixRankingNudge) -> Boolean)? = null
 }
 
 /**

@@ -78,6 +78,10 @@ data class EngineMixReceipt(
     val heardTakeoverFrame: Long? = null,
     val plannedOverlapMs: Long = 0L,
     val actualHeardOverlapMs: Long = computeActualHeardOverlapMs(firstInFrame, handoverFrame),
+    /** Active DSP assist for this receipt (four/two-stem, ERB, filter or gapless). */
+    val activeDspAssist: String = "",
+    /** Active runtime execution provider for the assist, e.g. CPU / CPU+XNNPACK / QNN HTP. */
+    val executionProvider: String = "",
 ) {
     companion object {
         private const val ENGINE_FRAMES_PER_MS = 48L
@@ -379,6 +383,8 @@ class MixExecutor(
                         receipt.heardTakeoverFrame?.let { put("heardTakeoverFrame", it) }
                         put("plannedOverlapMs", receipt.plannedOverlapMs)
                         put("actualHeardOverlapMs", receipt.actualHeardOverlapMs)
+                        receipt.activeDspAssist.takeIf { it.isNotBlank() }?.let { put("activeDspAssist", it) }
+                        receipt.executionProvider.takeIf { it.isNotBlank() }?.let { put("executionProvider", it) }
                     })
                 }
             }.toString(),

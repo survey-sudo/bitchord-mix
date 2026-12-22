@@ -1,0 +1,7 @@
+<resources>
+    <string name="mix_receipt_open">Open mix receipt</string>
+    <string name="mix_receipt_title">Mix receipt</string>
+    <string name="mix_receipt_honesty">What the engine planned versus what it actually heard.</string>
+    <string name="mix_receipt_nudges_title">Shape future mixes</string>
+    <string name="mix_receipt_nudges_note">Subtle ranking nudges only. AutoMix legality and safety limits stay unchanged.</string>
+</resources>

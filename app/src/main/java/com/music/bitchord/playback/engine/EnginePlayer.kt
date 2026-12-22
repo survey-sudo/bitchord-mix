@@ -39,7 +39,9 @@ import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.djmix.PrepRequest
 import com.music.bitchord.playback.djmix.PrepState
 import com.music.bitchord.playback.djmix.StemWindowPlanner
+import com.music.bitchord.playback.djmix.automixExecutionProvider
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
+import com.music.bitchord.playback.smart.automixDspAssistFor
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
@@ -307,6 +309,9 @@ internal class EnginePlayer(
 
     private var seekAssets: EngineSeekAssets? = null
     private var attempt = EngineStep.UPGRADE
+    /** Last known reason a ladder fell to gapless; carried in the abstention verdict. */
+    @Volatile private var gaplessCauseDetail: String = "gapless"
+    private var fallbackSkipReason: String? = null
     private var heatDeferredGeneration = -1L
     /** Generation whose native safety-net fade (the real fallback crossfade) was armed; -1 when none. */
     private var crossfadeArmedGeneration = -1L
@@ -635,6 +640,7 @@ internal class EnginePlayer(
         attempt = attempt,
         plan = anchor?.takeIf { armed || committed },
         heatDeferred = deferredByHeat(),
+        gaplessDetail = gaplessCauseDetail,
     )
     /** The engine's preparation state in the vocabulary devctl and the inspector already read. Main thread. */
     fun prepState(): PrepState = when {
@@ -1032,6 +1038,7 @@ internal class EnginePlayer(
         if (request.outTrack.id != a.id || request.inTrack.id != b.id) return
         preparing = true
         analysisChanged = false
+        var lastFailureWhy: String? = null
         val planned = quality(a.id) to quality(b.id)
         val prior = terminal
         val origin = base
@@ -1110,6 +1117,7 @@ internal class EnginePlayer(
                     }
                     val failedStep = current
                     val thermalDeferred = why == PairPreparer.THERMAL_DEFERRED_REASON
+                    if (!thermalDeferred && !tooLate && why != null) lastFailureWhy = why
                     val reason = if (session == null) "prepare" else if (tooLate) "late" else "arm"
                     scope.launch {
                         if (gen == generation) {
@@ -1149,6 +1157,18 @@ internal class EnginePlayer(
             anchor = selected
             plannedQuality = planned.takeIf { selected != null }
             attempt = settled
+            if (settled == EngineStep.GAPLESS) {
+                gaplessCauseDetail = when {
+                    request.albumOrder -> "album_order"
+                    fallbackSkipReason != null -> fallbackSkipReason!!
+                    lastFailureWhy?.contains("tempo", ignoreCase = true) == true -> "free_tempo"
+                    lastFailureWhy?.contains("vocal", ignoreCase = true) == true -> "vocal_ending"
+                    lastFailureWhy?.contains("mismatch", ignoreCase = true) == true ||
+                        lastFailureWhy?.contains("source", ignoreCase = true) == true ||
+                        lastFailureWhy?.contains("short", ignoreCase = true) == true -> "track_mismatch"
+                    else -> lastFailureWhy?.takeIf { it.isNotBlank() } ?: "gapless"
+                }
+            }
             preparing = false
             if (armed) replanOnFullAnalysis()
             dryVariant = dryPair != null
@@ -1222,7 +1242,13 @@ internal class EnginePlayer(
             request.albumOrder -> "album_order"
             else -> null
         }
-        if (skipped != null) { crossfadeArmedGeneration = -1L; log("FALLBACK_SKIPPED", skipped); return false }
+        if (skipped != null) {
+            crossfadeArmedGeneration = -1L
+            fallbackSkipReason = skipped
+            log("FALLBACK_SKIPPED", skipped)
+            return false
+        }
+        fallbackSkipReason = null
         val gen = generation
         val analysis = analyzer.analysisFor(a.id).takeIf { it.isUsable }
         val fade = fallbackFadeFor(analysis, a.frames, out.source, NativeEngine.ringFrames() + 24_000L)
@@ -1702,6 +1728,8 @@ internal class EnginePlayer(
         if (handover) {
             activePlan?.let {
                 val matched = activeTimeline?.takeIf { t -> t.generation == it.generation }
+                val planVerdict = if (it.isFloor) MixVerdict.Floor(it) else MixVerdict.Planned(it)
+                val dspAssist = automixDspAssistFor(it, planVerdict)
                 val receipt = EngineMixReceipt(
                     planId = it.planId,
                     generation = it.generation,
@@ -1713,6 +1741,8 @@ internal class EnginePlayer(
                     handoverFrame = v[1],
                     heardTakeoverFrame = heardTakeover,
                     plannedOverlapMs = it.overlapDurationMs,
+                    activeDspAssist = dspAssist.label,
+                    executionProvider = automixExecutionProvider(dspAssist).label,
                 )
                 handedOver = Triple(it.planId, it.generation, v[1])
                 completedFeedback = if (receipt.safetyNet) null else it to receipt
@@ -1738,6 +1768,8 @@ internal class EnginePlayer(
                 )
             }
             val matched = activeTimeline?.takeIf { t -> activePlan == null || t.generation == activePlan.generation }
+            val fallbackVerdict = MixVerdict.Floor(plan = plan, detail = "fallback_crossfade")
+            val fallbackAssist = automixDspAssistFor(plan, fallbackVerdict)
             val receipt = EngineMixReceipt(
                 planId = plan.planId,
                 generation = plan.generation,
@@ -1749,6 +1781,8 @@ internal class EnginePlayer(
                 handoverFrame = v[1],
                 heardTakeoverFrame = heardTakeover,
                 plannedOverlapMs = plan.overlapDurationMs,
+                activeDspAssist = fallbackAssist.label,
+                executionProvider = automixExecutionProvider(fallbackAssist).label,
             )
             completedFeedback = null
             controller.enginePreparer()?.completeEngineMix(plan, outcome = "FALLBACK", receipt = receipt)
@@ -2129,13 +2163,14 @@ internal fun engineMixVerdict(
     attempt: EngineStep,
     plan: TransitionPlanV1?,
     heatDeferred: Boolean,
+    gaplessDetail: String = "gapless",
 ): MixVerdict? {
     if (plan != null) return if (plan.isFloor) MixVerdict.Floor(plan) else MixVerdict.Planned(plan)
     if (heatDeferred) return MixVerdict.ThermalDeferred(detail = "thermal_deferred")
     return when (attempt) {
         EngineStep.UPGRADE, EngineStep.FLOOR, EngineStep.LATER_FLOOR -> null
         EngineStep.CROSSFADE -> MixVerdict.Floor(plan = null, detail = "fallback_crossfade")
-        EngineStep.GAPLESS -> MixVerdict.AbstainGapless(RefusalReason.GAPLESS_HANDOFF, "gapless")
+        EngineStep.GAPLESS -> MixVerdict.AbstainGapless(RefusalReason.GAPLESS_HANDOFF, gaplessDetail)
         EngineStep.EXO_BOUNDARY -> MixVerdict.AbstainGapless(RefusalReason.SOURCE_UNAVAILABLE, "source_unavailable")
     }
 }

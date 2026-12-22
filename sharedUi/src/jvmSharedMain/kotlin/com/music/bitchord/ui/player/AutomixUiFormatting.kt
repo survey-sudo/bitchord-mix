@@ -1,6 +1,8 @@
 package com.music.bitchord.ui.player
 
 import com.music.bitchord.playback.smart.AutomixStatus
+import com.music.bitchord.playback.smart.AutomixReceiptUi
+import com.music.bitchord.playback.smart.automixStatusPill
 import com.music.bitchord.playback.smart.MixInspectorPhase
 import com.music.bitchord.playback.smart.MixInspectorState
 import kotlin.math.abs
@@ -85,6 +87,45 @@ fun automixChipLabel(
         }
         else -> null
     }
+}
+
+/**
+ * The live ladder pill, 1:1 with the engine's closed verdict. Null while the engine has not
+ * chosen a ladder state yet, so legacy/preparing copy is never overwritten by a guess.
+ */
+fun automixStatusPillLabel(status: AutomixStatus?): String? =
+    automixStatusPill(status?.verdict)?.label
+
+data class AutomixReceiptRow(val label: String, val value: String)
+
+/** Short receipt overlap copy; an unmeasured value is shown as absent, never as 0 ms. */
+fun formatReceiptOverlapMs(ms: Long?): String {
+    if (ms == null || ms < 0L) return "—"
+    val tenths = (ms + 50L) / 100L
+    return "${tenths / 10}.${tenths % 10} s"
+}
+
+/** Read-only EngineMixReceipt sheet rows. Values come from the engine snapshot, not the UI. */
+fun automixReceiptRows(
+    receipt: AutomixReceiptUi?,
+    inspector: MixInspectorState?,
+): List<AutomixReceiptRow> {
+    val move = receipt?.move?.trim().orEmpty().ifBlank {
+        inspector?.honestMoveName?.trim().orEmpty().ifBlank {
+            inspector?.recipeName?.trim().orEmpty().ifBlank { "—" }
+        }
+    }
+    val archetype = receipt?.archetype?.trim().orEmpty().ifBlank {
+        inspector?.archetypeFamily?.trim().orEmpty().ifBlank { "—" }
+    }
+    return listOf(
+        AutomixReceiptRow("Planned overlap", formatReceiptOverlapMs(receipt?.plannedOverlapMs)),
+        AutomixReceiptRow("Heard overlap", formatReceiptOverlapMs(receipt?.actualHeardOverlapMs)),
+        AutomixReceiptRow("Move", move),
+        AutomixReceiptRow("Archetype", archetype),
+        AutomixReceiptRow("DSP assist", receipt?.dspAssist?.label ?: "—"),
+        AutomixReceiptRow("Runtime", receipt?.executionProvider?.label ?: "—"),
+    )
 }
 
 /** Visible readiness retains text and symbols, independent of the palette. */
