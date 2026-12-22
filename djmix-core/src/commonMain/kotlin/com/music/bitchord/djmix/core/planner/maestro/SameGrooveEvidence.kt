@@ -73,11 +73,21 @@ internal class SameGrooveEvidence(private val request: PlannerRequest) {
     fun relayFraction(plan: TransitionPlanV1, landmark: Long): Double {
         val move = plan.choreography ?: return 0.0
         val strike = plan.strikeMs
+        // A planner-refined exchange centre (bassExchangeSec stamped ahead of the strike, with
+        // the single bass edge moved to match) is the same relay, earlier: accept the edge at
+        // the strike or exactly at the stamped centre, never a bare early edge with no stamp.
+        // This preserves the baseline relay credit; it adds no new ranking lever.
+        val stampedMs = plan.recipeParams["bassExchangeSec"]
+            ?.takeIf { it.isFinite() }?.let { (it * 1000).roundToLong() }
+        val relayEdge = move.bassEdges?.singleOrNull()?.let { edge ->
+            edge.owner == DeckTarget.IN &&
+                (edge.mixMs.toDouble() == strike ||
+                    (stampedMs != null && edge.mixMs == stampedMs && edge.mixMs.toDouble() < strike))
+        } == true
         // With no authored fader/ordinary source clock, the audible relay isn't established.
         if (!move.beatMatched || move.nativeDrop || move.sparseBridgeDeck != null || move.harmonicWash ||
             move.outgoingLoopStartSec != null || move.incomingLoopStartSec != null || move.bedCarry != null ||
-            plan.recipeParams["clubEngine"] != 1.0 ||
-            move.bassEdges?.singleOrNull()?.let { it.owner == DeckTarget.IN && it.mixMs.toDouble() == strike } != true ||
+            plan.recipeParams["clubEngine"] != 1.0 || !relayEdge ||
             !(minOf(out.gridConfidence, incoming.gridConfidence) >= TempoBridgePlanner.MIN_BRIDGE_GRID_CONFIDENCE)) return 0.0
         val beatsPerBar = out.beatsPerBar.takeIf { it in 2..12 && it == incoming.beatsPerBar } ?: return 0.0
         val beatMs = plan.barDurationMs.toDouble() / beatsPerBar

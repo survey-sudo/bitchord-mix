@@ -39,6 +39,25 @@ class MaestroSameGrooveRankingTest {
         assertEquals(MaestroJointRanker.scored(lowerEnergy, listOf(riser)).single().second.parts["tilt"], lowerRiser.parts["tilt"])
     }
 
+    // A planner-refined exchange centre (edge moved to the stamped bassExchangeSec) is
+    // still the same-groove relay; a bare early edge with no stamp is not. This preserves
+    // baseline relay credit under centre stamping; it adds no ranking lever.
+    @Test
+    fun refinedExchangeCentreKeepsRelayCredit() {
+        val request = request()
+        fun grooveOf(blend: TransitionPlanV1): Double =
+            MaestroJointRanker.scored(request, listOf(riser, blend))
+                .single { it.first == blend }.second.parts["grooveContinuity"] ?: Double.NaN
+        val baseCredit = grooveOf(relay)
+        assertTrue(baseCredit > 0.0, "baseline relay credit=$baseCredit")
+        val earlyEdge = relay.copy(choreography = requireNotNull(relay.choreography).copy(
+            bassEdges = listOf(LinkedBassEdge(10_000, DeckTarget.IN))))
+        assertEquals(0.0, grooveOf(earlyEdge))
+        val refined = earlyEdge.copy(
+            recipeParams = relay.recipeParams + ("bassExchangeSec" to 10.0))
+        assertEquals(baseCredit, grooveOf(refined))
+    }
+
     @Test
     fun bassEmergenceFromASparseLeadInStillEarnsTheRiser() {
         val request = request { if (it < LANDING) -41f else -11f }

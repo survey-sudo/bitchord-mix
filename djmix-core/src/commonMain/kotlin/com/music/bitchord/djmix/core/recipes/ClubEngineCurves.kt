@@ -63,6 +63,14 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         CraftCurves.filter(DeckTarget.IN, craftTiming, it, move.vocalForeground)?.kind
     }
     val hold = plan.recipeParams["incomingHoldSec"] ?: approach
+    /**
+     * Planner-stamped feasible ownership centre; the musical strike still anchors faders/filters.
+     * A persisted/hand-built stamp is honoured only where the incoming deck is already held
+     * audible and the overlap is still running; anything else falls back to the strike, so a
+     * plan can never swap bass before the incoming deck enters.
+     */
+    val bassExchangeSec = plan.recipeParams["bassExchangeSec"]
+        ?.takeIf { it.isFinite() && it > 0.0 && it >= maxOf(hold, approach) && it < release } ?: strike
     private val duration = release - approach
     val codaEnd = move.outgoingCodaEndMs?.let { it / 1000.0 }?.takeIf { it > approach && it <= release }
     // signatureMove groups history only. These gestures now have their own audio.
@@ -326,7 +334,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private fun low(deck: DeckTarget): Vc109AutomationLane {
         val out = deck == DeckTarget.OUT
         val low = Vc109LaneKind.LR4_LOW_GAIN
-        craft?.let { return band(low, *CraftCurves.low(deck, craftTiming, it).toTypedArray()) }
+        craft?.let { return band(low, *CraftCurves.low(deck, craftTiming, it, bassExchangeSec).toTypedArray()) }
         if (move.sparseBridgeDeck == DeckTarget.IN) {
             val start = strike - beat / 2
             return band(low, 0.0 to if (out) 1f else 0f,
@@ -378,7 +386,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 release to if (out) 0f else 1f)
         }
         val exchanges = (move.bassEdges?.map { it.mixMs / 1000.0 } ?: if (move.bassSwap || muffle || loopRide ||
-            technique in setOf(DjTechnique.LR4_BASS_SWAP, DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.ACAPELLA_RIDE,
+            technique in setOf(DjTechnique.LR4_BASS_SWAP, DjTechnique.SPLIT_MID_SWEEP, DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.ACAPELLA_RIDE,
                 DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)) bassEdges else emptyList())
             .ifEmpty { if (technique in setOf(DjTechnique.STAGGERED_STEM_SHUFFLE, DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE))
                 bassEdges else emptyList() }
@@ -1264,6 +1272,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
 
         fun outDryGain(tSec: Double): Double = ChoreoGuard.evaluateLaneAt(outFader, tSec).toDouble().coerceIn(0.0, 4.0)
         fun inDryGain(tSec: Double): Double = ChoreoGuard.evaluateLaneAt(inFader, tSec).toDouble().coerceIn(0.0, 4.0)
+
+        /** Raw LR4 low-lane gain (no HPF thinning); 1 when the plan authors no low lane. */
+        fun outLowGain(tSec: Double): Double = evalRack(outLow, tSec).coerceIn(0.0, 1.0)
+        fun inLowGain(tSec: Double): Double = evalRack(inLow, tSec).coerceIn(0.0, 1.0)
+        fun lowGain(deck: DeckTarget, tSec: Double): Double =
+            if (deck == DeckTarget.OUT) outLowGain(tSec) else inLowGain(tSec)
 
         fun outBassGain(tSec: Double): Double {
             val lowGain = evalRack(outLow, tSec)

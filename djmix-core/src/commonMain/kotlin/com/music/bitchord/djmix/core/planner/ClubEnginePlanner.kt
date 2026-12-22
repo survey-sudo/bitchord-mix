@@ -2327,7 +2327,18 @@ internal object ClubEnginePlanner {
             } else null
         }.distinctBy { it.mixMs }
         if (move.technique == DjTechnique.BASS_TRADE && bassEdges.isEmpty()) return null
-        return plan.copy(planId = when {
+        // Coordinate centre and skirt from one predicted-audible model: refine a single
+        // ownership centre only where the incoming deck is sustained-material, and stamp the
+        // per-deck skirt so a zeroed lane is cleaned only while the owner audibly carries sub.
+        // The centre may only move an exchange the gate above actually authored: with no edge
+        // (or several) the strike exchange stands, so bassSwap, bassEdges and bassExchangeSec
+        // always describe the same rendered handoff, and a refined single edge keeps its
+        // original owner. Both decisions are evaluated on this stamped candidate lineage —
+        // the centre search on the strike-stamped candidate, the skirt stamps on the
+        // refined candidate whose lanes will render — never on the pre-stamp plan.
+        // Selection and ranking are untouched: no cue cost is applied here.
+        val strikeSec = swap / 1000.0
+        val stamped = plan.copy(planId = when {
                 drumsOnlyLead -> plan.planId + "-drumlead"
                 craftVocalDuck -> plan.planId + "-vocduck"
                 else -> plan.planId
@@ -2337,7 +2348,8 @@ internal object ClubEnginePlanner {
                 (if (globalKeyClash || (craftKeyClash && drumsOnlyLead))
                     mapOf("phraseKeyClash" to 1.0, "phraseDrumLead" to if (drumsOnlyLead) 1.0 else 0.0)
                     else emptyMap()) +
-                (if (craftVocalDuck) mapOf("craftVocalDuck" to 1.0) else emptyMap()),
+                (if (craftVocalDuck) mapOf("craftVocalDuck" to 1.0) else emptyMap()) +
+                mapOf("bassExchangeSec" to strikeSec),
             outgoingPitchSemitones = 0, choreography = move.copy(bassSwap = bassEdges.isNotEmpty(), bassEdges = bassEdges,
             melodySwap = harmony?.let { it.recommendMelodySwap || it.bestShiftSemitones != 0 } ?: run {
                 val a = CamelotKey.parse(out.keyCamelot)
@@ -2349,6 +2361,17 @@ internal object ClubEnginePlanner {
             incomingVocalDelayMs = if (bed || move.technique == DjTechnique.GROOVE_TRADE) 0 else
                 maxOf(finish ?: 0, release.takeIf { (move.tempoGlide?.settleSeconds ?: 0.0) > 0 } ?: 0),
             outgoingVocalMatchDb = (-vocalDelta).coerceIn(-8f, 0f), incomingVocalMatchDb = vocalDelta.coerceIn(-8f, 0f)))
+        val refinedCentre = if (bassEdges.size == 1)
+            BassContinuity.chooseExchangeCentreSec(request, stamped, strikeSec) else null
+        val exchangeSec = refinedCentre ?: strikeSec
+        val refined = if (refinedCentre != null) stamped.copy(
+            recipeParams = stamped.recipeParams + mapOf("bassExchangeSec" to exchangeSec),
+            choreography = requireNotNull(stamped.choreography).copy(
+                bassEdges = listOf(bassEdges.single().copy(mixMs = (refinedCentre * 1000).roundToLong())))) else stamped
+        val (bassSkirtOut, bassSkirtIn) = BassContinuity.skirtStamps(request, refined, exchangeSec)
+        return refined.copy(recipeParams = refined.recipeParams + mapOf(
+            "bassSkirtOut" to if (bassSkirtOut) 1.0 else 0.0,
+            "bassSkirtIn" to if (bassSkirtIn) 1.0 else 0.0))
     }
 
     /** Let B answer a dip in A's line, not just the drop. Freeze the windows before scoring so the
