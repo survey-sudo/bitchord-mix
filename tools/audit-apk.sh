@@ -23,13 +23,32 @@
 # delivery notes.
 set -uo pipefail
 
+# Dual-profile .so allowlist (Master Plan 3.3): --profile defaults to
+# base_apk, which preserves every pre-existing check and CLI form
+# (`audit-apk.sh <apk>`, `audit-apk.sh --structural-only <apk>`).
+# --profile npu_qnn_feature_split audits an opt-in QNN Play Feature
+# Delivery split strictly against tools/apk-so-allowlist.json there.
+# --allowlist <path> overrides the checked-in allowlist (test fixtures).
 STRUCTURAL_ONLY=0
-if [ "${1:-}" = "--structural-only" ]; then
-  STRUCTURAL_ONLY=1
-  shift
-fi
-
-APK="${1:?usage: audit-apk.sh [--structural-only] <apk>}"
+PROFILE="base_apk"
+ALLOWLIST=""
+APK=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --structural-only) STRUCTURAL_ONLY=1; shift ;;
+    --profile) [ $# -ge 2 ] || { echo "--profile requires a value" >&2; exit 2; }; PROFILE="$2"; shift 2 ;;
+    --profile=*) PROFILE="${1#--profile=}"; shift ;;
+    --allowlist) [ $# -ge 2 ] || { echo "--allowlist requires a value" >&2; exit 2; }; ALLOWLIST="$2"; shift 2 ;;
+    --allowlist=*) ALLOWLIST="${1#--allowlist=}"; shift ;;
+    --*) echo "unknown option: $1" >&2; exit 2 ;;
+    *) [ -n "$APK" ] && { echo "unexpected extra argument: $1" >&2; exit 2; }; APK="$1"; shift ;;
+  esac
+done
+case "$PROFILE" in
+  base_apk|npu_qnn_feature_split) ;;
+  *) echo "unknown --profile: $PROFILE (expected base_apk or npu_qnn_feature_split)" >&2; exit 2 ;;
+esac
+[ -n "$APK" ] || { echo "usage: audit-apk.sh [--structural-only] [--profile <base_apk|npu_qnn_feature_split>] [--allowlist <path>] <apk>" >&2; exit 2; }
 fail=0
 bad() { printf 'FAIL  %s\n' "$*"; fail=1; }
 ok()  { printf 'ok    %s\n' "$*"; }
@@ -61,6 +80,109 @@ DEFAULT_VERSION_NAME="$(sed -n 's/.*bitchordVersionName"\] = "\([^"]*\)".*/\1/p'
 EXPECTED_PACKAGE="com.music.bitchord.loopfix"
 EXPECTED_VERSION_CODE="${AUDIT_EXPECTED_VERSION_CODE:-$DEFAULT_VERSION_CODE}"
 EXPECTED_VERSION_NAME="${AUDIT_EXPECTED_VERSION_NAME:-$DEFAULT_VERSION_NAME}"
+
+# --- .so allowlist (checked-in, dual-profile, fail closed) -------------------
+# tools/apk-so-allowlist.json pins the base profile's ORT 1.31.0 arm64 core
+# and JNI bridge by exact bytes + SHA-256, states the zero-accelerator ban
+# regex, and (npu_qnn_feature_split) lists the only QNN libraries a split
+# may ship, each behind an exact SHA-256 pin. A missing/unparseable
+# allowlist, a missing profile, or min_elf_load_align != 16384 is a hard
+# exit-2 failure, never a silent downgrade to unchecked .so files.
+ALLOWLIST="${ALLOWLIST:-$SCRIPT_DIR/apk-so-allowlist.json}"
+[ -f "$ALLOWLIST" ] || { echo "allowlist not found: $ALLOWLIST" >&2; exit 2; }
+command -v python3 >/dev/null 2>&1 || { echo "python3 is required to parse the .so allowlist $ALLOWLIST (fail closed)" >&2; exit 2; }
+ALLOWLIST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/bitchord-allowlist.XXXXXX")"
+trap 'rm -rf "$ALLOWLIST_TMP"' EXIT
+if ! python3 - "$ALLOWLIST" "$PROFILE" "$ALLOWLIST_TMP" <<'PY'
+import json
+import re
+import sys
+
+path, profile, outdir = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception as error:
+    print(f"cannot parse allowlist {path}: {error}", file=sys.stderr)
+    raise SystemExit(1)
+prof = (data.get("profiles") or {}).get(profile)
+if not isinstance(prof, dict):
+    print(f"allowlist {path} has no profile {profile!r}", file=sys.stderr)
+    raise SystemExit(1)
+align = prof.get("min_elf_load_align")
+regex = prof.get("forbidden_regex")
+if align != 16384:
+    print(f"allowlist profile {profile} min_elf_load_align must be 16384, got {align!r}", file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(regex, str) or not regex:
+    print(f"allowlist profile {profile} needs a forbidden_regex string", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def write(name, rows):
+    with open(f"{outdir}/{name}", "w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write("\t".join(str(cell) for cell in row) + "\n")
+
+
+write("meta.tsv", [["min_elf_load_align", align], ["forbidden_regex", regex]])
+sha_re = re.compile(r"[0-9a-f]{64}")
+if profile == "base_apk":
+    rows = []
+    for entry in prof.get("pinned_libs") or []:
+        lib_path, size, sha = entry.get("path"), entry.get("bytes"), entry.get("sha256")
+        if (
+            not isinstance(lib_path, str)
+            or not lib_path.endswith(".so")
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or size <= 0
+            or not isinstance(sha, str)
+            or not sha_re.fullmatch(sha)
+        ):
+            print(f"invalid base_apk pinned_libs entry: {entry!r}", file=sys.stderr)
+            raise SystemExit(1)
+        rows.append([lib_path, size, sha])
+    pinned_paths = {row[0] for row in rows}
+    for needed in ("lib/arm64-v8a/libonnxruntime.so", "lib/arm64-v8a/libonnxruntime4j_jni.so"):
+        if needed not in pinned_paths:
+            print(f"base_apk allowlist is missing the pin for {needed}", file=sys.stderr)
+            raise SystemExit(1)
+    write("pinned.tsv", rows)
+    write("allowed.tsv", [])
+else:
+    rows = []
+    for entry in prof.get("allowed_libs") or []:
+        lib_path, sha, size = entry.get("path"), entry.get("sha256"), entry.get("bytes")
+        if not isinstance(lib_path, str) or not lib_path.endswith(".so"):
+            print(f"invalid npu_qnn_feature_split allowed_libs entry: {entry!r}", file=sys.stderr)
+            raise SystemExit(1)
+        # Null/unset/placeholder pins are carried through verbatim: the
+        # audit hard-fails any shipped .so whose pin is not 64-hex.
+        rows.append([lib_path, "" if sha is None else str(sha), "" if size is None else size])
+    if not rows:
+        print("npu_qnn_feature_split allowlist has no allowed_libs", file=sys.stderr)
+        raise SystemExit(1)
+    write("allowed.tsv", rows)
+    write("pinned.tsv", [])
+PY
+then
+  echo "invalid .so allowlist $ALLOWLIST for profile $PROFILE — failing closed" >&2
+  exit 2
+fi
+MIN_ELF_LOAD_ALIGN="$(awk -F'\t' '$1=="min_elf_load_align"{print $2}' "$ALLOWLIST_TMP/meta.tsv")"
+FORBIDDEN_SO_REGEX="$(awk -F'\t' '$1=="forbidden_regex"{print $2}' "$ALLOWLIST_TMP/meta.tsv")"
+[ "$MIN_ELF_LOAD_ALIGN" = "16384" ] || { echo "allowlist min_elf_load_align must be 16384 (0x4000), got '${MIN_ELF_LOAD_ALIGN:-?}' — failing closed" >&2; exit 2; }
+[ -n "$FORBIDDEN_SO_REGEX" ] || { echo "allowlist profile $PROFILE has no forbidden_regex — failing closed" >&2; exit 2; }
+EXPECTED_ORT_BYTES="$(awk -F'\t' '$1=="lib/arm64-v8a/libonnxruntime.so"{print $2}' "$ALLOWLIST_TMP/pinned.tsv")"
+EXPECTED_ORT_SHA256="$(awk -F'\t' '$1=="lib/arm64-v8a/libonnxruntime.so"{print $3}' "$ALLOWLIST_TMP/pinned.tsv")"
+EXPECTED_JNI_BYTES="$(awk -F'\t' '$1=="lib/arm64-v8a/libonnxruntime4j_jni.so"{print $2}' "$ALLOWLIST_TMP/pinned.tsv")"
+EXPECTED_JNI_SHA256="$(awk -F'\t' '$1=="lib/arm64-v8a/libonnxruntime4j_jni.so"{print $3}' "$ALLOWLIST_TMP/pinned.tsv")"
+if [ "$PROFILE" = "base_apk" ]; then
+  { [ -n "$EXPECTED_ORT_BYTES" ] && [ -n "$EXPECTED_ORT_SHA256" ] && [ -n "$EXPECTED_JNI_BYTES" ] && [ -n "$EXPECTED_JNI_SHA256" ]; } \
+    || { echo "base_apk allowlist is missing the libonnxruntime/libonnxruntime4j_jni pins — failing closed" >&2; exit 2; }
+fi
+
 # DEX anomaly limits. These are deliberately anomaly checks, not a size budget:
 # the previous release shipped 2 dex / ~21.4 MB. Overrides must be positive
 # integers; a malformed value is a hard failure rather than a silent fallback.
@@ -80,15 +202,15 @@ if [ -n "${AUDIT_MAX_DEX_BYTES:-}" ]; then
   [ "$AUDIT_MAX_DEX_BYTES" -gt 0 ] || { echo "invalid AUDIT_MAX_DEX_BYTES: must be > 0" >&2; exit 2; }
   MAX_DEX_BYTES="$AUDIT_MAX_DEX_BYTES"
 fi
-# The published onnxruntime-android:1.31.0 AAR's arm64 core, after Gradle's
-# default release native stripping. The companion libonnxruntime4j_jni.so is
-# the Java bridge, NOT a second core.
-EXPECTED_ORT_BYTES="34208672"
-EXPECTED_ORT_SHA256="fcec92f4ef56964a2ba312cfcadbdbe03070a3165069712a41b4ce7115efa61f"
+# The ORT 1.31.0 arm64 core / JNI-bridge byte+SHA-256 pins now live in
+# tools/apk-so-allowlist.json (EXPECTED_ORT_*/EXPECTED_JNI_* loaded above):
+# the published onnxruntime-android:1.31.0 AAR's arm64 core after Gradle's
+# default release native stripping, and its Java bridge (NOT a second core).
 EXPECTED_CERT_DN="CN=BitChord loop fix"
 EXPECTED_CERT_SHA256="20c66ad6ab1a1d1f14f4b31966e8cb0cc591e39356687006989a6f2172e3fe4c"
 
 echo "=== $(basename "$APK") ==="
+echo "profile: $PROFILE (allowlist: $ALLOWLIST)"
 echo "size:   $(stat -c %s "$APK") bytes"
 echo "sha256: $(sha256sum "$APK" | cut -d' ' -f1)"
 
@@ -153,6 +275,12 @@ if [ "$STRUCTURAL_ONLY" -eq 0 ]; then
     warn "dex limits raised from the 6 / 40000000 defaults (AUDIT_MAX_DEX_COUNT=$MAX_DEX_COUNT AUDIT_MAX_DEX_BYTES=$MAX_DEX_BYTES); record the reason in the delivery notes"
   fi
 fi
+
+# Base-profile payload checks: bundled models/recipes, exact ORT pins and
+# the zero-accelerator ban. The feature-split profile has its own strict
+# .so inventory check in the else branch below; the identity, signature,
+# ELF-alignment and zipalign checks further down apply to both profiles.
+if [ "$PROFILE" = "base_apk" ]; then
 
 # AE3 bundles its CPU models as APK assets (Part A section 3.1): Nirovi
 # (beat) + Syvenu (vocal presence), verified against models.json. Still
@@ -236,10 +364,19 @@ if [ "$core_count" -eq 1 ]; then
 fi
 
 # The companion libonnxruntime4j_jni.so is the official Java JNI bridge,
-# not a duplicate core: require it (post-strip size below).
+# not a duplicate core: require it at the exact byte size AND SHA-256
+# pinned in tools/apk-so-allowlist.json's base_apk profile.
 if grep -q 'lib/arm64-v8a/libonnxruntime4j_jni\.so$' <<< "$listing"; then
   jni_size=$(printf '%s\n' "$listing" | awk '/lib\/arm64-v8a\/libonnxruntime4j_jni\.so$/{print $1}' | head -1)
-  [ "$jni_size" = "92064" ] && ok "ORT Java JNI bridge present (92064 B)" || bad "libonnxruntime4j_jni.so is ${jni_size:-?} B, expected 92064"
+  [ "$jni_size" = "$EXPECTED_JNI_BYTES" ] && ok "ORT Java JNI bridge present ($EXPECTED_JNI_BYTES B)" || bad "libonnxruntime4j_jni.so is ${jni_size:-?} B, expected $EXPECTED_JNI_BYTES"
+  jni_tmp=$(mktemp "${TMPDIR:-/tmp}/bitchord-ort-jni.XXXXXX")
+  if unzip -p "$APK" 'lib/arm64-v8a/libonnxruntime4j_jni.so' > "$jni_tmp" 2>/dev/null; then
+    jni_sha=$(sha256sum "$jni_tmp" | cut -d' ' -f1)
+    [ "$jni_sha" = "$EXPECTED_JNI_SHA256" ] && ok "libonnxruntime4j_jni.so SHA-256 matches apk-so-allowlist.json pin" || bad "libonnxruntime4j_jni.so SHA-256 $jni_sha, expected $EXPECTED_JNI_SHA256"
+  else
+    bad "could not extract lib/arm64-v8a/libonnxruntime4j_jni.so"
+  fi
+  rm -f "$jni_tmp"
 else
   bad "libonnxruntime4j_jni.so MISSING (the Java API cannot load without it)"
 fi
@@ -248,7 +385,7 @@ fi
 # QNN (libQnnHtp*, libQnnSystem, the Hexagon skels), the ONNX Runtime QNN provider,
 # NNAPI (libneuralnetworks*), the Qualcomm DSP RPC bridge, and SNPE/HTA would each
 # mean an accelerator inference stack slipped back in.
-qnn_libs=$(printf '%s\n' "$listing" | grep -iE '^[[:space:]]*[0-9]+[[:space:]].*/lib(qnn|neuralnetworks|onnxruntime_providers_qnn|snpe|hta|cdsprpc|adsprpc|dsp)[^/]*\.so$')
+qnn_libs=$(printf '%s\n' "$listing" | grep -iE '^[[:space:]]*[0-9]+[[:space:]].*/'"$FORBIDDEN_SO_REGEX")
 if [ -n "$qnn_libs" ]; then
   bad "accelerator/vendor NPU .so files still under lib/:"
   printf '%s\n' "$qnn_libs" | sed 's/^/        /'
@@ -269,6 +406,60 @@ if grep -q 'lib/arm64-v8a/libbitchord_analysis\.so' <<< "$listing"; then
   ok "libbitchord_analysis.so present"
 else
   bad "libbitchord_analysis.so MISSING"
+fi
+
+else
+  # --- npu_qnn_feature_split inventory -------------------------------------
+  # Every .so in the split must be listed in the profile's allowed_libs
+  # with an exact 64-hex SHA-256 pin (null/unset/placeholder hard-fails,
+  # never a wildcard), must not match the forbidden SNPE/HTA/NNAPI/DSP
+  # ban, and (when the pin carries bytes) must match the pinned size.
+  # ELF PT_LOAD 0x4000 alignment, signing and zipalign below apply too.
+  split_so_list=$(printf '%s\n' "$listing" | grep -oE 'lib/[^ ]*\.so$' | sort -u)
+  if [ -z "$split_so_list" ]; then
+    bad "npu_qnn_feature_split APK contains no .so files"
+  fi
+  split_ok=1
+  while IFS= read -r so; do
+    [ -n "$so" ] || continue
+    so_base="${so##*/}"
+    if printf '%s' "$so_base" | grep -qiE "$FORBIDDEN_SO_REGEX"; then
+      bad "forbidden .so in npu_qnn_feature_split (SNPE/HTA/NNAPI/DSP ban): $so"
+      split_ok=0
+      continue
+    fi
+    if [ -z "$(awk -F'\t' -v p="$so" '$1==p{print 1; exit}' "$ALLOWLIST_TMP/allowed.tsv")" ]; then
+      bad "$so is not in npu_qnn_feature_split allowed_libs (unpinned/unlisted .so)"
+      split_ok=0
+      continue
+    fi
+    pin_sha=$(awk -F'\t' -v p="$so" '$1==p{print $2; exit}' "$ALLOWLIST_TMP/allowed.tsv")
+    pin_bytes=$(awk -F'\t' -v p="$so" '$1==p{print $3; exit}' "$ALLOWLIST_TMP/allowed.tsv")
+    if ! printf '%s' "$pin_sha" | grep -qE '^[0-9a-f]{64}$'; then
+      bad "$so has a null/unset/placeholder SHA-256 pin in the allowlist (fail closed: unpinned QNN .so)"
+      split_ok=0
+      continue
+    fi
+    if [ -n "$pin_bytes" ]; then
+      so_size=$(printf '%s\n' "$listing" | awk -v a="$so" '$NF==a{print $1}' | head -1)
+      [ "$so_size" = "$pin_bytes" ] || { bad "$so is ${so_size:-?} B, expected pinned $pin_bytes B"; split_ok=0; }
+    fi
+    qnn_tmp=$(mktemp "${TMPDIR:-/tmp}/bitchord-qnn-lib.XXXXXX")
+    if unzip -p "$APK" "$so" > "$qnn_tmp" 2>/dev/null; then
+      qnn_sha=$(sha256sum "$qnn_tmp" | cut -d' ' -f1)
+      if [ "$qnn_sha" = "$pin_sha" ]; then
+        ok "$so SHA-256 matches its npu_qnn_feature_split pin"
+      else
+        bad "$so SHA-256 $qnn_sha, expected pinned $pin_sha"
+        split_ok=0
+      fi
+    else
+      bad "could not extract $so for pin check"
+      split_ok=0
+    fi
+    rm -f "$qnn_tmp"
+  done <<< "$split_so_list"
+  [ "$split_ok" -eq 1 ] && ok "every .so in npu_qnn_feature_split matches a pinned allowlist entry"
 fi
 
 # --- signature --------------------------------------------------------------
