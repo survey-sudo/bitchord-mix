@@ -21,14 +21,20 @@ internal object NativeFastDecoder {
     private const val TAG = "BitChordAudioDecoder"
     private const val BACKEND = "ffmpeg_native_avio"
 
-    @Volatile private var missingSymbols = false
+    // Per-entry-point latch: one stale/missing JNI export (e.g. wholeTrackPcm16 in a
+    // libffmpegJNI.so prebuilt predating vc168) must not disable the other native
+    // decode paths. See NativeDecodeAvailability.
+    private val availability = NativeDecodeAvailability()
 
     @OptIn(UnstableApi::class)
     private val libraryAvailable by lazy {
         runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
     }
 
-    internal val isAvailable: Boolean get() = !missingSymbols && libraryAvailable
+    internal val isAvailable: Boolean get() = libraryAvailable
+
+    /** True when [key] (a [NativeDecodeAvailability] method key) has not failed with a linkage error. */
+    internal fun isMethodAvailable(key: String): Boolean = !availability.isMissing(key)
 
     /** Fields shared by the float and compact int16 decode results. */
     internal interface DecodedPcmInfo {
@@ -81,14 +87,14 @@ internal object NativeFastDecoder {
     internal data class Pcm16Attempt(val result: Pcm16Result?, val telemetry: DecodeTelemetry.Attempt)
 
     fun monoWindow(source: MediaDataSource, start: Double, end: Double, abort: () -> Boolean, telemetry: DecodeTelemetry): Attempt {
-        val (result, attempt) = runDecode(source, abort, telemetry) { fd, size, stop ->
+        val (result, attempt) = runDecode(NativeDecodeAvailability.MONO_WINDOW, source, abort, telemetry) { fd, size, stop ->
             nativeDecodeMonoWindow(source, fd, size, start, end, stop)
         }
         return Attempt(result, attempt)
     }
 
     fun stereoRegion(source: MediaDataSource, start: Double, end: Double, abort: () -> Boolean, telemetry: DecodeTelemetry): Attempt {
-        val (result, attempt) = runDecode(source, abort, telemetry) { fd, size, stop ->
+        val (result, attempt) = runDecode(NativeDecodeAvailability.STEREO_REGION, source, abort, telemetry) { fd, size, stop ->
             nativeDecodeStereoRegion(source, fd, size, start, end, stop)
         }
         return Attempt(result, attempt)
@@ -102,7 +108,7 @@ internal object NativeFastDecoder {
         abort: () -> Boolean,
         telemetry: DecodeTelemetry,
     ): Attempt {
-        val (result, attempt) = runDecode(source, abort, telemetry) { fd, size, stop ->
+        val (result, attempt) = runDecode(NativeDecodeAvailability.WHOLE_TRACK_DUAL_RATE, source, abort, telemetry) { fd, size, stop ->
             nativeDecodeWholeTrackDualRate(source, fd, size, end, featureRate, modelRate, stop)
         }
         return Attempt(result, attempt)
@@ -116,13 +122,14 @@ internal object NativeFastDecoder {
         abort: () -> Boolean,
         telemetry: DecodeTelemetry,
     ): Pcm16Attempt {
-        val (result, attempt) = runDecode(source, abort, telemetry) { fd, size, stop ->
+        val (result, attempt) = runDecode(NativeDecodeAvailability.WHOLE_TRACK_PCM16, source, abort, telemetry) { fd, size, stop ->
             nativeDecodeWholeTrackPcm16(source, fd, size, end, targetRate, stop)
         }
         return Pcm16Attempt(result, attempt)
     }
 
     private inline fun <T : DecodedPcmInfo> runDecode(
+        methodKey: String,
         source: MediaDataSource,
         crossinline abort: () -> Boolean,
         telemetry: DecodeTelemetry,
@@ -136,9 +143,9 @@ internal object NativeFastDecoder {
         }
         var result: T? = null
         try {
-            if (!isAvailable) {
+            if (!isAvailable || availability.isMissing(methodKey)) {
                 attempt.outcome = "skipped"
-                attempt.reason = if (missingSymbols) "missing_symbols" else "library_unavailable"
+                attempt.reason = if (availability.isMissing(methodKey)) "missing_symbols" else "library_unavailable"
             } else if (!shouldAbort.getAsBoolean()) {
                 val fd = (source as? NativeAudioFileDescriptor)?.audioFileDescriptor ?: -1
                 val decoded = decode(fd, source.size, shouldAbort)
@@ -156,7 +163,8 @@ internal object NativeFastDecoder {
                 }
             }
         } catch (_: LinkageError) {
-            missingSymbols = true
+            // Latch only this entry point: sibling native decodes keep working.
+            availability.markMissing(methodKey)
             attempt.outcome = "skipped"
             attempt.reason = "missing_symbols"
         } catch (error: Exception) {
