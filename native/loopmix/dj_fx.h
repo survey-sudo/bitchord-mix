@@ -91,8 +91,25 @@ inline void djmKnob(float knob, float& hpHz, float& lpHz, float& qBoost) {
   }
 }
 
-/** Quantizes a planar stem to int16 with a per-channel peak scale. Returns the scale (0 = silent). */
-inline float quantizeStem(const float* x, int n, int16_t* q) {
+/** Deterministic 1-LSB TPDF dither sample (u1 - u2 in [-1, 1)) from a splitmix64 state. */
+inline float stemTpdfDither(uint64_t& state) {
+  auto nextUniform = [](uint64_t& s) {
+    s += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = s;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return float(z >> 40) * (1.f / 16777216.f);
+  };
+  return nextUniform(state) - nextUniform(state);
+}
+
+/**
+ * Quantizes a planar stem to int16 with a per-channel peak scale and deterministic
+ * 1-LSB TPDF dither before rounding (Batch 8C). [seed] decorrelates channels.
+ * Returns the scale (0 = silent).
+ */
+inline float quantizeStem(const float* x, int n, int16_t* q, uint64_t seed = 0xB17C0DE5ULL) {
   float peak = 0.f;
   for (int i = 0; i < n; ++i) {
     const float a = std::fabs(x[i]);
@@ -104,10 +121,12 @@ inline float quantizeStem(const float* x, int n, int16_t* q) {
   }
   const float scale = peak / 32767.f;
   const float inv = 1.f / scale;
+  uint64_t ditherState = seed;
   for (int i = 0; i < n; ++i) {
     float v = x[i] * inv;
     if (!(v > -32767.f)) v = (v <= -32767.f) ? -32767.f : 0.f;  // NaN -> 0
     if (v > 32767.f) v = 32767.f;
+    v = std::clamp(v + stemTpdfDither(ditherState), -32767.f, 32767.f);
     q[i] = int16_t(std::lround(v));
   }
   return scale;

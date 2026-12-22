@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #if defined(__SSE2__)
@@ -54,10 +55,38 @@ struct Biquad {
   float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
   std::array<float, 2> z1{}, z2{};
 
-  enum Shape { Low, High, Allpass, Band };
-  void prepare(double rate, double hz, Shape shape, double q = std::sqrt(.5)) {
+  enum Shape { Low, High, Allpass, Band, Peak, HighShelf };
+  void prepare(double rate, double hz, Shape shape, double q = std::sqrt(.5), double gainDb = 0) {
     const double omega = 2 * kPi * std::clamp(hz, 1.0, .45 * rate) / rate;
     const double cosine = std::cos(omega), alpha = std::sin(omega) / (2 * q);
+    if (shape == Peak) {
+      // RBJ peaking EQ; gainDb = 0 degenerates to unity (a0-normalised allpass-free).
+      const double amp = std::pow(10.0, gainDb / 40.0);
+      const double a0 = 1 + alpha / amp;
+      const double inv0 = 1 / a0;
+      b0 = (1 + alpha * amp) * inv0;
+      b1 = -2 * cosine * inv0;
+      b2 = (1 - alpha * amp) * inv0;
+      a1 = -2 * cosine * inv0;
+      a2 = (1 - alpha / amp) * inv0;
+      z1 = z2 = {};
+      return;
+    }
+    if (shape == HighShelf) {
+      // RBJ high shelf (Q form); gainDb < 0 cuts everything above the corner.
+      const double amp = std::pow(10.0, gainDb / 40.0);
+      const double sqrtA = std::sqrt(amp);
+      const double twoSqrtAAlpha = 2 * sqrtA * alpha;
+      const double a0 = (amp + 1) - (amp - 1) * cosine + twoSqrtAAlpha;
+      const double inv0 = 1 / a0;
+      b0 = amp * ((amp + 1) + (amp - 1) * cosine + twoSqrtAAlpha) * inv0;
+      b1 = -2 * amp * ((amp - 1) + (amp + 1) * cosine) * inv0;
+      b2 = amp * ((amp + 1) + (amp - 1) * cosine - twoSqrtAAlpha) * inv0;
+      a1 = 2 * ((amp - 1) - (amp + 1) * cosine) * inv0;
+      a2 = ((amp + 1) - (amp - 1) * cosine - twoSqrtAAlpha) * inv0;
+      z1 = z2 = {};
+      return;
+    }
     const double inv = 1 / (1 + alpha);
     a1 = -2 * cosine * inv;
     a2 = (1 - alpha) * inv;
@@ -205,6 +234,147 @@ class TransducerHighPass {
   float step_ = 1.f, wet_ = 0.f, preparedHz_ = 0.f;
   bool enabled_ = false;
   std::array<Biquad, 2> stages_{};
+};
+
+/**
+ * Route-aware output-bus trims (Batch 10C), all preallocated and zero-allocation:
+ *  - Mono-bass < 300 Hz (phone speaker): complementary LR4 split; the low band is
+ *    replaced by its mono sum while >= 300 Hz keeps full stereo.
+ *  - Vocal presence peaking (+1.5 dB @ 2.5 kHz, phone speaker, overlaps only).
+ *  - Mid-overlap dip peaking (-1.5 dB @ 1.1 kHz, Q 0.7, phone speaker long blends):
+ *    centred low enough that its tail at 2.5 kHz leaves the presence lift net
+ *    positive (measured both-on: 500 Hz -0.54, 1100 Hz -1.16, 2000 Hz +0.41,
+ *    2500 Hz +0.94 dB; presence alone +1.50 dB at 2.5 kHz).
+ *  - High shelf (-1.5 dB > 16 kHz, legacy Bluetooth AAC/SBC, overlaps only).
+ * Each sub-trim crossfades wet/dry linearly (20 ms mono-bass, 50 ms EQ/shelf) and,
+ * when fully off, the input passes through untouched (bit-exact, filters unticked).
+ */
+class TransducerBusTrim {
+ public:
+  static constexpr float kMonoBassHz = 300.f;
+  static constexpr float kPresenceHz = 2500.f;
+  static constexpr float kMidDipHz = 1100.f;
+  static constexpr float kShelfHz = 16000.f;
+
+  void prepare(double rate) {
+    rate_ = rate;
+    fastStep_ = 1.f / float(.020 * rate);
+    slowStep_ = 1.f / float(.050 * rate);
+    for (auto& stage : monoHp_) stage.prepare(rate, kMonoBassHz, Biquad::High);
+    for (auto& stage : monoLp_) stage.prepare(rate, kMonoBassHz, Biquad::Low);
+    presenceDb_ = midDipDb_ = shelfDb_ = std::numeric_limits<float>::quiet_NaN();
+    setPresenceDb(0.f);
+    setMidDipDb(0.f);
+    setHighShelfDb(0.f);
+    mono_ = {};
+    presence_ = {};
+    midDip_ = {};
+    shelf_ = {};
+  }
+
+  void setMonoBass(bool on) { mono_.target = on ? 1.f : 0.f; }
+
+  /** Presence peaking gain in dB (clamped [-6, 6]); 0 releases. Engine gates on overlaps. */
+  void setPresenceDb(float db) {
+    db = sanitizeDb(db);
+    if (presenceDb_ == db) return;
+    presenceDb_ = db;
+    presencePeak_.prepare(rate_, kPresenceHz, Biquad::Peak, 1.0, db);
+    presence_.target = db != 0.f ? 1.f : 0.f;
+  }
+
+  /** Mid-dip peaking gain in dB (clamped [-6, 6]); 0 releases. Engine gates on long blends. */
+  void setMidDipDb(float db) {
+    db = sanitizeDb(db);
+    if (midDipDb_ == db) return;
+    midDipDb_ = db;
+    midDipPeak_.prepare(rate_, kMidDipHz, Biquad::Peak, 0.7, db);
+    midDip_.target = db != 0.f ? 1.f : 0.f;
+  }
+
+  /** High-shelf gain in dB (clamped [-6, 6]); 0 releases. Engine gates on overlaps. */
+  void setHighShelfDb(float db) {
+    db = sanitizeDb(db);
+    if (shelfDb_ == db) return;
+    shelfDb_ = db;
+    highShelf_.prepare(rate_, kShelfHz, Biquad::HighShelf, 0.70710678, db);
+    shelf_.target = db != 0.f ? 1.f : 0.f;
+  }
+
+  Stereo process(Stereo input) {
+    const bool anyTarget = mono_.target > 0.f || presence_.target > 0.f ||
+        midDip_.target > 0.f || shelf_.target > 0.f;
+    const bool anyWet = mono_.wet > 0.f || presence_.wet > 0.f ||
+        midDip_.wet > 0.f || shelf_.wet > 0.f;
+    if (!anyTarget && !anyWet) return input;
+    Stereo x = input;
+    x = applyMonoBass(input);
+    x = applyPeaking(x, presencePeak_, presence_, slowStep_, [&] {
+      presencePeak_.reset();
+    });
+    x = applyPeaking(x, midDipPeak_, midDip_, slowStep_, [&] {
+      midDipPeak_.reset();
+    });
+    x = applyPeaking(x, highShelf_, shelf_, slowStep_, [&] {
+      highShelf_.reset();
+    });
+    return x;
+  }
+
+  bool idle() const {
+    return mono_.target <= 0.f && presence_.target <= 0.f && midDip_.target <= 0.f &&
+        shelf_.target <= 0.f && mono_.wet <= 0.f && presence_.wet <= 0.f &&
+        midDip_.wet <= 0.f && shelf_.wet <= 0.f;
+  }
+  float monoWet() const { return mono_.wet; }
+  float presenceWet() const { return presence_.wet; }
+  float midDipWet() const { return midDip_.wet; }
+  float shelfWet() const { return shelf_.wet; }
+
+ private:
+  struct Wet {
+    float wet = 0.f;
+    float target = 0.f;
+  };
+  static float sanitizeDb(float db) {
+    return std::isfinite(db) ? std::clamp(db, -6.f, 6.f) : 0.f;
+  }
+  static void slew(Wet& w, float step) {
+    if (w.target > w.wet) w.wet = std::min(w.target, w.wet + step);
+    else w.wet = std::max(w.target, w.wet - step);
+  }
+  Stereo applyMonoBass(Stereo input) {
+    if (mono_.target <= 0.f && mono_.wet <= 0.f) return input;
+    const Stereo high = monoHp_[1].process(monoHp_[0].process(input));
+    const float mono = .5f * (input.left + input.right);
+    const float low = monoLp_[1].tick(0, monoLp_[0].tick(0, mono));
+    const Stereo wet{high.left + low, high.right + low};
+    slew(mono_, fastStep_);
+    if (mono_.target <= 0.f && mono_.wet <= 0.f) {
+      for (auto& stage : monoHp_) stage.reset();
+      for (auto& stage : monoLp_) stage.reset();
+      return input;
+    }
+    return input + (wet - input) * mono_.wet;
+  }
+  template <class Reset>
+  Stereo applyPeaking(Stereo input, Biquad& filter, Wet& w, float step, Reset reset) {
+    if (w.target <= 0.f && w.wet <= 0.f) return input;
+    const Stereo filtered = filter.process(input);
+    slew(w, step);
+    if (w.target <= 0.f && w.wet <= 0.f) {
+      reset();
+      return input;
+    }
+    return input + (filtered - input) * w.wet;
+  }
+
+  double rate_ = 48000;
+  float fastStep_ = 1.f, slowStep_ = 1.f;
+  float presenceDb_ = 0.f, midDipDb_ = 0.f, shelfDb_ = 0.f;
+  std::array<Biquad, 2> monoHp_{}, monoLp_{};
+  Biquad presencePeak_, midDipPeak_, highShelf_;
+  Wet mono_, presence_, midDip_, shelf_;
 };
 
 enum class FilterMode { BYPASS, HPF, LPF, SPLIT_MID, LPF24 };

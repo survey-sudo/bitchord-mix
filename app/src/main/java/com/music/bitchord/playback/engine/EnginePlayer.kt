@@ -1194,7 +1194,9 @@ internal class EnginePlayer(
     /** Applies route-dependent output trims: mix limiter ceiling and phone-speaker bus high-pass. */
     private fun applyOutputTrims(out: EngineOutput, snapshot: AudioOutputStatus.Snapshot = AudioOutputStatus.current.value) {
         out.setLimiterCeiling(AudioOutputStatus.mixLimiterCeilingDb(snapshot))
-        out.setTransducerHighPassHz(AudioOutputStatus.mixTransducerTrim(snapshot).highPassHz)
+        val trim = AudioOutputStatus.mixTransducerTrim(snapshot)
+        out.setTransducerHighPassHz(trim.highPassHz)
+        out.setTransducerBusTrim(trim.monoBass, trim.vocalPresenceDb, trim.midOverlapDipDb, trim.highShelfDb)
     }
 
     private fun quality(id: String): String = analyzer.analysisFor(id).takeIf { it.isUsable }

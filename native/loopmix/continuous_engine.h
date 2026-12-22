@@ -264,6 +264,14 @@ class ContinuousEngine {
    * Thread-safe: the render thread picks the value up on its next block.
    */
   void setTransducerHighPassHz(float hz);
+  /**
+   * Live output-bus trims (Batch 10C): mono-bass < 300 Hz (phone speaker),
+   * vocal-presence peaking dB (speaker, overlaps only), mid-overlap dip dB
+   * (speaker, long blends only: a running script of >= 15 s), and legacy-
+   * Bluetooth high-shelf dB (overlaps only). Zero values are bit-exact bypasses.
+   * Thread-safe: picked up on the render thread's next block.
+   */
+  void setTransducerBusTrim(bool monoBass, float presenceDb, float midDipDb, float highShelfDb);
 
   /**
    * Load initial active deck tape (before rendering starts). [token] is the caller's monotonic id of this
@@ -404,6 +412,9 @@ class ContinuousEngine {
   // Protective phone-speaker high-pass directly ahead of the limiter (bypassed by default).
   std::atomic<float> targetHighPassHz_{0.f};
   vc108::TransducerHighPass transducerHpf_;
+  std::atomic<int> targetMonoBass_{0};
+  std::atomic<float> targetPresenceDb_{0.f}, targetMidDipDb_{0.f}, targetHighShelfDb_{0.f};
+  vc108::TransducerBusTrim busTrim_;
   // Pre-allocated scratch buffers (never allocated on render path).
   std::vector<float> scriptBuf_;
   SpscRing<EngineEvent, 1025> events_;

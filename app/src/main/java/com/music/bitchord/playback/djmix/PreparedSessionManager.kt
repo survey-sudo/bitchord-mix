@@ -23,6 +23,7 @@ import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.planner.maestro.isStemDependentMove
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.playback.smart.StemKind
+import com.music.bitchord.playback.smart.stemTier
 import com.music.bitchord.playback.smart.choreo.ChoreoSessionGlue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -170,8 +171,10 @@ internal class PreparedSessionManager(
                 "decks" to decks.joinToString(",") { it.name },
                 "outResidualRatio" to frozen.outStems?.residualRatio,
                 "outConfidence" to frozen.outStems?.confidence,
+                "outStemTier" to frozen.outStems?.stemTier()?.name,
                 "inResidualRatio" to frozen.inStems?.residualRatio,
                 "inConfidence" to frozen.inStems?.confidence,
+                "inStemTier" to frozen.inStems?.stemTier()?.name,
             ))
             Log.w(
                 "BitChordMix",

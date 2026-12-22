@@ -261,8 +261,13 @@ class StemCache(
     }
 
     /**
-     * Quantises one planar channel to `int16` with a single float scale, exactly like
-     * `v2::quantizeStem` in `native/loopmix/dj_fx.h`: peak-normalised, half-LSB error, NaN-safe.
+     * Quantises one planar channel to `int16` with a single float scale, like
+     * `v2::quantizeStem` in `native/loopmix/dj_fx.h`: peak-normalised, NaN-safe, plus
+     * deterministic 1-LSB TPDF dither (Batch 8C: `(u1 - u2)` in LSB units from a
+     * splitmix64 stream seeded per call, added before rounding). The dither
+     * decorrelates low-level quantisation error from the signal (TPDF noise floor
+     * -96.33 dBFS) while OTHER still folds exactly from the dequantised stems, so
+     * `V + D + B + OTHER == dry` to float32 precision on every hit.
      */
     private fun quantize(source: FloatArray): Quantized {
         var peak = 0f
@@ -272,12 +277,31 @@ class StemCache(
         }
         val scale = if (peak > 0f) peak / 32767f else 1f
         val samples = ShortArray(source.size)
+        val state = longArrayOf(TPDF_SEED)
         for (i in source.indices) {
             val v = source[i] / scale
-            samples[i] = if (!v.isFinite()) 0 else v.roundToInt().coerceIn(-32767, 32767).toShort()
+            samples[i] = if (!v.isFinite()) {
+                0
+            } else {
+                val dithered = v.coerceIn(-32767f, 32767f) + tpdfLsb(state)
+                dithered.roundToInt().coerceIn(-32767, 32767).toShort()
+            }
         }
         return Quantized(samples, scale)
     }
+
+    /** Next splitmix64 uniform in [0, 1) from [0] (kept in the top 24 bits). */
+    private fun nextUniform01(state: LongArray): Float {
+        state[0] += -0x61C8864680B583EBL // 0x9E3779B97F4A7C15 (golden gamma)
+        var z = state[0]
+        z = (z xor (z ushr 30)) * -0x40A7B892E31B1A47L // 0xBF58476D1CE4E5B9
+        z = (z xor (z ushr 27)) * -0x6B2FB644ECCEEE15L // 0x94D049BB133111EB
+        z = z xor (z ushr 31)
+        return (z ushr 40).toFloat() * (1f / 16777216f)
+    }
+
+    /** One TPDF dither sample in LSB units: u1 - u2, triangular on (-1, 1). */
+    private fun tpdfLsb(state: LongArray): Float = nextUniform01(state) - nextUniform01(state)
 
     // --- memory -----------------------------------------------------------------------------
 
@@ -553,6 +577,8 @@ class StemCache(
         private const val HEADER_BYTES = 52L
         private const val CHUNK = 1 shl 15
         private const val PROBE_TOLERANCE = 1e-4f
+        /** Batch 8C TPDF seed: same stems always quantise to the same int16 values. */
+        private const val TPDF_SEED = 0xB17C0DE5L
         private val STORED_FOUR = listOf(StemKind.VOCALS, StemKind.DRUMS, StemKind.BASS)
         private val STORED_TWO = listOf(StemKind.VOCALS)
 

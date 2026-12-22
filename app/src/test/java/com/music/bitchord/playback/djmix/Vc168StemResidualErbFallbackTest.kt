@@ -199,4 +199,28 @@ class Vc168StemResidualErbFallbackTest {
         assertEquals(setOf(inReq), effective.requiredStems)
         assertEquals(1.0, effective.recipeParams["erbVocalFallback"])
     }
+
+    /** Batch 8C: planner tier delegate (CERTIFIED <= 0.12, CAPPED < 0.25, else REJECTED). */
+    @Test
+    fun stemTierForMatchesThreeTierGate() {
+        assertEquals(
+            com.music.bitchord.playback.smart.StemTier.STEM_RESIDUAL_REJECTED,
+            StemWindowPlanner.stemTierFor(null),
+        )
+        assertEquals(
+            com.music.bitchord.playback.smart.StemTier.STEM_CERTIFIED,
+            StemWindowPlanner.stemTierFor(stemSet(rate, 0.0, 0.12, 0.9f)),
+        )
+        assertEquals(
+            com.music.bitchord.playback.smart.StemTier.STEM_CAPPED,
+            StemWindowPlanner.stemTierFor(stemSet(rate, 0.0, 0.20, 0.9f)),
+        )
+        assertEquals(
+            com.music.bitchord.playback.smart.StemTier.STEM_RESIDUAL_REJECTED,
+            StemWindowPlanner.stemTierFor(stemSet(rate, 0.0, 0.25, 0.9f)),
+        )
+        // CAPPED stems stay playable (no ERB fallback); REJECTED stems fall back.
+        assertFalse(StemWindowPlanner.shouldFallbackStemsToErbUnmasker(stemSet(rate, 0.0, 0.20, 0.9f)))
+        assertEquals(0.5011872f, StemMath.STEM_CAPPED_GAIN_FLOOR, 0f)
+    }
 }

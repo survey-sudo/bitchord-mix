@@ -220,6 +220,7 @@ ContinuousEngine::ContinuousEngine(int sampleRate, float ceilingDbtp)
       joinFadeFrames_(std::max(1, sampleRate / 100)) {
   limiter_.prepare(sampleRate_, ceilingDbtp);
   transducerHpf_.prepare(sampleRate_);
+  busTrim_.prepare(sampleRate_);
   scriptBuf_.resize(static_cast<size_t>(kMaxBlockFrames) * 2, 0.f);
 }
 
@@ -235,6 +236,17 @@ void ContinuousEngine::setTransducerHighPassHz(float hz) {
   targetHighPassHz_.store(
       std::clamp(hz, vc108::TransducerHighPass::kMinHz, vc108::TransducerHighPass::kMaxHz),
       std::memory_order_relaxed);
+}
+
+void ContinuousEngine::setTransducerBusTrim(bool monoBass, float presenceDb, float midDipDb,
+                                            float highShelfDb) {
+  auto sanitize = [](float db) {
+    return std::isfinite(db) ? std::clamp(db, -6.f, 6.f) : 0.f;
+  };
+  targetMonoBass_.store(monoBass ? 1 : 0, std::memory_order_relaxed);
+  targetPresenceDb_.store(sanitize(presenceDb), std::memory_order_relaxed);
+  targetMidDipDb_.store(sanitize(midDipDb), std::memory_order_relaxed);
+  targetHighShelfDb_.store(sanitize(highShelfDb), std::memory_order_relaxed);
 }
 
 void ContinuousEngine::loadActiveDeck(std::shared_ptr<TapeSource> tape, int64_t startSourceFrame, float gain,
@@ -722,6 +734,19 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
   [[maybe_unused]] const vc108::ScopedFtz ftz;
   applyCommands();
   transducerHpf_.setTarget(targetHighPassHz_.load(std::memory_order_relaxed));
+  {
+    // Overlap-gated trims: presence/shelf sound only while a script runs; the
+    // mid dip additionally requires a long-blend script (>= 15 s of overlap).
+    const PreparedScript* live = runningScript_ ? runningScript_ : armedScript_;
+    const bool overlapping = runningScript_ != nullptr;
+    const bool longBlend = live != nullptr &&
+        (live->endEngineFrame - live->originEngineFrame) >= int64_t(15.0 * sampleRate_);
+    busTrim_.setMonoBass(targetMonoBass_.load(std::memory_order_relaxed) != 0);
+    busTrim_.setPresenceDb(overlapping ? targetPresenceDb_.load(std::memory_order_relaxed) : 0.f);
+    busTrim_.setMidDipDb(longBlend && overlapping
+        ? targetMidDipDb_.load(std::memory_order_relaxed) : 0.f);
+    busTrim_.setHighShelfDb(overlapping ? targetHighShelfDb_.load(std::memory_order_relaxed) : 0.f);
+  }
   if (incomingFrames) std::fill_n(incomingFrames, frames, int64_t(-1));
 
   int offset = 0;
@@ -875,7 +900,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
           preLimiterInterleaved[2 * (offset + i)] = preL;
           preLimiterInterleaved[2 * (offset + i) + 1] = preR;
         }
-        const auto limited = limiter_.process(transducerHpf_.process(vc108::Stereo{preL, preR}));
+        const auto limited = limiter_.process(transducerHpf_.process(busTrim_.process(vc108::Stereo{preL, preR})));
         outInterleaved[2 * (offset + i)] = limited.left;
         outInterleaved[2 * (offset + i) + 1] = limited.right;
       }
@@ -931,7 +956,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
           preLimiterInterleaved[2 * (offset + i)] = 0.f;
           preLimiterInterleaved[2 * (offset + i) + 1] = 0.f;
         }
-        const auto limited = limiter_.process(transducerHpf_.process(vc108::Stereo{0.f, 0.f}));
+        const auto limited = limiter_.process(transducerHpf_.process(busTrim_.process(vc108::Stereo{0.f, 0.f})));
         outInterleaved[2 * (offset + i)] = limited.left;
         outInterleaved[2 * (offset + i) + 1] = limited.right;
       }
@@ -1001,7 +1026,7 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         preLimiterInterleaved[2 * (offset + i)] = preL;
         preLimiterInterleaved[2 * (offset + i) + 1] = preR;
       }
-      const auto limited = limiter_.process(transducerHpf_.process(vc108::Stereo{preL, preR}));
+      const auto limited = limiter_.process(transducerHpf_.process(busTrim_.process(vc108::Stereo{preL, preR})));
       outInterleaved[2 * (offset + i)] = limited.left;
       outInterleaved[2 * (offset + i) + 1] = limited.right;
     }

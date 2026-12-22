@@ -281,6 +281,8 @@ struct Flanger {
   double smoothedPeriod = 4.0;
   float smoothedWet = 0.f, smoothedFeedback = 0.f;
   bool smoothInit = false;
+  /** Route cap on lane feedback magnitude (Batch 10C: 0.65 legacy Bluetooth, else 0.72). */
+  float feedbackCap = 0.72f;
 
   void setup(double sampleRate, double lfoHzIn, double depthSecondsIn, float feedbackGain, float wetGain);
   void setupEx(double sampleRate, double lfoHzIn, double depthSecondsIn, float feedbackGain,
@@ -323,6 +325,8 @@ struct DeckV2 {
   float stemScale[4] = {};
   /** Linear stem gains (KIND_STEM_VOCALS..OTHER), evaluated at the time the input is heard. */
   Envelope stemGain[4];
+  /** Batch 8C STEM_CAPPED floor: V/D/B gains never attenuate below this (0 = certified). */
+  float stemGainFloor = 0.f;
   bool stemsOn = false;  // validated in prepare()
 
   // Filter sweep: Q multiplier and the DJM single knob (-1 LPF .. +1 HPF).
@@ -619,6 +623,19 @@ class Renderer {
    */
   bool setDeckStem(int index, int kind, const float* left, const float* right, int frames);
   void clearDeckStems(int index);
+  /**
+   * Batch 10C: cap Deck flanger-lane feedback magnitude for the output route
+   * (0.65 on legacy Bluetooth AAC/SBC, 0.72 elsewhere). Applied at lane time,
+   * never at script validation, so a route change cannot invalidate a recipe.
+   */
+  void setFlangerFeedbackCap(float cap);
+  float flangerFeedbackCap(int index) const;
+  /**
+   * Batch 8C: STEM_CAPPED surgical floor for one deck's VOCALS/DRUMS/BASS gains
+   * (OTHER keeps deriving the dry, unchanged). 0 = STEM_CERTIFIED (full authority).
+   */
+  void setStemGainFloor(int index, float floor);
+  float stemGainFloor(int index) const;
   /** Phaser: LFO cycle [rateBeats] (1/16..64), sweep [depth] 0..1, [feedback] -0.85..0.85. Wet = KIND_PHASER_WET. */
   void setPhaser(int index, double rateBeats, float depth, float feedback);
   void setPhaserEx(int index, double rateBeats, float depth, float feedback, int stages, float stereoOffsetDeg);

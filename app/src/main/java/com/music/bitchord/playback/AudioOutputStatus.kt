@@ -232,21 +232,49 @@ object AudioOutputStatus {
     const val DEFAULT_BASS_SWAP_HZ = 150f
     const val PHONE_BASS_SWAP_HZ = 240f
     const val PHONE_HIGH_PASS_HZ = 160f
+    /** Batch 10C phone-speaker vocal-presence peaking lift during overlaps. */
+    const val PHONE_VOCAL_PRESENCE_DB = 1.5f
+    /** Batch 10C phone-speaker mid-overlap dip during long blends (native gates >= 15 s). */
+    const val PHONE_MID_OVERLAP_DIP_DB = -1.5f
+    /** Batch 10C legacy-Bluetooth high shelf during dense overlaps. */
+    const val BLUETOOTH_LEGACY_HIGH_SHELF_DB = -1.5f
+    /** Batch 10C Deck-A flanger feedback caps by route. */
+    const val FLANGER_FEEDBACK_CAP_DEFAULT = 0.72f
+    const val FLANGER_FEEDBACK_CAP_LEGACY_BLUETOOTH = 0.65f
 
     /**
-     * Transducer compensation for a small built-in speaker: a higher bass-swap
-     * crossover and a protective bus high-pass. Every other route keeps the
-     * legacy 150 Hz crossover with no high-pass, bit-identical to untrimmed output.
+     * Transducer compensation by output route (Batch 10C):
+     * - Built-in phone speaker: 240 Hz bass swap, 160 Hz protective high-pass,
+     *   mono-bass < 300 Hz, +1.5 dB vocal presence @ 2.5 kHz during overlaps,
+     *   -1.5 dB mid-overlap dip during long blends (gated natively).
+     * - Legacy-lossy Bluetooth (AAC/SBC/unknown): -1.5 dB high shelf > 16 kHz
+     *   during dense overlaps, Deck-A flanger feedback capped at 0.65.
+     * - Every other route (wired/USB/LDAC/speaker-off): legacy 150 Hz crossover,
+     *   no bus trims, full 0.72 flanger feedback — bit-identical to untrimmed output.
      */
     data class TransducerTrim(
         val bassSwapHz: Float = AudioOutputStatus.DEFAULT_BASS_SWAP_HZ,
         val highPassHz: Float = 0f,
+        val monoBass: Boolean = false,
+        val vocalPresenceDb: Float = 0f,
+        val midOverlapDipDb: Float = 0f,
+        val highShelfDb: Float = 0f,
+        val flangerFeedbackCap: Float = FLANGER_FEEDBACK_CAP_DEFAULT,
     )
 
     fun mixTransducerTrim(snapshot: Snapshot = current.value): TransducerTrim = when {
         snapshot.routeConfirmed && snapshot.routeKind == AudioRouting.Kind.PHONE -> TransducerTrim(
             bassSwapHz = PHONE_BASS_SWAP_HZ,
             highPassHz = PHONE_HIGH_PASS_HZ,
+            monoBass = true,
+            vocalPresenceDb = PHONE_VOCAL_PRESENCE_DB,
+            midOverlapDipDb = PHONE_MID_OVERLAP_DIP_DB,
+        )
+        snapshot.routeKind == AudioRouting.Kind.BLUETOOTH &&
+            snapshot.isBluetoothHeadsetOrSpeaker() &&
+            !snapshot.usesHighBitrateBluetoothCodec() -> TransducerTrim(
+            highShelfDb = BLUETOOTH_LEGACY_HIGH_SHELF_DB,
+            flangerFeedbackCap = FLANGER_FEEDBACK_CAP_LEGACY_BLUETOOTH,
         )
         else -> TransducerTrim(
             bassSwapHz = DEFAULT_BASS_SWAP_HZ,

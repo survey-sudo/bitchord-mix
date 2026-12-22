@@ -126,4 +126,53 @@ class StemCacheInt16Test {
         }
         dir.deleteRecursively()
     }
+
+    /**
+     * Batch 8C: TPDF dither is deterministic (same stems -> identical int16 decode),
+     * bounded by ~1.5 LSB of the per-channel scale (dither + rounding), decorrelates
+     * the error (no sample-perfect runs at low level), and OTHER still folds exactly.
+     */
+    @Test
+    fun tpdfDitherIsDeterministicBoundedAndExact() {
+        val frames = 44_100
+        val (stems, dry) = stemsAndDry(frames)
+        fun decode(): StemSet {
+            val cache = StemCache({ null }, memoryBudget = { 256L * 1024 * 1024 }, diskBudget = { 0L })
+            cache.put("track-tpdf", "scnet", stems, dry.first, dry.second)
+            return requireNotNull(cache.lookup("track-tpdf", "scnet", dry.first, dry.second, rate, 0.0))
+        }
+        val first = decode()
+        val second = decode()
+        for (kind in listOf(StemKind.VOCALS, StemKind.DRUMS, StemKind.BASS)) {
+            val original = stems.left.getValue(kind)
+            val peak = original.maxOf { abs(it).toDouble() }
+            val lsb = peak / 32767.0
+            var maxErrorLsb = 0.0
+            var identical = true
+            var exactRuns = 0
+            var run = 0
+            for (i in original.indices) {
+                val a = first.left.getValue(kind)[i]
+                val b = second.left.getValue(kind)[i]
+                if (a != b) identical = false
+                val errorLsb = abs(a - original[i]).toDouble() / lsb
+                if (errorLsb > maxErrorLsb) maxErrorLsb = errorLsb
+                if (a == original[i]) {
+                    run++
+                    if (run >= 8) exactRuns++
+                } else {
+                    run = 0
+                }
+            }
+            assertTrue("$kind TPDF decode must be deterministic", identical)
+            assertTrue("$kind max TPDF error $maxErrorLsb LSB must be <= 1.5", maxErrorLsb <= 1.51)
+            assertTrue("$kind TPDF must decorrelate low-level error (exact runs here: $exactRuns)", exactRuns == 0)
+        }
+        // Unity reconstruction survives dither: OTHER folds from the dequantised stems.
+        for (i in 0 until frames) {
+            val sum = first.left.getValue(StemKind.VOCALS)[i] + first.left.getValue(StemKind.DRUMS)[i] +
+                first.left.getValue(StemKind.BASS)[i] + first.left.getValue(StemKind.OTHER)[i]
+            assertEquals(dry.first[i].toDouble(), sum.toDouble(), 1e-4)
+        }
+    }
 }

@@ -83,6 +83,12 @@ val StemSet.regionEndSec: Double get() = regionStartSec + frames.toDouble() / sa
 fun StemSet.shouldFallbackToErbUnmasker(): Boolean =
     StemMath.shouldFallbackToErbUnmasker(residualRatio, confidence, stemCount)
 
+/** Batch 8C three-tier surgical authority for a stem set (see [StemMath.stemTier]). */
+enum class StemTier { STEM_CERTIFIED, STEM_CAPPED, STEM_RESIDUAL_REJECTED }
+
+/** Batch 8C: this set's surgical-authority tier. */
+fun StemSet.stemTier(): StemTier = StemMath.stemTier(residualRatio, confidence, stemCount)
+
 /**
  * Stream B's feature flags. Every default keeps vc80 behaviour on failure: a missing model,
  * a failed run or a disabled flag returns null from the provider, and the caller plays dry.
@@ -196,6 +202,33 @@ object StemMath {
         val minConfidence = if (stemCount <= 2) MIN_USABLE_TWO_STEM_CONFIDENCE else MIN_USABLE_STEM_CONFIDENCE
         return !residualRatio.isFinite() || residualRatio >= ERB_UNMASK_RESIDUAL_THRESHOLD ||
             !confidence.isFinite() || confidence < minConfidence
+    }
+
+    /** Batch 8C: residual ratio above which full surgical authority is lost (soft cap). */
+    const val STEM_CERTIFIED_MAX_RESIDUAL: Double = 0.12
+
+    /** Batch 8C: STEM_CAPPED stem-gain floor, -6.0 dB (10^(-6/20) = 0.501187...). */
+    const val STEM_CAPPED_GAIN_FLOOR: Float = 0.5011872f
+
+    /**
+     * Batch 8C three-tier surgical authority:
+     * - residual <= 0.12 (and usable confidence) -> STEM_CERTIFIED, full authority to -inf dB.
+     * - 0.12 < residual < 0.25 (and usable confidence) -> STEM_CAPPED: stem attenuation is
+     *   floored at [STEM_CAPPED_GAIN_FLOOR] (-6 dB) by the renderer; ERB unmasking still blends.
+     * - anything [shouldFallbackToErbUnmasker] rejects (residual >= 0.25, non-finite, or
+     *   low/non-finite confidence) -> STEM_RESIDUAL_REJECTED: no stem playback, ERB takes over.
+     * The 0.25 edge stays REJECTED (not CAPPED) to preserve the shipped >= 0.25 fallback
+     * contract pinned by Vc168StemResidualErbFallbackTest / StemResidualContractTest.
+     */
+    fun stemTier(
+        residualRatio: Double,
+        confidence: Float = 1.0f,
+        stemCount: Int = 4,
+    ): StemTier = when {
+        shouldFallbackToErbUnmasker(residualRatio, confidence, stemCount) ->
+            StemTier.STEM_RESIDUAL_REJECTED
+        residualRatio > STEM_CERTIFIED_MAX_RESIDUAL -> StemTier.STEM_CAPPED
+        else -> StemTier.STEM_CERTIFIED
     }
 
     /**
