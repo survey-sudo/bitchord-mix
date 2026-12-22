@@ -9,45 +9,105 @@ import kotlin.math.abs
 internal object CraftPlanner {
     private val loops = setOf(CraftMove.PHRASE_LOOP_CARRY, CraftMove.HOOK_BUILD_DROP)
 
-    fun upgrades(request: PlannerRequest, gap: Double): List<CraftBlend> {
-        val a = request.outTrack.craft ?: return emptyList()
-        val b = request.inTrack.craft ?: return emptyList()
-        if (gap > .10 || minOf(a.percussive, b.percussive) < .30f) return emptyList()
+    fun upgrades(request: PlannerRequest, gap: Double, trace: PlanTrace? = null): List<CraftBlend> {
+        val hook = trace?.hookDrop
+        hook?.stage = "craft"
+        val a = request.outTrack.craft
+        if (a == null) {
+            hook?.hit("no-craft-out")
+            return emptyList()
+        }
+        val b = request.inTrack.craft
+        if (b == null) {
+            hook?.hit("no-craft-in")
+            return emptyList()
+        }
+        if (gap > .10) {
+            hook?.hit("gap")
+            return emptyList()
+        }
+        if (minOf(a.percussive, b.percussive) < .30f) {
+            hook?.hit("percussive")
+            return emptyList()
+        }
         val keys = LayeringHarmony.forPair(request)
         val compatible = keys != null && keys.outgoing.isCompatible(keys.incoming)
         return buildList {
             if (compatible && gap <= MarriedTiming.TIGHT_GAP) add(CraftBlend(CraftMove.CROSSING_FILTERS, 4, 4))
-            if (a.loops.isEmpty()) return@buildList
-            if (compatible && gap <= MarriedTiming.TIGHT_GAP && b.percussive >= .45f)
+            if (a.loops.isEmpty()) {
+                hook?.hit("out-loops-empty")
+                return@buildList
+            }
+            // The hook offer as one stepwise evaluation in its original conjunct order (negated
+            // comparisons, so a NaN gap/percussive rejects exactly as the original predicate did).
+            val hookRejection = when {
+                !compatible -> "keys"
+                !(gap <= MarriedTiming.TIGHT_GAP) -> "tight-gap"
+                !(b.percussive >= .45f) -> "in-percussive"
+                else -> null
+            }
+            if (hookRejection == null) {
+                hook?.stage = "offered"
                 add(CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0))
+            } else {
+                hook?.hit(hookRejection)
+            }
             add(CraftBlend(CraftMove.PHRASE_LOOP_CARRY, 8, 4))
         }
     }
 
-    fun hooks(out: TrackAnalysisV3, move: CraftMove): List<HookLoop> {
+    fun hooks(out: TrackAnalysisV3, move: CraftMove, trace: PlanTrace? = null): List<HookLoop> {
         val a = out.craft ?: return emptyList()
         if (move !in loops) return emptyList()
         val drop = move == CraftMove.HOOK_BUILD_DROP
         return a.loops.filter { loop ->
             val end = loop.startBar + loop.bars
+            // The guard's own verdict, reused in the predicate below; recorded verbatim for a hook drop.
+            val refusal = ForbiddenFxGuard.loopRefusal(loop, a, out, move)
+            if (trace != null && drop) {
+                if (refusal != null) trace.hookDrop.hit("loop:$refusal")
+                if (refusal == null || refusal == "forbidden_loop_low_score" ||
+                    refusal == "forbidden_loop_low_hook_salience"
+                ) trace.hookDrop.noteLoop(loop)
+            }
             loop.bars in 1..2 && a.isPhraseStart(loop.startBar) && loop.startMs == a.barStartMs.getOrNull(loop.startBar) &&
                 loop.endMs == (a.barStartMs.getOrNull(end) ?: a.endMs) && loop.endMs > loop.startMs &&
                 loop.vocalClosure >= ForbiddenFxGuard.LOOP_MIN_VOCAL_CLOSURE &&
-                ForbiddenFxGuard.loopRefusal(loop, a, out, move) == null &&
+                refusal == null &&
                 loop.score >= (if (drop) .75f else .72f) &&
                 (!drop || loop.hookSalience >= .5f) &&
                 abs(loop.endMs - loop.startMs - 240000.0 * loop.bars / out.bpm) <= 15
         }
     }
 
-    fun landing(track: TrackAnalysisV3, anchor: CraftAnchors.Anchor, move: CraftMove): Boolean {
+    fun landing(track: TrackAnalysisV3, anchor: CraftAnchors.Anchor, move: CraftMove,
+        trace: PlanTrace? = null): Boolean {
         if (move == CraftMove.MARRIED) return true
-        val b = track.craft ?: return false
+        val b = track.craft
+        if (b == null) {
+            if (move == CraftMove.HOOK_BUILD_DROP) trace?.hookDrop?.hit("landing-missing")
+            return false
+        }
         val i = anchor.bar
         val payoff = b.payoffs.firstOrNull { it.bar == i }
         return when (move) {
-            CraftMove.HOOK_BUILD_DROP -> payoff?.kind == PayoffKind.DROP && payoff.score >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE &&
-                payoff.buildTension >= .5f && payoff.subRiseDb >= 5.6f
+            CraftMove.HOOK_BUILD_DROP -> {
+                // One stepwise evaluation in the original conjunct order; negated comparisons keep
+                // NaN scores/tensions/rises rejecting exactly as the original predicate did.
+                val rejection = when {
+                    payoff == null -> "landing-missing"
+                    payoff?.kind != PayoffKind.DROP -> "landing-kind"
+                    !((payoff?.score ?: 0f) >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE) -> "landing-score"
+                    !((payoff?.buildTension ?: 0f) >= .5f) -> "landing-tension"
+                    !((payoff?.subRiseDb ?: 0f) >= 5.6f) -> "landing-subrise"
+                    else -> null
+                }
+                if (trace != null) {
+                    payoff?.takeIf { it.kind == PayoffKind.DROP }?.let { trace.hookDrop.noteDrop(it.score) }
+                    if (rejection != null) trace.hookDrop.hit(rejection)
+                }
+                rejection == null
+            }
             CraftMove.PHRASE_LOOP_CARRY -> (i - 8 until i).all { (b.vocal.getOrNull(it) ?: 1f) < .45f } &&
                 (payoff?.kind == PayoffKind.CHORUS_PAYOFF || track.structure.sections.any {
                     it.type in setOf(SectionType.PRE_CHORUS, SectionType.CHORUS) && abs(it.startMs - anchor.startMs) <= 100
