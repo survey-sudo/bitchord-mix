@@ -190,21 +190,28 @@ internal val DEFAULT_REPLAY_DIR = File("build/reports/engine-replay")
 /**
  * 1-minimal delta debugging (ddmin): the shortest sub-sequence of [ops], order kept, that still fails with
  * the same [Violation.kind] under [runner]. The fixed start of every replay is not an operation, so it is
- * always kept. Returns [ops] itself when it does not fail. [maxRuns] bounds the work; a run out of budget
- * returns the smallest failing list found so far.
+ * always kept. Returns [ops] itself when no candidate reproduces [targetKind]. [maxRuns] bounds the total
+ * candidate attempts; out of budget, the smallest reproducing list found so far is returned. [targetKind]
+ * is that kind as already observed by the caller on the run being minimized; it is not re-derived by
+ * rerunning [ops] (a rerun can flake to null,
+ * returning all ops before any candidate is tried, or to another kind, retargeting the whole search).
  */
 internal fun minimizeFailingOps(
     seed: Long,
     ops: List<ReplayOp>,
     runner: (Long, List<ReplayOp>) -> Violation?,
+    targetKind: String,
     maxRuns: Int = 80,
 ): List<ReplayOp> {
-    val target = runner(seed, ops)?.kind ?: return ops
+    val target = targetKind
     var runs = 0
+    val seenKinds = sortedSetOf<String>()
     fun reproduces(candidate: List<ReplayOp>): Boolean {
         if (runs >= maxRuns) return false
         runs++
-        return runner(seed, candidate)?.kind == target
+        val kind = runner(seed, candidate)?.kind
+        if (kind != null) seenKinds += kind
+        return kind == target
     }
     var current = ops
     var granularity = 2
@@ -229,6 +236,8 @@ internal fun minimizeFailingOps(
     }
     // The last operation standing is only needed if the fixed start alone does not fail.
     if (current.size == 1 && reproduces(emptyList())) current = emptyList()
+    // Evidence if minimization fails to shrink: which kinds candidate runs actually produced.
+    println("ENGINE_REPLAY_MINIMIZE seed=$seed target=$target runs=$runs ops=${ops.size} minimized=${current.size} candidateKinds=$seenKinds")
     return current
 }
 
@@ -485,7 +494,7 @@ class EngineDeterministicReplayTest {
             ticks += result.ticks
             facts += result.facts
             val violation = result.violation ?: continue
-            val minimized = minimizeFailingOps(seed.toLong(), ops, { s, o -> runReplay(s, o, FaultMode.NONE).violation })
+            val minimized = minimizeFailingOps(seed.toLong(), ops, { s, o -> runReplay(s, o, FaultMode.NONE).violation }, violation.kind)
             val file = saveFailingReplay(reportDir, seed.toLong(), ops, minimized, violation, result.trace)
             failures += "seed=$seed ${violation.kind} at tick ${violation.tick} (op #${violation.opIndex}): ${violation.detail}\n" +
                 "  minimized to ${minimized.size} of ${ops.size} ops: $minimized\n  saved ${file.absolutePath}"
@@ -566,7 +575,7 @@ class EngineDeterministicReplayTest {
                     ?: throw AssertionError("$fault was not detected\n${faulty.trace.joinToString("\n  ")}")
                 assertEquals("$fault: ${violation.detail}", expectedKind, violation.kind)
 
-                val minimized = minimizeFailingOps(seed, ops, { s, o -> runReplay(s, o, fault).violation })
+                val minimized = minimizeFailingOps(seed, ops, { s, o -> runReplay(s, o, fault).violation }, violation.kind)
                 assertTrue("$fault: ${minimized.size} of ${ops.size} ops after minimizing", minimized.size < ops.size)
 
                 val file = saveFailingReplay(reportDir, seed, ops, minimized, violation, faulty.trace)
@@ -586,6 +595,34 @@ class EngineDeterministicReplayTest {
         } finally {
             reportDir.deleteRecursively()
         }
+    }
+
+    /**
+     * The minimizer must not re-derive its target by rerunning the full ops: that rerun can flake to
+     * null (early return of every op, no candidate tried) or to another kind (wrong target). Anchored
+     * to the caller's observed kind, a pure runner with either full-list flake still minimizes.
+     * Deterministic: the runner is a pure function of the candidate list.
+     */
+    @Test fun minimizerAnchorsToObservedKindWhenFullRerunFlakes() {
+        val ops = listOf(
+            ReplayOp.Advance(6), ReplayOp.CancelOrReplan, ReplayOp.TransientFocusLossAndResume)
+        // The full list would flake to null if rerun (the old target derivation); ddmin candidates
+        // are proper subsequences, so that branch is never taken now. Any non-empty subsequence
+        // without CancelOrReplan reproduces the observed kind; the first candidate tried (dropping
+        // the first chunk of two ops) is [TransientFocusLossAndResume] and already reproduces.
+        fun runner(c: List<ReplayOp>): Violation? = when {
+            c == ops -> null
+            ReplayOp.CancelOrReplan in c -> Violation("NO_SOUND", "diverted candidate", 0, 0)
+            c.isEmpty() -> null
+            else -> Violation("LEGACY_EXECUTOR_ACTIVE", "reproduced", 0, 0)
+        }
+        val minimized = minimizeFailingOps(9_002L, ops, { _, c -> runner(c) }, "LEGACY_EXECUTOR_ACTIVE")
+        assertEquals(listOf(ReplayOp.TransientFocusLossAndResume), minimized)
+        // Wrong-kind full rerun must not retarget minimization either.
+        val wrongKind = minimizeFailingOps(9_002L, ops, { _, c ->
+            if (c == ops) Violation("NO_SOUND", "wrong kind", 0, 0) else runner(c)
+        }, "LEGACY_EXECUTOR_ACTIVE")
+        assertEquals(listOf(ReplayOp.TransientFocusLossAndResume), wrongKind)
     }
 
     // ----- the operation generator -----------------------------------------------------------------------------
