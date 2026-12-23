@@ -381,6 +381,7 @@ internal class EnginePlayer(
                         batch.add(data to info)
                     }
                     val late = NativeEngine.collect(out.handle)
+                    out.releaseIdleTapes()
                     // Always read, so the minimum never spans an uneventful stretch into the next late block.
                     lastLead = NativeEngine.lead(out.handle)
                     // After the events: the state they led to, as the render thread left it.

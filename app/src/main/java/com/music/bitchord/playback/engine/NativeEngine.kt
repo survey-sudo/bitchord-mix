@@ -41,6 +41,14 @@ internal object NativeEngine {
     external fun advance(handle: Long, head: Long): Long
     external fun read(handle: Long, cursor: Long, dest: FloatArray): Int
     external fun collect(handle: Long): Int
+    /**
+     * Control worker only: one bounded step (up to 2 MiB) of giving back the tape pages a paused engine will
+     * not read soon. [restart] begins a new pass. Returns the bytes released, 0 when the pass goes on
+     * without having released anything, -1 when it is complete.
+     */
+    external fun releaseIdleTapes(handle: Long, restart: Boolean): Long
+    /** Evicts a tape file from the page cache unless an engine in this process maps it. False when it does. */
+    external fun tapeEvictUnmapped(path: String): Boolean
     /** Tightest render-ahead in ms since the last call (-1 if none); resets on read. */
     external fun lead(handle: Long): Int
     /**

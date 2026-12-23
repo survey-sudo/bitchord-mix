@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "loopmix/club_dsp_rack.h"
@@ -86,7 +87,29 @@ class TapeSource {
    */
   void prefetch(int64_t fromFrame, int64_t framesAhead) const;
 
+  /** The mapped file as (device, inode), {0, 0} for an owned tape. Two decks of one song map one file twice. */
+  using FileKey = std::pair<uint64_t, uint64_t>;
+  FileKey fileKey() const { return fileKey_; }
+
+  // ---- Idle release (ContinuousEngine::releaseIdleTapePages). Control thread only. Frame ranges are
+  // clipped to the decode watermark and shrunk inwards to whole pages, so the header page, the page the
+  // writer is appending to and any page shared with a neighbouring range are never touched.
+  /** Write the range's dirty pages back and wait: only clean pages can leave the page cache. */
+  void syncPages(int64_t fromFrame, int64_t toFrame) const;
+  /** Unmap the range's pages from this mapping. The next read faults the same bytes back in. */
+  void unmapPages(int64_t fromFrame, int64_t toFrame) const;
+  /** Evict the range from the page cache. Pages that are dirty or still mapped anywhere stay. */
+  void evictPages(int64_t fromFrame, int64_t toFrame) const;
+
+  /**
+   * Evict a whole tape file that nothing in this process maps; false (and nothing done) when something
+   * does. A mapped tape belongs to the engine's idle release: a whole-file eviction cannot drop pages the
+   * engine has touched, but it does drop the ones only read ahead for the next seconds of playback.
+   */
+  static bool evictUnmappedFile(const std::string& path);
+
  private:
+  bool pageSpan(int64_t fromFrame, int64_t toFrame, size_t& offset, size_t& length) const;
   void close();
 
   std::string id_;
@@ -95,6 +118,7 @@ class TapeSource {
   int64_t totalFrames_ = 0;
   std::atomic<int64_t> decodedFrames_{0};
   int fd_ = -1;
+  FileKey fileKey_{0, 0};
   void* mapped_ = nullptr;
   size_t mappedBytes_ = 0;
   std::vector<float> owned_;
@@ -207,6 +231,10 @@ struct PreparedScript {
   // When true, applyCommands() anchors originEngineFrame/horizon/end to the active deck's live
   // sourceFrame on the render thread so an in-place seek while arming never misaligns the mix.
   bool anchorToActiveDeck = false;
+  // Source frames each deck was bound to at prepare time: loops, rolls and freezes can read any of them.
+  // Written once by prepareContinuousScript.
+  int64_t outRegionStart = 0, outRegionEnd = 0;
+  int64_t inRegionStart = 0, inRegionEnd = 0;
   bool outUsesStretch = false;
   bool inUsesStretch = false;
   float inDeckEndGain = 1.f;
@@ -399,12 +427,33 @@ class ContinuousEngine {
   /** Sole control-worker call. All resource destruction occurs here or after render has stopped. */
   void collectRetired();
 
+  /**
+   * One bounded step (at most kIdleReleaseFrames) of giving back the resident tape pages a paused engine
+   * does not need: unmapped from every deck and script that maps the file, then evicted from the page
+   * cache. Same thread as collectRetired(). [restart] begins a new pass over all tapes.
+   * Returns the bytes of the range released, 0 when this step released nothing but the pass goes on, and
+   * -1 when the pass is complete.
+   *
+   * Never releases what the next seconds can read (see tapeKeepWindows), so it needs no handshake with a
+   * resume: playback restarting in the middle of a step reads pages that were never dropped, and
+   * collectRetired() reads ahead from there as in any playback.
+   */
+  int64_t releaseIdleTapePages(bool restart);
+  static constexpr int64_t kIdleReleaseFrames = 2 * 1024 * 1024 / 8;
+  static constexpr int kKeepBehindSec = 2;
+  /** Must exceed the 8 s collectRetired() reads ahead, or that would bring released pages straight back. */
+  static constexpr int kKeepAheadSec = 12;
+
  private:
+  using FrameRange = std::pair<int64_t, int64_t>;
+  /** Frames of [file] that any live deck, standby start or script may read soon. Sorted by start. */
+  std::vector<FrameRange> tapeKeepWindows(TapeSource::FileKey file) const;
   struct Resource {
     std::shared_ptr<TapeSource> tape;
     std::shared_ptr<PreparedScript> script;
     int readers = 1;  // render-thread only, never a shared_ptr on that thread
     int64_t controlStartFrame = -1;  // control-thread only: frame this tape was loaded to start at
+    int64_t controlLoadEngineFrame = 0;  // control-thread only: engine clock at that load
   };
   struct DeckSlot {
     TapeSource* tape = nullptr;
@@ -532,6 +581,12 @@ class ContinuousEngine {
   SpscRing<Resource*, 129> retired_;
   // Only touched by the control worker; bounded to 64 outstanding publications.
   std::vector<std::unique_ptr<Resource>> resources_;
+  // Control thread only. Where the idle release pass has got to, and the last in-place seek: the published
+  // source frame is the old position until the render thread has run again.
+  TapeSource::FileKey idleReleaseFile_{0, 0};
+  int64_t idleReleaseFrame_ = 0;
+  int64_t controlSeekFrame_ = -1;
+  int64_t controlSeekEngineFrame_ = 0;
   bool starvedReported_ = false;
   std::atomic<int64_t> bufferedSilence_{0};
   std::atomic<int64_t> publishedFrame_{0}, publishedSource_{0};

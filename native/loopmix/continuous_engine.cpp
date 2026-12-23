@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 
 namespace bitchord::loopmix {
 
@@ -41,6 +42,18 @@ void prefetchWindow(const TapeSource* tape, int64_t fromFrame, int64_t toFrame, 
   for (int64_t f = fromFrame; f < cappedEnd; f += int64_t(rate) * 8)
     tape->prefetch(f, int64_t(rate) * 8);
 }
+size_t pageBytes() {
+  static const size_t bytes = [] {
+    const long p = ::sysconf(_SC_PAGESIZE);
+    return p > 0 ? static_cast<size_t>(p) : size_t(4096);
+  }();
+  return bytes;
+}
+// Tape files this process maps, with a count. Holding the lock while evicting an unmapped file keeps an
+// openMmap from mapping it and reading ahead in the middle. Never taken by the render thread: it does not
+// open or close tapes.
+std::mutex& mappedTapesMutex() { static std::mutex m; return m; }
+std::map<TapeSource::FileKey, int>& mappedTapes() { static std::map<TapeSource::FileKey, int> m; return m; }
 template<size_t N> void copyText(char (&dst)[N], std::string_view src) {
   const size_t count = std::min(src.size(), N - 1);
   if (count) std::memcpy(dst, src.data(), count);
@@ -95,7 +108,11 @@ TapeSource::~TapeSource() { close(); }
 void TapeSource::close() {
   if (mapped_ != nullptr && mapped_ != MAP_FAILED) {
     munmap(mapped_, mappedBytes_);
+    std::lock_guard<std::mutex> lock(mappedTapesMutex());
+    const auto entry = mappedTapes().find(fileKey_);
+    if (entry != mappedTapes().end() && --entry->second == 0) mappedTapes().erase(entry);
   }
+  fileKey_ = {0, 0};
   mapped_ = nullptr;
   mappedBytes_ = 0;
   if (fd_ >= 0) {
@@ -177,6 +194,11 @@ bool TapeSource::openMmap(const std::string& path, int sampleRate, std::string& 
   fd_ = fd;
   mapped_ = ptr;
   mappedBytes_ = mapBytes;
+  fileKey_ = {uint64_t(st.st_dev), uint64_t(st.st_ino)};
+  {
+    std::lock_guard<std::mutex> lock(mappedTapesMutex());
+    ++mappedTapes()[fileKey_];
+  }
   const auto* header = static_cast<const uint8_t*>(ptr);
   if (tapeHeader) {
     sharedTotal_ = reinterpret_cast<const int64_t*>(header + kTapeTotalOffset);
@@ -244,16 +266,90 @@ void TapeSource::prefetch(int64_t fromFrame, int64_t framesAhead) const {
   const size_t dataOffset = static_cast<size_t>(reinterpret_cast<const uint8_t*>(data_) - base);
   const size_t startByte = dataOffset + static_cast<size_t>(fromFrame) * 2 * sizeof(float);
   if (startByte >= mappedBytes_) return;
-  static const size_t kPageSize = [] {
-    const long p = ::sysconf(_SC_PAGESIZE);
-    return p > 0 ? static_cast<size_t>(p) : size_t(4096);
-  }();
+  const size_t kPageSize = pageBytes();
   const size_t pageDelta = startByte % kPageSize;
   const size_t alignedStart = startByte - pageDelta;
   size_t length = static_cast<size_t>(toFrame - fromFrame) * 2 * sizeof(float) + pageDelta;
   if (alignedStart + length > mappedBytes_) length = mappedBytes_ - alignedStart;
   if (length == 0) return;
   madvise(const_cast<uint8_t*>(base) + alignedStart, length, MADV_WILLNEED);
+}
+
+bool TapeSource::pageSpan(int64_t fromFrame, int64_t toFrame, size_t& offset, size_t& length) const {
+  if (mapped_ == nullptr || mapped_ == MAP_FAILED || data_ == nullptr) return false;
+  fromFrame = std::max<int64_t>(0, fromFrame);
+  toFrame = std::min({toFrame, decodedFrames(), totalFrames()});
+  if (toFrame <= fromFrame) return false;
+  const size_t dataOffset = static_cast<size_t>(
+      reinterpret_cast<const uint8_t*>(data_) - static_cast<const uint8_t*>(mapped_));
+  const size_t page = pageBytes();
+  const size_t first = (dataOffset + size_t(fromFrame) * 8 + page - 1) / page * page;
+  const size_t last = std::min(dataOffset + size_t(toFrame) * 8, mappedBytes_) / page * page;
+  if (last <= first) return false;
+  offset = first;
+  length = last - first;
+  return true;
+}
+
+void TapeSource::syncPages(int64_t fromFrame, int64_t toFrame) const {
+  size_t offset = 0, length = 0;
+  if (!pageSpan(fromFrame, toFrame, offset, length)) return;
+#if defined(__linux__)
+  // Only this range, not fsync: the control thread waits for it, and a fresh tape can be 100 MB of dirty
+  // pages. Failure loses nothing, a dirty page is simply not evicted.
+  if (::sync_file_range(fd_, off_t(offset), off_t(length),
+                        SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER) != 0)
+    ::fdatasync(fd_);
+#endif
+}
+
+void TapeSource::unmapPages(int64_t fromFrame, int64_t toFrame) const {
+  size_t offset = 0, length = 0;
+  if (!pageSpan(fromFrame, toFrame, offset, length)) return;
+#if defined(__linux__)
+  // Linux semantics: on a shared file mapping this only drops the page table entries. The bytes stay in the
+  // page cache or on disk.
+  ::madvise(static_cast<uint8_t*>(mapped_) + offset, length, MADV_DONTNEED);
+  // The read-ahead window may cover what just went: forget it so prefetch() asks for it again.
+  prefetchFrom_.store(0, std::memory_order_relaxed);
+  prefetchUpTo_.store(0, std::memory_order_relaxed);
+#endif
+}
+
+void TapeSource::evictPages(int64_t fromFrame, int64_t toFrame) const {
+  size_t offset = 0, length = 0;
+  if (!pageSpan(fromFrame, toFrame, offset, length)) return;
+#if defined(__linux__)
+  ::posix_fadvise(fd_, off_t(offset), off_t(length), POSIX_FADV_DONTNEED);
+#endif
+}
+
+bool TapeSource::evictUnmappedFile(const std::string& path) {
+#if defined(__linux__)
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st {};
+  bool evicted = false;
+  if (::fstat(fd, &st) == 0) {
+    const FileKey key{uint64_t(st.st_dev), uint64_t(st.st_ino)};
+    const auto isMapped = [&key] { return mappedTapes().count(key) != 0; };
+    bool skip;
+    {
+      std::lock_guard<std::mutex> lock(mappedTapesMutex());
+      skip = isMapped();
+    }
+    if (!skip) {
+      ::fdatasync(fd);  // outside the lock: it can take a while. Dirty pages would not be evicted.
+      std::lock_guard<std::mutex> lock(mappedTapesMutex());
+      if (!isMapped()) evicted = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0;
+    }
+  }
+  ::close(fd);
+  return evicted;
+#else
+  (void)path;
+  return false;
+#endif
 }
 
 ContinuousEngine::ContinuousEngine(int sampleRate, float ceilingDbtp)
@@ -851,6 +947,8 @@ bool ContinuousEngine::moveTo(std::shared_ptr<TapeSource> tape, int64_t frame, f
 
 bool ContinuousEngine::seekActiveDeck(int64_t sourceFrame, float gain) {
   if (!commands_.push({Command::SEEK_ACTIVE, nullptr, sourceFrame, gain, false})) return false;
+  controlSeekFrame_ = std::max<int64_t>(0, sourceFrame);
+  controlSeekEngineFrame_ = engineFrame();
   // Control thread: queue the seek neighbourhood now (backward jumps included).
   // publishedActiveTape_ is a raw pointer published by the render thread; it
   // may name a tape this thread already freed via collectRetired() (the next
@@ -891,6 +989,7 @@ ContinuousEngine::Resource* ContinuousEngine::retain(std::shared_ptr<TapeSource>
   auto resource = std::make_unique<Resource>();
   resource->tape = std::move(tape); resource->script = std::move(script);
   resource->controlStartFrame = controlStartFrame;
+  resource->controlLoadEngineFrame = engineFrame();
   auto* raw = resource.get();
   resources_.push_back(std::move(resource));
   return raw;
@@ -952,6 +1051,96 @@ void ContinuousEngine::collectRetired() {
       }
     }
   }
+}
+
+std::vector<ContinuousEngine::FrameRange> ContinuousEngine::tapeKeepWindows(TapeSource::FileKey file) const {
+  std::vector<FrameRange> keep;
+  const int64_t rate = sampleRate_;
+  const auto add = [&](int64_t from, int64_t to) {
+    keep.emplace_back(from - kKeepBehindSec * rate, to + kKeepAheadSec * rate);
+  };
+  // resources_, not the decks: it also holds what is queued for a render thread parked on a full ring.
+  const TapeSource* active = publishedActiveTape_.load(std::memory_order_acquire);
+  const TapeSource* standby = publishedStandbyTape_.load(std::memory_order_acquire);
+  const int64_t source = publishedSource_.load(std::memory_order_acquire);
+  const int64_t standbySource = publishedStandbySource_.load(std::memory_order_acquire);
+  const int64_t now = engineFrame();
+  const auto addPlayheads = [&](const TapeSource* tape) {
+    if (tape == active) {
+      add(source, source);
+      if (controlSeekFrame_ >= 0 && now < controlSeekEngineFrame_ + rate) add(controlSeekFrame_, controlSeekFrame_);
+    }
+    if (tape == standby) add(standbySource, standbySource);
+  };
+  for (const auto& item : resources_) {
+    if (item->tape && item->tape->fileKey() == file) {
+      const auto* tape = item->tape.get();
+      addPlayheads(tape);
+      // A load may not have been applied, or its first block not rendered, yet.
+      if (item->controlStartFrame >= 0 && (tape != active || now < item->controlLoadEngineFrame + rate))
+        add(item->controlStartFrame, item->controlStartFrame);
+    }
+    if (const auto* script = item->script.get()) {
+      const bool in = script->inTape && script->inTape->fileKey() == file;
+      const bool out = script->outTape && script->outTape->fileKey() == file;
+      if (in) addPlayheads(script->inTape.get());
+      // Its deck keeps the script alive for as long as B plays. A second past the handover, join fade
+      // included, nothing renders the script again and only B's playhead counts.
+      if (script->inTape && script->inTape.get() == active && source >= script->handoverInSourceFrame + rate)
+        continue;
+      if (out) add(std::min(script->outRegionStart, script->outStartSourceFrame),
+                   std::max(script->outRegionEnd, script->outEndSourceFrame));
+      if (in) add(std::min(script->inRegionStart, script->inStartSourceFrame),
+                  std::max(script->inRegionEnd, script->handoverInSourceFrame));
+    }
+  }
+  std::sort(keep.begin(), keep.end());
+  return keep;
+}
+
+int64_t ContinuousEngine::releaseIdleTapePages(bool restart) {
+  if (restart) {
+    idleReleaseFile_ = {0, 0};
+    idleReleaseFrame_ = 0;
+  }
+  collectRetired();
+  // Every live mapping, grouped by file. resources_ owns them all and only this thread erases from it, so
+  // none can be unmapped during the step.
+  std::map<TapeSource::FileKey, std::vector<const TapeSource*>> files;
+  const auto addTape = [&files](const std::shared_ptr<TapeSource>& tape) {
+    if (tape && tape->fileKey() != TapeSource::FileKey{0, 0}) files[tape->fileKey()].push_back(tape.get());
+  };
+  for (const auto& item : resources_) {
+    addTape(item->tape);
+    if (item->script) { addTape(item->script->outTape); addTape(item->script->inTape); }
+  }
+  for (auto file = files.lower_bound(idleReleaseFile_); file != files.end(); ++file) {
+    if (file->first != idleReleaseFile_) { idleReleaseFile_ = file->first; idleReleaseFrame_ = 0; }
+    const auto* tape = file->second.front();
+    const int64_t end = std::min(tape->decodedFrames(), tape->totalFrames());
+    int64_t from = idleReleaseFrame_, to = end;
+    for (const auto& window : tapeKeepWindows(file->first)) {
+      if (window.second <= from) continue;
+      if (window.first > from) { to = std::min(to, window.first); break; }
+      from = window.second;
+    }
+    if (from >= end) continue;
+    to = std::min(to, from + kIdleReleaseFrames);
+    tape->syncPages(from, to);
+    // The write-back can take long enough for playback to have resumed and moved: ask again.
+    for (const auto& window : tapeKeepWindows(file->first))
+      if (window.first < to && window.second > from) return 0;
+    // All mappings first. A page still mapped by the other deck of the same song would survive the eviction.
+    for (const auto* mapping : file->second) mapping->unmapPages(from, to);
+    tape->evictPages(from, to);
+    idleReleaseFrame_ = to;
+    return (to - from) * 8;
+  }
+  idleReleaseFile_ = {0, 0};
+  idleReleaseFrame_ = 0;
+  // The read-ahead windows were forgotten above: ask for them again now, while still paused.
+  collectRetired();
+  return -1;
 }
 
 void ContinuousEngine::release(Resource* resource) {
@@ -1164,6 +1353,8 @@ std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer
       const double dp = deck.knotPositions[k] - deck.knotPositions[k - 1];
       if (dt > 1. && std::abs(dp / dt - 1.) > 1.e-4) stretched = true;
     }
+    (index == 0 ? script->outRegionStart : script->inRegionStart) = start;
+    (index == 0 ? script->outRegionEnd : script->inRegionEnd) = start + int64_t(deck.frames());
     if (index == 0) {
       script->outStartSourceFrame = start + int64_t(std::llround(deck.knotPositions.front()));
       script->outEndSourceFrame = start + int64_t(std::llround(deck.knotPositions.back()));
