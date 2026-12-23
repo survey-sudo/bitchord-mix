@@ -243,7 +243,7 @@ private fun cardText(pick: TopPick, listenerName: String?): CardText {
             subtitle = "",
         )
         TopPickKind.MOOD -> {
-            val mood = pick.mood ?: TopPickMood.FEEL_GOOD
+            val mood = pick.shownMood()
             CardText(
                 eyebrow = stringResource(Res.string.top_pick_mood_for_you),
                 title = stringResource(mood.titleRes()),
@@ -283,14 +283,21 @@ private fun TopPickCard(
     modifier: Modifier,
 ) {
     val text = cardText(pick, listenerName)
-    val longPress = onLongPress?.let { { it(pick) } }
+    // A tap must queue the mood the card shows, so a forced mood (QA slot)
+    // retargets the tap copy only; the stored pick itself is never rewritten.
+    val clickPick = if (pick.kind == TopPickKind.MOOD) {
+        pick.copy(mood = LoveCardMoodSlot.forcedMood() ?: pick.mood)
+    } else {
+        pick
+    }
+    val longPress = onLongPress?.let { { it(clickPick) } }
     Box(
         modifier = modifier
             .aspectRatio(TOP_PICK_RATIO)
             .clip(TopPickShape)
             .thumbnailBorder(TopPickShape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .longPressMenuClickable(onClick = { onClick(pick, text.title) }, onLongClick = longPress)
+            .longPressMenuClickable(onClick = { onClick(clickPick, text.title) }, onLongClick = longPress)
             .contextClick(longPress),
     ) {
         val eyebrowColor: Color
@@ -307,8 +314,9 @@ private fun TopPickCard(
                 branded = true
             }
             TopPickKind.MOOD -> {
-                val style = (pick.mood ?: TopPickMood.FEEL_GOOD).style()
-                MoodArt(pick.mood ?: TopPickMood.FEEL_GOOD, style, Modifier.fillMaxSize())
+                val mood = pick.shownMood()
+                val style = mood.style()
+                MoodArt(mood, style, Modifier.fillMaxSize())
                 eyebrowColor = style.eyebrow
                 branded = true
             }
@@ -1097,6 +1105,35 @@ object LoveHeartBeatSlot {
     fun isRequested(): Boolean = provider?.isRequested() ?: false
     fun capturedBeat(): Float? = provider?.capturedBeat()
 }
+
+/**
+ * Forced-mood slot for the Top Picks MOOD card, consulted only where the MOOD
+ * card's text, artwork and tap target are derived. Null in every production
+ * build: the card shows the pick's own mood exactly as built. A QA-only
+ * provider in the app's qaRelease source set may install itself here so the
+ * heart A/B/A gate can put the ordinary Love card on Home on demand
+ * (LOVE-CARD-QA.md); no QA state, actions or override logic live in this
+ * common source set, and the provider class never ships outside qaRelease.
+ *
+ * The override is display-only by construction: TopPicks.build never
+ * consults this slot, so the mood rolled for the hour, the stored row, the
+ * learned affinity and the recent-picks memory are all exactly as they would
+ * be without it. Only the already-built MOOD pick is *shown* with the forced
+ * mood, through the ordinary title/line/style/art code for that mood.
+ */
+interface LoveCardMoodProvider {
+    fun forcedMood(): TopPickMood?
+}
+
+object LoveCardMoodSlot {
+    @Volatile var provider: LoveCardMoodProvider? = null
+
+    fun forcedMood(): TopPickMood? = provider?.forcedMood()
+}
+
+/** The mood the MOOD card shows: the slot's forced mood, else the pick's own. */
+internal fun TopPick.shownMood(): TopPickMood =
+    LoveCardMoodSlot.forcedMood() ?: mood ?: TopPickMood.FEEL_GOOD
 
 private fun DrawScope.drawEmblem(
     mood: TopPickMood,

@@ -24,6 +24,7 @@ import com.music.bitchord.playback.PlaybackService
 import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.StableSessionPlayer
 import com.music.bitchord.playback.djmix.DevOverrides
+import com.music.bitchord.ui.screens.LoveCardMoodSlot
 import com.music.bitchord.ui.screens.LoveHeartBeatSlot
 import com.music.bitchord.playback.queueEntryId
 import com.music.bitchord.playback.toMediaItem
@@ -123,6 +124,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
             ACTION_LIST_LIBRARY -> listLibrary(context)
             ACTION_HEART_FREEZE -> heartFreeze(context, intent, freeze = true)
             ACTION_HEART_RESTORE -> heartFreeze(context, intent, freeze = false)
+            ACTION_LOVE_CARD -> loveCard(intent, force = true)
+            ACTION_LOVE_CARD_RESTORE -> loveCard(intent, force = false)
             else -> throw IllegalArgumentException("unknown QA action: $action")
         }
 
@@ -429,6 +432,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
             put("captureDeadlineWallMs", JsonPrimitive(synchronized(stateLock) { deadlineMs }))
             put("heartFreezeRequested", JsonPrimitive(LoveHeartBeatSlot.isRequested()))
             put("heartFrozenBeat", LoveHeartBeatSlot.capturedBeat()?.let(::JsonPrimitive) ?: JsonNull)
+            put("loveCardForced", JsonPrimitive(LoveCardMoodSlot.forcedMood() != null))
+            put("loveCardMood", LoveCardMoodSlot.forcedMood()?.name?.let(::JsonPrimitive) ?: JsonNull)
             for ((key, value) in diagnostics) putAny(key, value)
         }
         synchronized(traceLock) {
@@ -447,6 +452,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
             put("captureArmed", synchronized(stateLock) { armed }.toString())
             put("heartFreezeRequested", LoveHeartBeatSlot.isRequested().toString())
             put("heartFrozenBeat", LoveHeartBeatSlot.capturedBeat()?.toString() ?: "null")
+            put("loveCardForced", (LoveCardMoodSlot.forcedMood() != null).toString())
+            put("loveCardMood", LoveCardMoodSlot.forcedMood()?.toString() ?: "null")
             // Separately labeled live/controller clocks (see the trace line).
             put("livePresent", (live != null).toString())
             put("livePositionMs", live?.positionMs?.toString() ?: "null")
@@ -597,6 +604,38 @@ class QaCaptureReceiver : BroadcastReceiver() {
         )
     }
 
+    /**
+     * QA-only forced Love card for the M6 heart A/B/A gate (LOVE-CARD-QA.md).
+     * Requires an explicit confirm extra like ARM/PAIR/HEART_FREEZE. Force
+     * installs the qaRelease-only provider so Home's MOOD card shows the
+     * ordinary Love card (ordinary title, line, style and emblem code) from
+     * this moment; restore returns it to the mood rolled for the hour. The
+     * override is display-only and in-memory: the hourly mood roll, the
+     * stored Top Picks row, learned affinity, recent-picks memory and
+     * listening history are never read differently or written — TopPicks.build
+     * does not consult the slot, and no broadcast persists anything. Same
+     * process/PID; no navigation, pause or cache flush.
+     */
+    private fun loveCard(intent: Intent, force: Boolean): Map<String, String> {
+        val actionName = if (force) ACTION_LOVE_CARD else ACTION_LOVE_CARD_RESTORE
+        val confirm = if (force) CONFIRM_LOVE_CARD else CONFIRM_LOVE_CARD_RESTORE
+        require(intent.getStringExtra(EXTRA_CONFIRM) == confirm) {
+            "refused: $actionName needs confirm=$confirm extra"
+        }
+        if (force) {
+            LoveCardMoodSlot.provider = LoveCardQa
+            LoveCardQa.forceLove()
+        } else {
+            LoveCardQa.restore()
+        }
+        return mapOf(
+            "loveCardForced" to LoveCardQa.isForced().toString(),
+            "loveCardMood" to (LoveCardQa.forcedMood()?.toString() ?: "null"),
+            "elapsedRealtimeNs" to SystemClock.elapsedRealtimeNanos().toString(),
+            "pid" to Process.myPid().toString(),
+        )
+    }
+
     /** Read-only library index for host-side manifest -> device mediaId mapping. */
     private suspend fun listLibrary(context: Context): Map<String, String> {
         val library = library(context)
@@ -656,6 +695,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
         const val ACTION_LIST_LIBRARY = "com.music.bitchord.qa.LIST_LIBRARY"
         const val ACTION_HEART_FREEZE = "com.music.bitchord.qa.HEART_FREEZE"
         const val ACTION_HEART_RESTORE = "com.music.bitchord.qa.HEART_RESTORE"
+        const val ACTION_LOVE_CARD = "com.music.bitchord.qa.LOVE_CARD"
+        const val ACTION_LOVE_CARD_RESTORE = "com.music.bitchord.qa.LOVE_CARD_RESTORE"
 
         const val EXTRA_CONFIRM = "confirm"
         const val CONFIRM_ARM = "ARM"
@@ -663,6 +704,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
         const val CONFIRM_PAIR_GENERIC = "PAIR"
         const val CONFIRM_HEART_FREEZE = "HEART_FREEZE"
         const val CONFIRM_HEART_RESTORE = "HEART_RESTORE"
+        const val CONFIRM_LOVE_CARD = "LOVE_CARD"
+        const val CONFIRM_LOVE_CARD_RESTORE = "LOVE_CARD_RESTORE"
         const val EXTRA_DURATION_SEC = "duration_sec"
         const val EXTRA_OUT_ID = "outId"
         const val EXTRA_IN_ID = "inId"

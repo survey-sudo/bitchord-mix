@@ -95,6 +95,33 @@ def tiny_dex(class_name):
     return bytes(data)
 
 
+def tiny_dex_multi(class_names):
+    # Minimal multi-class DEX: string/type tables are 1:1 with the class
+    # descriptors, class_defs carry only the type index (rest zero).
+    count = len(class_names)
+    strings_off = 112
+    types_off = strings_off + 4 * count
+    class_defs_off = types_off + 4 * count
+    data_off = class_defs_off + 32 * count
+    blob = bytearray()
+    offsets = []
+    for name in class_names:
+        offsets.append(data_off + len(blob))
+        encoded = name.encode()
+        blob += bytes([len(encoded)]) + encoded + b'\0'
+    data = bytearray(data_off)
+    data[:8] = b'dex\n035\0'
+    struct.pack_into('<II', data, 56, count, strings_off)
+    struct.pack_into('<II', data, 64, count, types_off)
+    struct.pack_into('<II', data, 96, count, class_defs_off)
+    for i, offset in enumerate(offsets):
+        struct.pack_into('<I', data, strings_off + 4 * i, offset)
+        struct.pack_into('<I', data, types_off + 4 * i, i)
+        struct.pack_into('<I', data, class_defs_off + 32 * i, i)
+    data += blob
+    return bytes(data)
+
+
 class ReleaseScannerTest(unittest.TestCase):
     def test_scans_definitions_not_just_arbitrary_strings(self):
         self.assertEqual(['Lcom/music/Player;'], list(check_release.dex_classes(tiny_dex('Lcom/music/Player;'))))
@@ -116,6 +143,29 @@ class ReleaseScannerTest(unittest.TestCase):
             with self.assertRaises(ValueError): check_release.scan_apk(hidden)
             manifest_only = apk('manifest.apk', 'Lcom/music/Player;', 'devctl'.encode('utf-16le'))
             with self.assertRaises(ValueError): check_release.scan_apk(manifest_only)
+
+    def test_love_card_qa_absent_from_release_and_dev(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def apk(name, classes, manifest):
+                p = Path(tmp, name)
+                with zipfile.ZipFile(p, 'w') as z:
+                    z.writestr('classes.dex', tiny_dex_multi(classes))
+                    z.writestr('AndroidManifest.xml', manifest)
+                return p
+            love_class = 'Lcom/music/bitchord/qa/LoveCardQa;'
+            provider = 'Lcom/music/bitchord/devctl/DevctlProvider;'
+            clean = apk('clean.apk', ['Lcom/music/Player;'], b'manifest')
+            result = check_release.scan_apk(clean)
+            self.assertEqual([], result['loveCardQaClasses'])
+            self.assertFalse(result['manifestContainsLoveCard'])
+            with self.assertRaises(ValueError):
+                check_release.scan_apk(apk('love-class.apk', [love_class], b'manifest'))
+            with self.assertRaises(ValueError):
+                check_release.scan_apk(apk('love-manifest.apk', ['Lcom/music/Player;'], 'com.music.bitchord.qa.LOVE_CARD'.encode('utf-16le')))
+            with self.assertRaises(ValueError):
+                check_release.scan_apk(apk('dev-love.apk', [provider, love_class], b'com.dev.bitchord.devctl'), True)
+            clean_dev = apk('dev-clean.apk', [provider], b'com.dev.bitchord.devctl')
+            self.assertEqual([], check_release.scan_apk(clean_dev, True)['loveCardQaClasses'])
 
     def test_missing_artifacts_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

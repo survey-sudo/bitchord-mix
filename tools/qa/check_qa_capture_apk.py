@@ -6,9 +6,10 @@ from prodRelease. This script proves the positive and the negative for the
 signed capture-QA build at the artifact level (actual DEX class definitions
 and binary manifest strings, not source-set intent):
 
-  positive: QaCaptureReceiver class present; manifest names the receiver,
-            android.permission.DUMP, and the ARM_CAPTURE / PAIR_ONKISS /
-            PAIR / LIST_LIBRARY actions.
+  positive: QaCaptureReceiver and LoveCardQa classes present; manifest names
+            the receiver, android.permission.DUMP, and the ARM_CAPTURE /
+            PAIR_ONKISS / PAIR / LIST_LIBRARY / LOVE_CARD /
+            LOVE_CARD_RESTORE actions.
   negative: no devctl class, manifest entry, or R8 mapping entry anywhere.
 
 Identity (package, versionCode 170, versionName, signer certificate,
@@ -66,6 +67,8 @@ def check(apk_path: Path, mapping_path: Path | None) -> dict:
         errors.append(f'DEVCTL classes in QA APK: {devctl_classes}')
     if not any(c == 'Lcom/music/bitchord/qa/QaCaptureReceiver;' for c in classes):
         errors.append('QaCaptureReceiver class missing from QA DEX')
+    if not any(c == 'Lcom/music/bitchord/qa/LoveCardQa;' for c in classes):
+        errors.append('LoveCardQa class missing from QA DEX')
     if contains(manifest, 'devctl'):
         errors.append('DEVCTL component/authority in QA APK manifest')
     for needle, why in [
@@ -74,6 +77,7 @@ def check(apk_path: Path, mapping_path: Path | None) -> dict:
         ('com.music.bitchord.qa.ARM_CAPTURE', 'ARM_CAPTURE action'),
         ('com.music.bitchord.qa.PAIR_ONKISS', 'PAIR_ONKISS action'),
         ('com.music.bitchord.qa.LIST_LIBRARY', 'LIST_LIBRARY action'),
+        ('com.music.bitchord.qa.LOVE_CARD_RESTORE', 'LOVE_CARD_RESTORE action'),
     ]:
         if not contains(manifest, needle):
             errors.append(f'manifest missing {why}: {needle}')
@@ -83,6 +87,12 @@ def check(apk_path: Path, mapping_path: Path | None) -> dict:
         manifest.count(b'com.music.bitchord.qa.PAIR')
     if pair_bytes < 2:
         errors.append('manifest missing generic PAIR action: com.music.bitchord.qa.PAIR')
+    # LOVE_CARD is a prefix of LOVE_CARD_RESTORE, so require >= 2 declarations
+    # (the plain LOVE_CARD entry plus the prefix inside LOVE_CARD_RESTORE).
+    love_card_bytes = manifest.count('com.music.bitchord.qa.LOVE_CARD'.encode('utf-16le')) + \
+        manifest.count(b'com.music.bitchord.qa.LOVE_CARD')
+    if love_card_bytes < 2:
+        errors.append('manifest missing LOVE_CARD action: com.music.bitchord.qa.LOVE_CARD')
     if mapping_path is not None:
         if 'com.music.bitchord.devctl.' in mapping_path.read_text(errors='replace'):
             errors.append('DEVCTL was obfuscated into the QA R8 mapping')
