@@ -932,8 +932,18 @@ class TrackAnalyzer(
                 anyPlanned = true
                 stemTelemetry(outId, inId, id, 0.0, "window", 0, "covered")
             }
-            // Warm the likely exit and first incoming cue before filling either deck's remaining span.
-            deckWindows += (if (outgoing) windows.reversed() else windows).map { (start, end) ->
+            // Warm the likely exit and first incoming cue before filling either
+            // deck's remaining span: order each deck's tiles by proximity to its
+            // analysed anchor (mix-out outgoing, mix-in incoming) instead of a
+            // blind reverse. Same window set — order only, stems unaffected.
+            val anchorSec = if (outgoing) {
+                analysis.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
+                    ?: analysis.outroStartTime.takeIf { it.isFinite() && it > 0.0 }
+                    ?: analysis.duration
+            } else {
+                analysis.mixInTime.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+            }
+            deckWindows += orderStemWindowsByAnchor(windows, anchorSec).map { (start, end) ->
                 PendingStemWindow(id, start, end, { loopAssetVersion(id, source.uri) }) {
                     StemWindowPlanner.sliceLoopRegion(
                         loopRegion(id, source.uri, source.durationSeconds, start, end, sampleRate),

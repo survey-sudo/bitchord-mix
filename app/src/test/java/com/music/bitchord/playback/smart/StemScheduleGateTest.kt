@@ -117,6 +117,23 @@ class StemScheduleGateTest {
     }
 
     @Test
+    fun prefetchTilesOrderByProximityToLikelyAnchor() {
+        // Generic tiles for a 183 s outgoing track; the analysed mix-out anchor
+        // (~137.7 s in the cold trace) must warm its containing tile first.
+        val tiles = listOf(100.0 to 148.0, 124.5 to 172.5, 131.0 to 179.0)
+        val ordered = orderStemWindowsByAnchor(tiles, anchorSec = 137.7)
+        assertEquals(124.5 to 172.5, ordered.first())
+        // Same set, only reordered.
+        assertEquals(tiles.toSet(), ordered.toSet())
+        // Containing window wins over merely-near ones; unusable anchors keep order.
+        assertEquals(tiles, orderStemWindowsByAnchor(tiles, anchorSec = 0.0))
+        assertEquals(tiles, orderStemWindowsByAnchor(tiles, anchorSec = Double.NaN))
+        // Incoming anchor at the head keeps ascending order.
+        val incoming = listOf(0.0 to 48.0, 24.0 to 72.0)
+        assertEquals(incoming, orderStemWindowsByAnchor(incoming, anchorSec = 8.347))
+    }
+
+    @Test
     fun timingTrackerLearnsFromCompletedWindowsOnly() {
         val tracker = StemTimingTracker()
         assertNull(tracker.estimateMs(48.0))
