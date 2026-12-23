@@ -92,9 +92,9 @@ class StemScheduleGateTest {
             )
             exit(s)
             assertEquals(
+                "prefetch must resume after exit",
                 StemGateDecision.RUN,
                 s.decide(StemPurpose.PREFETCH, waiting, null, null),
-                "prefetch must resume after exit",
             )
         }
         scenario { it.onHandover(pair, generation = 5L) } // normal handover
