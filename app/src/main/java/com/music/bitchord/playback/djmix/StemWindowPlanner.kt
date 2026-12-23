@@ -776,11 +776,19 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
         val freshStemDefer = planV1?.let { host.freshStemDeferReason(it, host.positionSec()) }
         val freshStemDeferred = freshStemDefer != null
         if (freshStemDeferred && (needSepOut || needSepIn)) {
-            host.telemetryEvent("mix.stems.deferred", mapOf(
+            val deferredFields = mapOf(
                 "generation" to gen, "planId" to planV1?.planId, "recipeId" to planV1?.recipeId,
                 "outId" to request.outTrack.id, "inId" to request.inTrack.id,
                 "reason" to freshStemDefer,
-            ))
+            )
+            host.telemetryEvent("mix.stems.deferred", if (freshStemDefer == StemBudgetGate.STEM_MEMORY_BUDGET_REASON) {
+                deferredFields + mapOf(
+                    "peakIncrementBytes" to StemBudgetGate.SCNET_CPU_PEAK_INCREMENT_BYTES,
+                    "budgetBytes" to StemBudgetGate.MAX_FRESH_STEM_PEAK_INCREMENT_BYTES,
+                )
+            } else {
+                deferredFields
+            })
         }
         // A stem move cannot wait on live separation: its exact stems come from the queue lane or the plan
         // was not executable to begin with. Anything else may still compute when the device can; fresh

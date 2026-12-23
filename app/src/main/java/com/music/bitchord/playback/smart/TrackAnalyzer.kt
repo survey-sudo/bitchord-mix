@@ -754,6 +754,10 @@ class TrackAnalyzer(
     /**
      * Craft 7 fresh-stem budget for the pair's outgoing track: NOMINAL thermal, battery > 20%,
      * and >= 45 s lead to the estimated transition start. Cached windows never consult this.
+     * The default peak in [StemBudgetGate.deferReason] is CPU SCNet's measured ~1.34 GB
+     * chunk increment, which exceeds the stem memory budget, so fresh work defers with
+     * `stem_memory_budget` (telemetry detail `budget_stem_memory_budget`) before any
+     * decode or session opens.
      */
     private fun freshStemDeferReason(outId: String): String? {
         val out = results[outId]
