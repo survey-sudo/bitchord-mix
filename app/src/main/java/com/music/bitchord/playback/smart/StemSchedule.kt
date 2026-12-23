@@ -136,6 +136,41 @@ internal fun leadTimeForPurpose(
 }
 
 /**
+ * Real target lead on the caller's timeline: transition start (the target's
+ * [com.music.bitchord.playback.engine.EngineStemTarget.exitMs] — frozen exit same-plan,
+ * hint exit for a full upgrade) minus live position, or null when either is
+ * unknown. This is the quantity [com.music.bitchord.playback.djmix.StemBudgetGate.leadTimeMs]
+ * judges (`frozenExitMs − positionMs`), NOT the commit deadline, which sits
+ * one commit lead (plus the 15 s full-upgrade margin) earlier and remains the
+ * measured-estimate/expiry cutoff only.
+ */
+internal fun targetLeadMs(transitionStartMs: Long?, positionMs: Long?): Long? =
+    if (transitionStartMs == null || positionMs == null || positionMs < 0L) null else transitionStartMs - positionMs
+
+/**
+ * Lead judged at the fresh-separation boundary (review-2 N2 remainder): the
+ * point after every wait — admission poll, stem lane, shared permit, decode —
+ * and after the cache miss, immediately before the first separation call.
+ * A cold target (unmeasured rate) is rejudged there against its real
+ * transition-start timing, not the analysis exit admission saw earlier; when
+ * real timing is unavailable the analysis-exit lead is rejudged instead. A
+ * measured-rate target keeps the deadline estimate (no lead), prefetch keeps
+ * its analysis lead, and mid-window polls never consult this — admitted work
+ * is not lead-killed as playback advances.
+ */
+internal fun boundaryLeadMs(
+    purpose: StemPurpose,
+    transitionStartMs: Long?,
+    positionMs: Long?,
+    analysisLeadMs: Long?,
+    rateMeasured: Boolean,
+): Long? = when {
+    purpose == StemPurpose.PREFETCH -> analysisLeadMs
+    rateMeasured -> Long.MAX_VALUE
+    else -> targetLeadMs(transitionStartMs, positionMs) ?: analysisLeadMs
+}
+
+/**
  * Purpose/cutoff state for both lanes plus the measured estimators. Thread-safe;
  * all decisions are pure functions of the supplied clocks so unit tests can
  * simulate elapsed/remaining time without sleeping.

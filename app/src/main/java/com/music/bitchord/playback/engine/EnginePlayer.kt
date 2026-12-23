@@ -1440,7 +1440,7 @@ internal class EnginePlayer(
         // The token keys every later gate decision to THIS attempt.
         val stemToken = analyzer.onStemTargetIssued(a.id, b.id, gen)
         log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs} samePlan=${hint.samePlan} " +
-            "decks=${hint.requiredStemDecks.joinToString(",")} purpose=target cutoffMs=$cutoff")
+            "decks=${hint.requiredStemDecks.joinToString(",")} purpose=target cutoffMs=$cutoff transitionStartMs=${hint.exitMs}")
         scope.launch {
             try {
                 var scheduleRefused = false
@@ -1452,7 +1452,10 @@ internal class EnginePlayer(
                     } else hint.estimatedWindows(a.seconds, b.seconds)
                     val prepOutcome = analyzer.prepareEngineStems(
                         a, b, outgoing, incoming, { !expired() },
-                        cutoffMs = cutoff, token = stemToken, frozenPlan = frozen != null,
+                        // Deadline (commit cutoff) governs expiry and measured estimates;
+                        // the exit is the transition start the 45 s cold lead rule judges.
+                        cutoffMs = cutoff, transitionStartMs = hint.exitMs,
+                        token = stemToken, frozenPlan = frozen != null,
                     )
                     if (prepOutcome == StemPrepOutcome.SCHEDULE_REFUSED) {
                         scheduleRefused = true

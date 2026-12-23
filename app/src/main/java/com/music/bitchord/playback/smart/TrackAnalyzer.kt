@@ -796,6 +796,7 @@ class TrackAnalyzer(
         a: Tape, b: Tape, outBounds: Pair<Double, Double>?, inBounds: Pair<Double, Double>?,
         stillWanted: () -> Boolean,
         cutoffMs: Long? = null,
+        transitionStartMs: Long? = null,
         token: StemToken? = null,
         frozenPlan: Boolean = false,
     ): StemPrepOutcome {
@@ -810,12 +811,13 @@ class TrackAnalyzer(
             // which cutoff — execution outcomes carry the same detail keys.
             windows.forEach { w ->
                 stemTelemetry(a.id, b.id, w.trackId, w.start, "schedule", 0, "target_wanted",
-                    detail = "purpose=target cutoffMs=$cutoffMs windowSec=${w.end - w.start} " +
+                    detail = "purpose=target cutoffMs=$cutoffMs transitionStartMs=$transitionStartMs windowSec=${w.end - w.start} " +
                         "qaScnetGuardOff=${com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff()}")
             }
             val outcome = runStemWindows(a.id, b.id, 48_000, windows,
                 stemMemoryGeneration.get(), fourStemWanted(background = true), stillWanted, live = true,
-                purpose = StemPurpose.TARGET, cutoffMs = cutoffMs, token = token, frozenPlan = frozenPlan,
+                purpose = StemPurpose.TARGET, cutoffMs = cutoffMs, transitionStartMs = transitionStartMs,
+                token = token, frozenPlan = frozenPlan,
                 positionMs = { if (playbackTrackId() == a.id && playbackActive()) playbackPositionMs() else null })
             return when {
                 outcome.scheduleRefused -> StemPrepOutcome.SCHEDULE_REFUSED
@@ -830,28 +832,44 @@ class TrackAnalyzer(
     /** Current/next queue entry, independent of the live pair preparation deadline. */
     /**
      * Craft 7 fresh-stem budget for the pair's outgoing track: NOMINAL thermal, battery > 20%,
-     * and — for prefetch admission only — >= 45 s lead to the estimated transition start.
-     * The lead rule never kills an already-admitted target mid-window (its cutoff and
+     * and >= 45 s lead to the transition start (prefetch: the analysis exit; a cold
+     * target at admission and again at the fresh-separation boundary: the real
+     * transition start when known — never the commit deadline). The lead rule
+     * never kills an already-admitted target mid-window (its cutoff deadline and
      * measured estimate govern it). Cached windows never consult this.
      * The default peak in [StemBudgetGate.deferReason] is CPU SCNet's measured ~1.34 GB
      * chunk increment, which exceeds the stem memory budget, so fresh work defers with
      * `stem_memory_budget` (telemetry detail `budget_stem_memory_budget`) before any
      * decode or session opens.
      */
+    private fun analysisExitMs(outId: String): Long? {
+        val out = results[outId] ?: return null
+        val exitSec = out.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
+            ?: out.outroStartTime.takeIf { it.isFinite() && it > 0.0 }
+        return exitSec?.let { (it * 1000.0).roundToLong() }
+    }
+
     private fun freshStemDeferReason(
         outId: String,
         purpose: StemPurpose = StemPurpose.PREFETCH,
         admission: Boolean = true,
+        transitionStartMs: Long? = null,
+        positionMs: () -> Long? = { null },
     ): String? {
-        val out = results[outId]
-        val exitMs = out?.let { analysis ->
-            val exitSec = analysis.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
-                ?: analysis.outroStartTime.takeIf { it.isFinite() && it > 0.0 }
-            exitSec?.let { (it * 1000.0).roundToLong() }
-        }
+        val analysisLeadMs = StemBudgetGate.leadTimeMs(
+            playbackTrackId(), outId, playbackPositionMs(), analysisExitMs(outId),
+        )
+        // Cold-target admission judges the real transition start when the target
+        // supplied one: the analysis exit can be stale in both directions (a
+        // stale-early exit would veto a target that really has >= 45 s). Real
+        // timing unavailable (no transition start, position supplier null while
+        // paused/inactive) keeps the analysis lead — the existing fallback.
+        val effectiveLeadMs = if (purpose == StemPurpose.TARGET && admission) {
+            targetLeadMs(transitionStartMs, positionMs()) ?: analysisLeadMs
+        } else analysisLeadMs
         val leadMs = leadTimeForPurpose(
             purpose,
-            StemBudgetGate.leadTimeMs(playbackTrackId(), outId, playbackPositionMs(), exitMs),
+            effectiveLeadMs,
             rateMeasured = stemSchedule.timings.estimateMs(1.0) != null,
             admission = admission,
         )
@@ -861,6 +879,35 @@ class TrackAnalyzer(
             leadMs,
             // QA-only override (see DevOverrides.qaScnetGuardOff): lets a test
             // build run fresh SCNet past the memory budget. Logged at admission.
+            acceleratorCertified = com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff(),
+        )
+    }
+
+    /**
+     * Fresh-separation boundary recheck (review-2 N2 remainder): same budget
+     * guard as admission, but a cold target's lead is judged on its real
+     * transition-start timing ([boundaryLeadMs]) at the moment separation is
+     * about to start — after the admission wait, the stem lane, the shared
+     * permit and decode. Prefetch keeps the analysis lead; cached windows
+     * never reach here. Never called from the mid-window abort poll.
+     */
+    private fun freshSeparationDeferReason(
+        outId: String,
+        purpose: StemPurpose,
+        transitionStartMs: Long?,
+        positionMs: () -> Long?,
+    ): String? {
+        val leadMs = boundaryLeadMs(
+            purpose,
+            transitionStartMs,
+            positionMs(),
+            StemBudgetGate.leadTimeMs(playbackTrackId(), outId, playbackPositionMs(), analysisExitMs(outId)),
+            rateMeasured = stemSchedule.timings.estimateMs(1.0) != null,
+        )
+        return StemBudgetGate.deferReason(
+            StemBudgetGate.thermalStatus(context),
+            StemBudgetGate.batteryPercent(context),
+            leadMs,
             acceleratorCertified = com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff(),
         )
     }
@@ -1015,6 +1062,7 @@ class TrackAnalyzer(
         outId: String, inId: String, sampleRate: Int, pending: List<PendingStemWindow>,
         memoryGeneration: Long, requireFourStems: Boolean, stillWanted: (() -> Boolean)?, live: Boolean = false,
         purpose: StemPurpose = StemPurpose.PREFETCH, cutoffMs: Long? = null,
+        transitionStartMs: Long? = null,
         token: StemToken? = null,
         frozenPlan: Boolean = false,
         positionMs: () -> Long? = { null },
@@ -1023,8 +1071,10 @@ class TrackAnalyzer(
         // the live lane always passes the EnginePlayer-issued token.
         val gateToken = token ?: stemSchedule.beginPrefetch(outId to inId)
         val scheduleStopped = AtomicBoolean(false)
-        // Remaining time before this job's cutoff, in the caller's timeline;
-        // null when unknown (estimate then never refuses).
+        // Remaining time before this job's cutoff DEADLINE, in the caller's
+        // timeline; null when unknown (estimate then never refuses). The 45 s
+        // lead rule judges transitionStartMs instead — see freshStemDeferReason
+        // and freshSeparationDeferReason; this estimate endpoint is unchanged.
         fun remainingMs(): Long? {
             val cutoff = cutoffMs ?: return null
             val pos = positionMs() ?: return null
@@ -1081,7 +1131,9 @@ class TrackAnalyzer(
                 scheduleStopped.set(true)
                 return StemRunOutcome(ready = false, scheduleRefused = true)
             }
-            val deferReason = freshStemDeferReason(outId, purpose)
+            val deferReason = freshStemDeferReason(
+                outId, purpose, transitionStartMs = transitionStartMs, positionMs = positionMs,
+            )
             if (deferReason != null) {
                 stemTelemetry(outId, inId, id, start, "window", 0, "deferred", detail = "budget_$deferReason")
                 return StemRunOutcome(ready = false, scheduleRefused = false)
@@ -1089,6 +1141,7 @@ class TrackAnalyzer(
             val thermalInterrupted = AtomicBoolean(false)
             val yielded = AtomicBoolean(false)
             val windowReady = AtomicBoolean(false)
+            val boundaryDeferred = AtomicBoolean(false)
             do {
                 thermalInterrupted.set(false)
                 yielded.set(false)
@@ -1196,14 +1249,32 @@ class TrackAnalyzer(
                                         requireFourStems = wantFourForWindow && stemSeparator.fourStemAllowed(),
                                     ).separate(pcm.left, pcm.right, sampleRate, pcm.start)
                                 } },
-                                separate = { pcm -> separateTwoStage(id, pcm.left, pcm.right, sampleRate, pcm.start, abort,
-                                    background = true,
-                                    cacheTrackId = pcm.assetVersion?.let { stemAssetKey(id, it) } ?: id,
-                                    onStage = { stage, ms, status ->
-                                        stemTelemetry(outId, inId, id, window.first, stage, ms, status,
-                                            detail = abortCause.get())
-                                    },
-                                ) },
+                                separate = { pcm ->
+                                    // Fresh-separation boundary: every wait is over (admission
+                                    // poll, stem lane, shared permit, decode) and the cache just
+                                    // missed, so a cold target gets its last lead check here,
+                                    // on real transition-start timing (never the commit
+                                    // deadline), before any separation burns cores. Once
+                                    // inside separateTwoStage the mid-window abort poll
+                                    // (admission=false) governs and the lead rule never fires.
+                                    val boundaryDefer = if (purpose == StemPurpose.TARGET) {
+                                        freshSeparationDeferReason(outId, purpose, transitionStartMs, positionMs)
+                                    } else null
+                                    if (boundaryDefer != null) {
+                                        boundaryDeferred.set(true)
+                                        abortCause.compareAndSet(null, "budget_$boundaryDefer")
+                                        stemTelemetry(outId, inId, id, window.first, "window", 0, "deferred",
+                                            detail = "budget_$boundaryDefer boundary=fresh_separation purpose=target")
+                                        null
+                                    } else separateTwoStage(id, pcm.left, pcm.right, sampleRate, pcm.start, abort,
+                                        background = true,
+                                        cacheTrackId = pcm.assetVersion?.let { stemAssetKey(id, it) } ?: id,
+                                        onStage = { stage, ms, status ->
+                                            stemTelemetry(outId, inId, id, window.first, stage, ms, status,
+                                                detail = abortCause.get())
+                                        },
+                                    )
+                                },
                                 onResult = { start, status, stems ->
                                     // Stage A remains usable and notifies the live pair, but it cannot
                                     // permanently complete prefetch while Stage B is still available.
@@ -1240,6 +1311,12 @@ class TrackAnalyzer(
                 }
                 currentCoroutineContext().ensureActive()
                 if (memoryGeneration != stemMemoryGeneration.get() || !stemsEnabled()) {
+                    return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
+                }
+                // Boundary budget defer: same outcome as the loop-top budget
+                // defer (not a schedule refusal); stopping here avoids queuing
+                // later windows behind a lead that has already collapsed.
+                if (boundaryDeferred.get()) {
                     return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
                 }
             } while (thermalInterrupted.get() || yielded.get())

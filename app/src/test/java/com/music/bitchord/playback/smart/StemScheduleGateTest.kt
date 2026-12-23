@@ -1,6 +1,15 @@
 package com.music.bitchord.playback.smart
 
+import com.music.bitchord.djmix.core.contracts.CandidateEvidence
+import com.music.bitchord.djmix.core.contracts.CandidateScoreSummary
+import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
+import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.StemKind
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.playback.djmix.StemBudgetGate
+import com.music.bitchord.playback.engine.EngineStemTarget
 import com.music.bitchord.playback.loopmix.LoopRegion
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -490,5 +499,376 @@ class StemScheduleGateTest {
         tracker.record(audioSeconds = 48.0, elapsedMs = 0L)
         assertEquals(55_200L, tracker.estimateMs(48.0))
         assertTrue(tracker.estimateMs(-1.0) == null)
+    }
+
+    // ---- N2 exit-endpoint correction: the 45 s cold lead judges the transition
+    // start (EngineStemTarget.exitMs), never the commit deadline. The helpers
+    // below mirror TrackAnalyzer's production compositions exactly:
+    // admission = leadTimeForPurpose(TARGET, targetLead ?: analysisLead,
+    //   rateMeasured, admission = true); boundary = boundaryLeadMs(TARGET,
+    //   transitionStartMs, position, analysisLead, rateMeasured); both then
+    // pass through StemBudgetGate.deferReason. Endpoint VALUES come from real
+    // EngineStemTarget objects built the way EnginePlayer builds them.
+
+    private fun boundaryDefer(
+        schedule: StemSchedule,
+        transitionStartMs: Long?,
+        positionMs: Long?,
+        analysisLeadMs: Long?,
+    ): String? = StemBudgetGate.deferReason(
+        thermalStatus = StemBudgetGate.NOMINAL_THERMAL_STATUS,
+        batteryPercent = 100,
+        leadTimeMs = boundaryLeadMs(
+            StemPurpose.TARGET, transitionStartMs, positionMs, analysisLeadMs,
+            rateMeasured = schedule.timings.estimateMs(1.0) != null,
+        ),
+        peakIncrementBytes = 0L,
+    )
+
+    private fun admissionDefer(
+        schedule: StemSchedule,
+        transitionStartMs: Long?,
+        positionMs: Long?,
+        analysisLeadMs: Long?,
+    ): String? {
+        val effectiveLeadMs = targetLeadMs(transitionStartMs, positionMs) ?: analysisLeadMs
+        return StemBudgetGate.deferReason(
+            thermalStatus = StemBudgetGate.NOMINAL_THERMAL_STATUS,
+            batteryPercent = 100,
+            leadTimeMs = leadTimeForPurpose(
+                StemPurpose.TARGET, effectiveLeadMs,
+                rateMeasured = schedule.timings.estimateMs(1.0) != null,
+                admission = true,
+            ),
+            peakIncrementBytes = 0L,
+        )
+    }
+
+    private fun stemLeadPlan(
+        frozenExitMs: Long = 200_000L,
+        barDurationMs: Long = 2_000L,
+        requiredStems: Set<DeckStemRequirement> = emptySet(),
+        evidence: CandidateEvidence? = null,
+    ) = TransitionPlanV1(
+        planId = "plan-exit", generation = 5L, outTrackId = "out", inTrackId = "in",
+        djLevel = DjLevel.CLUB, geometry = TransitionGeometry.STRAIGHT,
+        frozenExitMs = frozenExitMs, frozenEntryMs = 8_000L, swapDownbeatMs = 0L,
+        overlapDurationMs = 16_000L, barDurationMs = barDurationMs,
+        recipeId = "recipe-exit", recipeName = "Mix", requiredStems = requiredStems, candidateEvidence = evidence,
+    )
+
+    private fun samePlanExitTarget(): EngineStemTarget {
+        val required = setOf(
+            DeckStemRequirement(DeckTarget.OUT, StemKind.VOCALS),
+            DeckStemRequirement(DeckTarget.IN, StemKind.DRUMS),
+        )
+        return requireNotNull(EngineStemTarget.from(stemLeadPlan(requiredStems = required), dryVariant = true))
+    }
+
+    private fun fullUpgradeExitTarget(): EngineStemTarget {
+        val hint = CandidateScoreSummary(
+            recipeId = "recipe-exit", recipeName = "Mix", score = 1.0,
+            exitMs = 200_000L, entryMs = 8_000L, overlapMs = 16_000L,
+            needsStems = true, stemsReady = false,
+            requiredStemDecks = setOf(DeckTarget.OUT, DeckTarget.IN),
+        )
+        val dry = stemLeadPlan(evidence = CandidateEvidence(assumed = listOf(hint)))
+        return requireNotNull(EngineStemTarget.from(dry, dryVariant = false))
+    }
+
+    /**
+     * Same-plan production values (120 BPM): exit 200 s, deadline 192 s
+     * (commit lead 8 s). At position 150 s the exit lead is 50 s (admit) but
+     * the deadline lead is 42 s (the earlier patch refused). Both cold
+     * admission and the fresh-separation boundary must admit on the exit.
+     */
+    @Test
+    fun samePlanExitLeadAdmitsAt50sToExitBelow45sToDeadline() {
+        val target = samePlanExitTarget()
+        assertTrue(target.samePlan)
+        assertEquals(200_000L, target.exitMs)
+        assertEquals(192_000L, target.deadlineMs())
+        val s = StemSchedule()
+        target(s)
+        val positionMs = 150_000L
+        val analysisLeadMs = 260_000L - positionMs
+        assertEquals(50_000L, targetLeadMs(target.exitMs, positionMs))
+        assertEquals(42_000L, targetLeadMs(target.deadlineMs(), positionMs))
+        assertNull(admissionDefer(s, target.exitMs, positionMs, analysisLeadMs))
+        assertNull(boundaryDefer(s, transitionStartMs = target.exitMs, positionMs = positionMs, analysisLeadMs = analysisLeadMs))
+        // The deadline endpoint would refuse — the split is what admits.
+        assertEquals("lead", boundaryDefer(s, transitionStartMs = target.deadlineMs(), positionMs = positionMs, analysisLeadMs = analysisLeadMs))
+    }
+
+    /**
+     * Full-upgrade production values (120 BPM): exit 200 s, deadline 177 s
+     * (commit lead 8 s + 15 s safety margin). At position 150 s: exit lead
+     * 50 s admits; deadline lead 27 s would refuse.
+     */
+    @Test
+    fun fullUpgradeExitLeadAdmitsAt50sToExitBelow45sToDeadline() {
+        val target = fullUpgradeExitTarget()
+        assertTrue(!target.samePlan)
+        assertEquals(200_000L, target.exitMs)
+        assertEquals(177_000L, target.deadlineMs())
+        val s = StemSchedule()
+        target(s)
+        val positionMs = 150_000L
+        val analysisLeadMs = 260_000L - positionMs
+        assertEquals(50_000L, targetLeadMs(target.exitMs, positionMs))
+        assertEquals(27_000L, targetLeadMs(target.deadlineMs(), positionMs))
+        assertNull(admissionDefer(s, target.exitMs, positionMs, analysisLeadMs))
+        assertNull(boundaryDefer(s, transitionStartMs = target.exitMs, positionMs = positionMs, analysisLeadMs = analysisLeadMs))
+        assertEquals("lead", boundaryDefer(s, transitionStartMs = target.deadlineMs(), positionMs = positionMs, analysisLeadMs = analysisLeadMs))
+    }
+
+    /** Inclusive 45 s boundary on the exit: 45 000 admits, 44 999 refuses. */
+    @Test
+    fun exact45sLeadToExitPassesAnd44_999Refuses() {
+        assertEquals(45_000L, StemBudgetGate.MIN_LEAD_TIME_MS)
+        val target = samePlanExitTarget()
+        val s = StemSchedule()
+        target(s)
+        val analysisLeadMs = 999_000L
+        assertNull(admissionDefer(s, target.exitMs, target.exitMs - 45_000L, analysisLeadMs))
+        assertNull(boundaryDefer(s, transitionStartMs = target.exitMs, positionMs = target.exitMs - 45_000L, analysisLeadMs = analysisLeadMs))
+        assertEquals("lead", admissionDefer(s, target.exitMs, target.exitMs - 44_999L, analysisLeadMs))
+        assertEquals("lead", boundaryDefer(s, transitionStartMs = target.exitMs, positionMs = target.exitMs - 44_999L, analysisLeadMs = analysisLeadMs))
+    }
+
+    /**
+     * Stale-early analysis veto removed at admission: the analysis exit
+     * (100 s) is earlier than the real transition start (200 s), so at
+     * position 150 s the analysis lead alone would veto ("lead"), but the
+     * real exit lead is 50 s. Unknown real timing keeps the analysis veto.
+     */
+    @Test
+    fun staleEarlyAnalysisExitDoesNotVetoColdAdmission() {
+        val s = StemSchedule()
+        target(s)
+        val positionMs = 150_000L
+        val staleAnalysisLeadMs = 100_000L - positionMs
+        assertEquals(
+            "lead",
+            StemBudgetGate.deferReason(
+                StemBudgetGate.NOMINAL_THERMAL_STATUS, 100, staleAnalysisLeadMs, peakIncrementBytes = 0L,
+            ),
+        )
+        assertNull(admissionDefer(s, transitionStartMs = 200_000L, positionMs = positionMs, analysisLeadMs = staleAnalysisLeadMs))
+        // Retained unknown fallback: no transition start / no position supplier
+        // value (paused) rejudges the analysis lead unchanged.
+        assertEquals("lead", admissionDefer(s, transitionStartMs = null, positionMs = positionMs, analysisLeadMs = staleAnalysisLeadMs))
+        assertEquals("lead", admissionDefer(s, transitionStartMs = 200_000L, positionMs = null, staleAnalysisLeadMs))
+        assertNull(admissionDefer(s, transitionStartMs = null, positionMs = positionMs, analysisLeadMs = 50_000L))
+    }
+
+    /**
+     * Boundary on real exit timing: stale-late analysis (200 s) passes while
+     * the real exit (100 s) has 40 s at position 60 s — boundary refuses;
+     * unavailable real timing falls back to the analysis lead.
+     */
+    @Test
+    fun coldTargetBoundaryUsesRealExitNotStaleAnalysisExit() {
+        val s = StemSchedule()
+        target(s)
+        val positionMs = 60_000L
+        val analysisLeadMs = 200_000L - positionMs
+        assertEquals(40_000L, targetLeadMs(transitionStartMs = 100_000L, positionMs = positionMs))
+        assertEquals(
+            40_000L,
+            boundaryLeadMs(StemPurpose.TARGET, transitionStartMs = 100_000L, positionMs = positionMs, analysisLeadMs = analysisLeadMs, rateMeasured = false),
+        )
+        assertNull(
+            StemBudgetGate.deferReason(
+                StemBudgetGate.NOMINAL_THERMAL_STATUS, 100, analysisLeadMs, peakIncrementBytes = 0L,
+            ),
+        )
+        assertEquals("lead", boundaryDefer(s, transitionStartMs = 100_000L, positionMs = positionMs, analysisLeadMs = analysisLeadMs))
+        assertNull(targetLeadMs(transitionStartMs = null, positionMs = positionMs))
+        assertEquals(
+            analysisLeadMs,
+            boundaryLeadMs(StemPurpose.TARGET, transitionStartMs = null, positionMs = positionMs, analysisLeadMs = analysisLeadMs, rateMeasured = false),
+        )
+        assertEquals(
+            analysisLeadMs,
+            boundaryLeadMs(StemPurpose.TARGET, transitionStartMs = 100_000L, positionMs = null, analysisLeadMs = analysisLeadMs, rateMeasured = false),
+        )
+        assertNull(boundaryDefer(s, transitionStartMs = null, positionMs = positionMs, analysisLeadMs = analysisLeadMs))
+    }
+
+    /**
+     * Time lost waiting: admission passes at 50 s to the exit, the lane/permit
+     * wait advances playback to 10 s, and the first separation must not start.
+     */
+    @Test
+    fun timeLostWaitingRefusesBeforeFirstSeparation() {
+        fun region(start: Double) = LoopRegion(FloatArray(10), FloatArray(10), start)
+        fun fakeStems(start: Double) = StemSet(10, 10, start, emptyMap(), emptyMap(), 4, .9f)
+        val s = StemSchedule()
+        val token = target(s)
+        val transitionStartMs = 100_000L
+        var positionMs = 50_000L
+        assertNull(admissionDefer(s, transitionStartMs, positionMs, 200_000L - positionMs))
+        assertNull(boundaryDefer(s, transitionStartMs, positionMs, 200_000L - positionMs))
+        positionMs = 90_000L
+        var separationEntered = false
+        val results = mutableListOf<String>()
+        prefetchStemWindows(
+            windows = listOf(137.7 to 162.7),
+            enabled = { true },
+            shouldAbort = {
+                s.abortCause(StemPurpose.TARGET, token, listOf(25.0), 0L, null, frozenPlan = false) != null
+            },
+            decode = { a, _ -> region(a) },
+            cached = { null },
+            separate = { pcm ->
+                if (boundaryDefer(s, transitionStartMs, positionMs, 200_000L - positionMs) != null) null
+                else {
+                    separationEntered = true
+                    fakeStems(pcm.start)
+                }
+            },
+            onResult = { _, status, _ -> results.add(status) },
+        )
+        assertEquals(listOf("absent"), results)
+        assertTrue(!separationEntered)
+    }
+
+    /**
+     * Admitted work continuing: once separation starts, the exit lead
+     * collapsing mid-window must not stop it (abort poll admission=false).
+     */
+    @Test
+    fun admittedTargetContinuesWhenExitLeadShortensMidWindow() {
+        fun region(start: Double) = LoopRegion(FloatArray(10), FloatArray(10), start)
+        fun fakeStems(start: Double) = StemSet(10, 10, start, emptyMap(), emptyMap(), 4, .9f)
+        val s = StemSchedule()
+        val token = target(s)
+        val transitionStartMs = 100_000L
+        var positionMs = 50_000L
+        assertNull(boundaryDefer(s, transitionStartMs, positionMs, 200_000L - positionMs))
+        var abortedMidWindow = false
+        val abortNow = {
+            s.abortCause(StemPurpose.TARGET, token, listOf(25.0), 0L, null, frozenPlan = false) != null
+        }
+        val results = mutableListOf<String>()
+        prefetchStemWindows(
+            windows = listOf(137.7 to 162.7),
+            enabled = { true },
+            shouldAbort = abortNow,
+            decode = { a, _ -> region(a) },
+            cached = { null },
+            separate = { pcm ->
+                var stopped = false
+                while (positionMs < 95_000L && !stopped) {
+                    positionMs += 5_000L
+                    stopped = abortNow()
+                }
+                abortedMidWindow = stopped
+                if (stopped) null else fakeStems(pcm.start)
+            },
+            onResult = { _, status, _ -> results.add(status) },
+        )
+        assertEquals(listOf("computed"), results)
+        assertTrue(!abortedMidWindow)
+        assertEquals(5_000L, targetLeadMs(transitionStartMs, positionMs))
+        assertEquals("lead", boundaryDefer(s, transitionStartMs, positionMs, 200_000L - positionMs))
+    }
+
+    /**
+     * Cancellation unchanged: closing the attempt mid-window makes the abort
+     * poll fire (STOP_PAIR_CLOSED); the window yields no stems.
+     */
+    @Test
+    fun cancelledAttemptStopsWindowMidSeparation() {
+        fun region(start: Double) = LoopRegion(FloatArray(10), FloatArray(10), start)
+        fun fakeStems(start: Double) = StemSet(10, 10, start, emptyMap(), emptyMap(), 4, .9f)
+        val s = StemSchedule()
+        val token = target(s)
+        val transitionStartMs = 100_000L
+        val positionMs = 50_000L
+        assertNull(boundaryDefer(s, transitionStartMs, positionMs, 200_000L - positionMs))
+        val abortNow = {
+            s.abortCause(StemPurpose.TARGET, token, listOf(25.0), 0L, null, frozenPlan = false) != null
+        }
+        var stoppedByAbort = false
+        val results = mutableListOf<String>()
+        prefetchStemWindows(
+            windows = listOf(137.7 to 162.7),
+            enabled = { true },
+            shouldAbort = abortNow,
+            decode = { a, _ -> region(a) },
+            cached = { null },
+            separate = { pcm ->
+                // Cancellation lands after entry: attempt closed, abort poll fires.
+                s.onAttemptClosed(token)
+                stoppedByAbort = abortNow()
+                if (stoppedByAbort) null else fakeStems(pcm.start)
+            },
+            onResult = { _, status, _ -> results.add(status) },
+        )
+        assertTrue(stoppedByAbort)
+        assertEquals(listOf("absent"), results)
+        assertTrue(!s.isCurrentAttempt(StemPurpose.TARGET, token))
+    }
+
+    /**
+     * Measured rate: cold lead off at admission and boundary; the estimate
+     * still refuses against remaining-to-DEADLINE (endpoint unchanged).
+     */
+    @Test
+    fun measuredRateSkipsColdExitLeadButDeadlineEstimateStillRefuses() {
+        val s = StemSchedule()
+        val token = target(s)
+        val target = samePlanExitTarget()
+        s.timings.record(audioSeconds = 48.0, elapsedMs = 62_700L)
+        assertEquals(
+            Long.MAX_VALUE,
+            boundaryLeadMs(StemPurpose.TARGET, transitionStartMs = 65_000L, positionMs = 60_000L, analysisLeadMs = 140_000L, rateMeasured = true),
+        )
+        assertNull(boundaryDefer(s, transitionStartMs = 65_000L, positionMs = 60_000L, analysisLeadMs = 140_000L))
+        assertNull(admissionDefer(s, transitionStartMs = 65_000L, positionMs = 60_000L, analysisLeadMs = 140_000L))
+        // Same 5 s to the deadline with a measured estimate that cannot fit.
+        val remainingToDeadlineMs = target.deadlineMs() - (target.deadlineMs() - 5_000L)
+        assertEquals(5_000L, remainingToDeadlineMs)
+        assertEquals(
+            StemGateDecision.STOP_ESTIMATED_LATE,
+            s.admission(StemPurpose.TARGET, token, listOf(28.0, 28.0), remainingMs = remainingToDeadlineMs, frozenPlan = false),
+        )
+    }
+
+    /** Cache and prefetch preserved: cached hits skip the boundary; prefetch keeps its analysis lead. */
+    @Test
+    fun cachedWindowBypassesColdBoundaryAndPrefetchKeepsAnalysisLead() {
+        fun region(start: Double) = LoopRegion(FloatArray(10), FloatArray(10), start)
+        fun fakeStems(start: Double) = StemSet(10, 10, start, emptyMap(), emptyMap(), 4, .9f)
+        val s = StemSchedule()
+        target(s)
+        assertEquals("lead", boundaryDefer(s, transitionStartMs = 65_000L, positionMs = 60_000L, analysisLeadMs = 140_000L))
+        var separationEntered = false
+        val results = mutableListOf<String>()
+        prefetchStemWindows(
+            windows = listOf(137.7 to 162.7),
+            enabled = { true },
+            shouldAbort = { false },
+            decode = { a, _ -> region(a) },
+            cached = { pcm -> fakeStems(pcm.start) },
+            separate = {
+                separationEntered = true
+                fakeStems(it.start)
+            },
+            onResult = { _, status, _ -> results.add(status) },
+        )
+        assertEquals(listOf("cached"), results)
+        assertTrue(!separationEntered)
+        // Prefetch: real target timing is ignored, analysis lead governs.
+        assertEquals(
+            1_000L,
+            boundaryLeadMs(StemPurpose.PREFETCH, transitionStartMs = 200_000L, positionMs = 150_000L, analysisLeadMs = 1_000L, rateMeasured = false),
+        )
+        assertEquals(
+            1_000L,
+            boundaryLeadMs(StemPurpose.PREFETCH, transitionStartMs = null, positionMs = null, analysisLeadMs = 1_000L, rateMeasured = true),
+        )
     }
 }

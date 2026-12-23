@@ -101,6 +101,29 @@ object PrepPriority {
         floors.remove(owner)
     }
 
+    /**
+     * Releases [owner]'s floor only while it is still held for [generation]. A stale publisher
+     * finishing generation N after generation N+1 has reserved must not drop the newer hold.
+     */
+    fun releaseFloor(owner: Any, generation: Long) {
+        floors.computeIfPresent(owner) { _, held -> if (held.generation == generation) null else held }
+    }
+
+    /**
+     * Reserves [generation] unless a newer generation is already held. For the late-running
+     * paths (CAS-failure restore, the floor collector) that can execute after a newer trigger
+     * has reserved: an unconditional [reserveFloor] there would resurrect the stale generation,
+     * and the newer generation's guarded [releaseFloor] would then miss the held entry and leak
+     * the floor until [FLOOR_RESERVATION_MAX_MS] expiry. Advancing to a newer generation is
+     * allowed; going backwards never is. A repeat for the held generation keeps its start time.
+     */
+    fun reserveFloorIfNotStale(owner: Any, generation: Long) {
+        floors.compute(owner) { _, held ->
+            if (held != null && generation <= held.generation) held
+            else Reservation(generation, System.nanoTime())
+        }
+    }
+
     /** True while any preparation holds an unexpired floor reservation. */
     fun floorPending(maxHoldMs: Long = FLOOR_RESERVATION_MAX_MS): Boolean {
         if (floors.isEmpty()) return false
