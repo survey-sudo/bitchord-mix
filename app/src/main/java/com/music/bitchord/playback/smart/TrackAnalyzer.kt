@@ -754,15 +754,15 @@ class TrackAnalyzer(
     private val stemSchedule = StemSchedule()
 
     /** EnginePlayer issued the exact target windows for this attempt (stem_target). */
-    fun onStemTargetIssued(outId: String, inId: String, generation: Long): StemToken =
+    internal fun onStemTargetIssued(outId: String, inId: String, generation: Long): StemToken =
         stemSchedule.onTargetIssued(outId to inId, generation)
 
     /** EnginePlayer computed the target bounds for [token] (per track). */
-    fun onStemTargetWindows(token: StemToken, windows: Map<String, Pair<Double, Double>>) =
+    internal fun onStemTargetWindows(token: StemToken, windows: Map<String, Pair<Double, Double>>) =
         stemSchedule.onTargetWindows(token, windows)
 
     /** This attempt missed/committed/started/handed over: closes only itself. */
-    fun onStemAttemptClosed(token: StemToken) = stemSchedule.onAttemptClosed(token)
+    internal fun onStemAttemptClosed(token: StemToken) = stemSchedule.onAttemptClosed(token)
 
     fun onStemAttemptClosed(outId: String, inId: String, generation: Long) =
         stemSchedule.onAttemptClosed(outId to inId, generation)
