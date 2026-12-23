@@ -93,13 +93,13 @@ kotlin {
             implementation("junit:junit:4.13.2")
             // The native half of the skiko that ui-desktop resolves, for the
             // tests that draw. Tests only: the desktop app brings its own.
+            // Not on Windows, which is on an older skiko; see CMP_DESKTOP.
             val os = System.getProperty("os.name").lowercase()
-            val target = when {
-                "mac" in os -> "macos"
-                "win" in os -> "windows"
-                else -> "linux"
-            } + if (System.getProperty("os.arch") in setOf("aarch64", "arm64")) "-arm64" else "-x64"
-            runtimeOnly("org.jetbrains.skiko:skiko-awt-runtime-$target:0.150.1")
+            if ("win" !in os || "darwin" in os) {
+                val arch = if (System.getProperty("os.arch") in setOf("aarch64", "arm64")) "arm64" else "x64"
+                val target = if ("mac" in os) "macos" else "linux"
+                runtimeOnly("org.jetbrains.skiko:skiko-awt-runtime-$target-$arch:0.150.1")
+            }
         }
         androidMain.dependencies {
             // The phone's own versions, so nothing here moves them.
