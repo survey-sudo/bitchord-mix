@@ -160,6 +160,17 @@ class EngineTransportStressTest {
         assertTrue("mixes=$mixes fades=$fades", mixes > 0 && fades > 0)
     }
 
+    /**
+     * The sleep timer switched off after the renderer, half a second ahead, already reached the song's end with
+     * nothing to follow. That much silence is in the output; the next song starts right behind it, from its
+     * own start, however long its decode takes in real time.
+     */
+    @Test fun cancellingTheSleepTimerAsTheSongEndsCostsAtMostTheRenderAhead() {
+        val listener = Listener(1)
+        try { listener.sleepOffAfterTheEndIsRendered() } finally { listener.close() }
+        assertTrue(listener.failures.joinToString("\n"), listener.failures.isEmpty())
+    }
+
     private inner class Listener(private val seed: Long, private val albumOrder: Boolean = false,
         private val repeatOne: Boolean = false, private val noRequest: Boolean = false) {
         private val random = Random(seed)
@@ -186,6 +197,8 @@ class EngineTransportStressTest {
         private var itemBefore: String? = null
         /** Virtual ms left of a mix the engine reported as started: until it ends, two songs sound at once. */
         private var blendMs = 0
+        /** Real ms the next decodes take on top; 0 is a finished tape. */
+        @Volatile private var decodeMs = 0L
 
         init {
             Speaker.reset()
@@ -206,6 +219,7 @@ class EngineTransportStressTest {
             mockkConstructor(TapeStore::class)
             every { anyConstructed<TapeStore>().get(any(), any(), any(), any(), any(), any(), any(), any()) } answers {
                 if (random(6) == 0) Thread.sleep(2)  // a decode is not always instant
+                if (decodeMs > 0) Thread.sleep(decodeMs)
                 songs.getValue(firstArg()).tape
             }
             mockkObject(EngineSeekAssets.Companion, EngineStemTarget.Companion)
@@ -324,6 +338,7 @@ class EngineTransportStressTest {
         private fun tick() {
             ticks++
             val looper = shadowOf(Looper.getMainLooper())
+            player.paceWhileLoadingNext(TICK_MS, stopAfter)
             looper.idleFor(Duration.ofMillis(TICK_MS))
             Thread.sleep(0, 300_000)
             looper.idle()
@@ -397,7 +412,7 @@ class EngineTransportStressTest {
             if (wrongMs > 0) Thread.sleep(TICK_MS)
             if (wrongMs == 120) {
                 val really = songs.values.filter { abs((LEVEL * sin(2 * PI * it.hz * frame / 48_000)).toFloat() - lastL) < .002f }.map { it.id }
-                fail("shows $item at $ms ms, but hears ${if (other) "$really" else "it"} at ${frame / 48} ms")
+                fail("shows $item at $ms ms, but hears ${if (other) "$really" else if (abs(lastL) < 1e-4f && abs(lastR) < 1e-6f) "silence, or it" else "it"} at ${frame / 48} ms")
             }
             if (screen != null && calm > 2_000 && player.mixTimeline == null) fail("AutoMix still on screen: $screen")
         }
@@ -485,6 +500,24 @@ class EngineTransportStressTest {
                 fail("the sleep timer did not stop on song0 but on ${player.currentMediaItem?.mediaId}")
             if (player.currentPosition < before)
                 fail("song0 stopped at ${player.currentPosition} ms after it was heard at $before ms")
+        }
+
+        fun sleepOffAfterTheEndIsRendered() {
+            stopAfter = true
+            playIntoTakeover(lead = 2_000)
+            var guard = 0
+            while (guard++ < 400 && count("QUEUE_ENDED") == 0) tick()
+            if (count("QUEUE_ENDED") == 0 || player.currentMediaItem?.mediaId != "song0" || !player.isPlaying) {
+                fail("song0 did not run up to its end with nothing after it")
+                return
+            }
+            decodeMs = 60
+            op("sleepOff") { stopAfter = false; player.onStopAfterTrackChanged(false) }
+            listen(100)
+            if (player.currentMediaItem?.mediaId != "song1") { fail("shows ${player.currentMediaItem?.mediaId} instead of song1"); return }
+            fun frame(event: String) = player.recentSnapshot().last { it.startsWith("$event ") }.substringAfter("frame=").substringBefore(' ').toLong()
+            val silence = frame("GAPLESS_BOUNDARY") - frame("QUEUE_ENDED")
+            if (silence !in 1..NativeEngine.ringFrames().toLong()) fail("$silence frames of silence before song1")
         }
 
         fun run() {

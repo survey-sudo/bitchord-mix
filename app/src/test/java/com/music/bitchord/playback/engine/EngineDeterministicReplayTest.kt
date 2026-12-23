@@ -1384,6 +1384,7 @@ class EngineDeterministicReplayTest {
             if (p == null) { plainTick(); return }
             ticks++
             val looper = shadowOf(Looper.getMainLooper())
+            p.paceWhileLoadingNext(TICK_MS, stopAfter)
             looper.idleFor(Duration.ofMillis(TICK_MS))
             Thread.sleep(0, 300_000)
             looper.idle()
