@@ -1,0 +1,496 @@
+package com.music.bitchord.playback.engine
+
+import android.app.ActivityManager
+import android.content.Context
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Looper
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import com.music.bitchord.djmix.core.contracts.CandidateEvidence
+import com.music.bitchord.djmix.core.contracts.CandidateScoreSummary
+import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
+import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.DjLevel
+import com.music.bitchord.djmix.core.contracts.StemKind as CoreStemKind
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.playback.CrossfadeController
+import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.AudioCache
+import com.music.bitchord.playback.djmix.DevOverrides
+import com.music.bitchord.playback.djmix.DjmixHeavyJobLock
+import com.music.bitchord.playback.djmix.EngineSeekAssets
+import com.music.bitchord.playback.djmix.PairPreparer
+import com.music.bitchord.playback.djmix.PrepRequest
+import com.music.bitchord.playback.djmix.PrepTrack
+import com.music.bitchord.playback.djmix.PreparedPair
+import com.music.bitchord.playback.loopmix.LoopMixRenderer
+import com.music.bitchord.playback.loopmix.LoopMixSession
+import com.music.bitchord.playback.smart.RawStems
+import com.music.bitchord.playback.smart.StemCache
+import com.music.bitchord.playback.smart.StemEngine
+import com.music.bitchord.playback.smart.StemGateDecision
+import com.music.bitchord.playback.smart.StemModelSpec
+import com.music.bitchord.playback.smart.StemModelStore
+import com.music.bitchord.playback.smart.StemPurpose
+import com.music.bitchord.playback.smart.StemSchedule
+import com.music.bitchord.playback.smart.StemSeparator
+import com.music.bitchord.playback.smart.StemToken
+import com.music.bitchord.playback.smart.TrackAnalysis
+import com.music.bitchord.playback.smart.TrackAnalyzer
+import com.music.bitchord.playback.smart.TwoStageStemModels
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.mockkConstructor
+import io.mockk.mockkObject
+import java.io.File
+import java.nio.file.Files
+import java.time.Duration
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.LockSupport
+import kotlin.math.PI
+import kotlin.math.sin
+import kotlinx.coroutines.flow.MutableSharedFlow
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+
+/** Six 60 s tones on disk, shared by every rig in the JVM. */
+internal object StemRigTapes {
+    const val FRAMES = 2_880_000L
+    val dir: File by lazy { Files.createTempDirectory("engine-stem-attempt").toFile().apply { deleteOnExit() } }
+    val songs: Map<String, Tape> by lazy {
+        (0 until 6).associate { n ->
+            val file = File(dir, "song$n.pcm").apply { deleteOnExit() }
+            val writer = NativeEngine.tapeCreate(file.path, FRAMES, ByteArray(32) { n.toByte() })
+            check(writer != 0L)
+            val block = FloatArray(48_000 * 2)
+            var at = 0L
+            while (at < FRAMES) {
+                for (i in 0 until 48_000) {
+                    val s = (.2 * sin(2 * PI * (80 + 12 * n) * (at + i) / 48_000)).toFloat()
+                    block[i * 2] = s; block[i * 2 + 1] = s
+                }
+                check(NativeEngine.tapeAppend(writer, block, 48_000))
+                at += 48_000
+            }
+            check(NativeEngine.tapeFinish(writer, FRAMES))
+            NativeEngine.tapeClose(writer, true)
+            "song$n" to Tape("song$n", file.path, "asset$n", FRAMES)
+        }
+    }
+}
+
+/** A latch a fake edge waits on. [entered] counts the callers that reached it. */
+internal class Gate {
+    @Volatile private var latch: CountDownLatch? = null
+    val entered = AtomicInteger()
+    fun hold() { if (latch == null) latch = CountDownLatch(1) }
+    fun release() { latch?.countDown(); latch = null }
+    /** Blocks while held; false when [stop] asked for it to give up. */
+    fun pass(stop: () -> Boolean = { false }): Boolean {
+        val held = latch
+        entered.incrementAndGet()
+        if (held == null) return true
+        val until = System.nanoTime() + 30_000_000_000L
+        while (!held.await(1, TimeUnit.MILLISECONDS)) {
+            if (stop()) return false
+            check(System.nanoTime() < until) { "gate never released" }
+        }
+        return true
+    }
+}
+
+/** The separator edge: a model that separates into silence when the test lets it. */
+internal class FakeStemEngine : StemEngine {
+    override val tag = "fake-scnet"
+    override val modelRate = 48_000
+    override val baseConfidence = 1f
+    val gate = Gate()
+    /** False models a native chunk that never polls: its result arrives however late it is. */
+    @Volatile var polls = true
+    val calls = AtomicInteger()
+    val running = AtomicInteger()
+    override fun separate(left: FloatArray, right: FloatArray, shouldStop: () -> Boolean): RawStems? {
+        calls.incrementAndGet()
+        check(running.incrementAndGet() == 1) { "two separations at once" }
+        try {
+            if (!gate.pass { polls && shouldStop() }) return null
+            if (polls && shouldStop()) return null
+            return RawStems(Array(4) { FloatArray(left.size) }, Array(4) { FloatArray(left.size) }, 0.0)
+        } finally { running.decrementAndGet() }
+    }
+    override fun release() = Unit
+}
+
+internal class BuiltStem(val generation: Long, val pair: PreparedPair, val submitted: AtomicBoolean = AtomicBoolean())
+
+/**
+ * The real [EnginePlayer] on the real native engine, with the real [TrackAnalyzer] stem lane,
+ * [StemSchedule], [StemSeparator], stem cache and heavy-job permit. Faked: the separation model, the
+ * planner/builder ([PairPreparer]), tape decoding and the speaker. Song position only moves in [tick].
+ */
+internal class StemAttemptRig {
+    private val app = RuntimeEnvironment.getApplication()
+    val separator = FakeStemEngine()
+    /** Holds the dry plan's preparation, so no target can be issued yet. */
+    val dryGate = Gate()
+    /** Holds the upgrade's replan/build. */
+    val buildGate = Gate()
+    /** The next upgrade build yields nothing: a plain miss. */
+    @Volatile var failNextBuild = false
+    private val building = AtomicInteger()
+    private var blocker: Future<*>? = null
+    private val blockerGate = Gate()
+
+    private val cacheDir = Files.createTempDirectory(StemRigTapes.dir.toPath(), "cache").toFile()
+    val lane: TrackAnalyzer
+    val schedule: StemSchedule
+    private val analyzer = mockk<TrackAnalyzer>(relaxed = true)
+    private val preparer = mockk<PairPreparer>(relaxed = true)
+    val updates = MutableSharedFlow<String>(extraBufferCapacity = 64)
+    @Volatile private var quality = TrackAnalysis.QUALITY_HEAD
+    @Volatile private var shownId: String? = null
+    @Volatile private var shownMs = 0L
+    val player: EnginePlayer
+
+    /** Every engine log line, once. */
+    val lines = mutableListOf<String>()
+    private val seen: MutableSet<String> = Collections.newSetFromMap(IdentityHashMap<String, Boolean>())
+    val tokens = CopyOnWriteArrayList<StemToken>()
+    val closed = CopyOnWriteArrayList<Long>()
+    val built = CopyOnWriteArrayList<BuiltStem>()
+    val retained = CopyOnWriteArrayList<PreparedPair>()
+    var released = false
+        private set
+    var framesHeard = 0L
+        private set
+
+    init {
+        Speaker.reset()
+        val activity = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        shadowOf(activity).setMemoryClass(512)
+        shadowOf(activity).setMemoryInfo(ActivityManager.MemoryInfo().apply {
+            totalMem = 8L shl 30; availMem = 4L shl 30; lowMemory = false
+        })
+        shadowOf(app.getSystemService(Context.BATTERY_SERVICE) as BatteryManager)
+            .setIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY, 80)
+        // The guarded build refuses every fresh separation; the lane under test is the one that runs.
+        mockkObject(DevOverrides)
+        every { DevOverrides.qaScnetGuardOff() } returns true
+
+        lane = TrackAnalyzer(app, mockk<AudioCache>(relaxed = true), playbackTrackId = { shownId },
+            playbackPositionMs = { shownMs })
+        // Robolectric's ShadowPowerManager rejects addThermalStatusListener ("Listener failed
+        // to set"), which the product reads off the stem thread in the abort poll. Pre-initialise
+        // the (never-read) lazy so thermalStatus stays at its initial 0 = not overheated.
+        replaceLazy("thermalWatch", Unit)
+        val models = mockk<StemModelStore>(relaxed = true)
+        every { models.resolveTwoStage(any(), any()) } returns
+            TwoStageStemModels(null, mockk<StemModelSpec>(relaxed = true) to emptyList())
+        replaceLazy("stemModels", models)
+        replaceLazy("stemSeparator", StemSeparator(engine = { separator }, legacy = null,
+            cache = StemCache({ File(cacheDir, "stems") })))
+        check(lane.stemSeparator.hasCachedCoverage("nothing", 48_000, 0.0, 1.0).not() && lane.stemModels === models)
+        schedule = field(lane, "stemSchedule") as StemSchedule
+
+        every { analyzer.analysisUpdates } returns updates
+        every { analyzer.analysisFor(any()) } answers {
+            TrackAnalysis(status = TrackAnalysis.STATUS_READY, trackId = firstArg(), bpm = 120.0,
+                duration = 60.0, quality = quality)
+        }
+        every { analyzer.shouldDeferAnalysisForLiveTape(any(), any(), any()) } returns false
+        every { analyzer.tapeGateMediaId(any(), any(), any()) } returns null
+        every { analyzer.hasCanonicalTapeSource(any()) } returns false
+        every { analyzer.analysisMatchesSource(any(), any(), any(), any()) } returns true
+        every { analyzer.stemsEnabled() } returns true
+        coEvery { analyzer.prepareEngineStems(any(), any(), any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+            try { lane.prepareEngineStems(firstArg(), secondArg(), arg(2), arg(3), arg(4), arg(5), arg(6), arg(7), arg(8)) }
+            catch (e: Throwable) { e.printStackTrace(System.out); throw e }
+        }
+        every { analyzer.onStemTargetIssued(any(), any(), any()) } answers {
+            lane.onStemTargetIssued(firstArg(), secondArg(), thirdArg()).also { tokens += it }
+        }
+        every { analyzer.onStemAttemptClosed(any(), any(), any()) } answers {
+            closed += thirdArg<Long>(); lane.onStemAttemptClosed(firstArg<String>(), secondArg<String>(), thirdArg<Long>())
+        }
+        every { analyzer.onStemAttemptRevived(any(), any(), any()) } answers {
+            lane.onStemAttemptRevived(firstArg(), secondArg(), thirdArg())
+        }
+        every { analyzer.onStemCommit(any(), any(), any()) } answers { lane.onStemCommit(firstArg(), secondArg(), thirdArg()) }
+        every { analyzer.onStemHandover(any(), any(), any()) } answers { lane.onStemHandover(firstArg(), secondArg(), thirdArg()) }
+        every { analyzer.onStemGeneration(any()) } answers { lane.onStemGeneration(firstArg()) }
+        every { analyzer.recordStemReplanMs(any(), any()) } answers { lane.recordStemReplanMs(firstArg(), secondArg()) }
+
+        mockkConstructor(TapeStore::class)
+        every { anyConstructed<TapeStore>().get(any(), any(), any(), any(), any(), any(), any(), any()) } answers {
+            StemRigTapes.songs.getValue(firstArg())
+        }
+        mockkObject(EngineSeekAssets.Companion)
+        every { EngineSeekAssets.capture(any(), any(), any(), any()) } returns null
+
+        val controller = mockk<CrossfadeController>(relaxed = true)
+        every { controller.enginePreparer() } returns preparer
+        player = EnginePlayer(app, analyzer, controller, DspChain(), null, loudness = { 1f }, enabled = { true },
+            needsExoSource = { false }, fallback = { i, ms, id, failed -> error("left the engine at $i/$ms $id $failed") },
+            stopAfterTrack = { false })
+        every { controller.engineRequest(any()) } answers {
+            val a = player.currentMediaItem?.mediaId
+            val b = player.nextMediaItemIndex.takeIf { it >= 0 }?.let { player.getMediaItemAt(it).mediaId }
+            if (a == null || b == null) null
+            else PrepRequest(PrepTrack(a, 60.0), PrepTrack(b, 60.0), com.music.bitchord.playback.smart.choreo.DjLevel.entries.last(), 0.0)
+        }
+        every { preparer.retainEngineMix(any()) } answers { retained += firstArg<PreparedPair>() }
+        coEvery { preparer.engineSession(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } answers {
+            session(firstArg(), secondArg(), thirdArg(), arg(6), arg(8))
+        }
+    }
+
+    private fun field(target: Any, name: String): Any? =
+        target.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(target)
+
+    /** The lane builds its model store and separator itself; this is the one place the rig reaches in. */
+    private fun replaceLazy(prefix: String, value: Any) {
+        val fields = TrackAnalyzer::class.java.declaredFields
+            .filter { it.name.startsWith(prefix) && Lazy::class.java.isAssignableFrom(it.type) }
+        check(fields.isNotEmpty()) { "no lazy field for $prefix" }
+        fields.forEach { it.isAccessible = true; it.set(lane, lazyOf(value)) }
+    }
+
+    private fun session(request: PrepRequest, a: Tape, b: Tape, selected: (TransitionPlanV1) -> Unit,
+        ready: (PreparedPair) -> Unit): LoopMixSession? {
+        val gen = request.machineGeneration!!
+        val trace = Throwable().stackTrace
+        val upgrade = trace.any { "tryStemUpgrade" in it.className }
+        val replan = trace.any { "replanOn" in it.className || "replanFor" in it.className }
+        building.incrementAndGet()
+        try {
+            if (upgrade) {
+                buildGate.pass()
+                if (failNextBuild) { failNextBuild = false; return null }
+            } else if (!replan) dryGate.pass()
+            val length = 96_000
+            val from = a.frames - length - 9_600 - 48_000
+            val handle = HostScripts.fade(a.path, b.path, from, length)
+            if (handle == 0L) return null
+            val exit = from / 48
+            val stems = setOf(DeckStemRequirement(DeckTarget.OUT, CoreStemKind.VOCALS))
+            val kind = if (upgrade) "stem" else if (replan) "replan" else "dry"
+            val plan = TransitionPlanV1(planId = "$kind-$gen", generation = gen, outTrackId = a.id, inTrackId = b.id,
+                djLevel = DjLevel.CLUB, geometry = TransitionGeometry.STRAIGHT, frozenExitMs = exit, frozenEntryMs = 0,
+                swapDownbeatMs = exit, overlapDurationMs = length / 48L, barDurationMs = 2_000,
+                recipeId = "F4", recipeName = "Mashup",
+                requiredStems = if (upgrade) stems else emptySet(),
+                attachedStems = if (upgrade) stems else emptySet(),
+                candidateEvidence = if (kind != "dry") null else CandidateEvidence(assumed = listOf(CandidateScoreSummary(
+                    "F4", "Mashup", 1.0, exitMs = exit, entryMs = 0, overlapMs = length / 48L, needsStems = true,
+                    stemsReady = false, requiredStemDecks = setOf(DeckTarget.OUT)))))
+            val pair = mockk<PreparedPair>(relaxed = true)
+            every { pair.transitionPlanV1 } returns plan
+            every { pair.preparedSessionNoStem } returns false
+            val record = if (upgrade) BuiltStem(gen, pair).also { built += it } else null
+            val renderer = mockk<LoopMixRenderer>(relaxed = true)
+            every { renderer.takeForEngine() } answers { record?.submitted?.set(true); handle }
+            val session = mockk<LoopMixSession>(relaxed = true)
+            every { session.renderer } returns renderer
+            every { session.handoverMixSec } returns length / 48_000.0
+            every { session.handoverTrack } returns length / 48_000.0
+            every { session.attachedRenderStems } returns stems
+            selected(plan)
+            ready(pair)
+            return session
+        } finally { building.decrementAndGet() }
+    }
+
+    // --- time -------------------------------------------------------------------------------
+
+    private fun idle() {
+        val looper = shadowOf(Looper.getMainLooper())
+        looper.idle()
+        if (!released) { shownId = player.currentMediaItem?.mediaId; shownMs = player.currentPosition }
+        collect()
+    }
+
+    private fun collect() {
+        for (line in player.recentSnapshot()) if (seen.add(line)) lines += line
+    }
+
+    /** Waits for another thread to get somewhere; never a fixed delay. */
+    fun await(what: String, done: () -> Boolean) {
+        val until = System.nanoTime() + 20_000_000_000L
+        while (true) {
+            idle()
+            if (done()) return
+            check(System.nanoTime() < until) { "timed out waiting for $what\n${dump()}" }
+            // The engine's event poll is a 20 ms delay: virtual time moves, never faster than real time.
+            LockSupport.parkNanos(1_000_000)
+            if (!released) shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1))
+            pumpSpeaker()
+        }
+    }
+
+    /**
+     * Drains 1 ms from the fake speaker, matching the 1 ms virtual step [await] takes.
+     * The speaker only drains here, and the native render loop only applies commands
+     * (arm included) while it has ring space, so a wait that never pumps starves the
+     * render loop: no SCRIPT_ARMED/SWAP_REFUSED event, and the attempt never ends.
+     * At 1 ms per iteration the song advances with virtual time, never ahead of it.
+     */
+    private fun pumpSpeaker() {
+        if (released || !player.isPlaying) return
+        val looper = shadowOf(Looper.getMainLooper())
+        val until = System.nanoTime() + 10_000_000L
+        while (Speaker.queued() < 48 && player.isPlaying && System.nanoTime() < until) {
+            LockSupport.parkNanos(200_000)
+            looper.idle()
+        }
+        if (player.isPlaying) framesHeard += Speaker.advance(48)
+    }
+
+    /** 20 ms of song, as heard. */
+    fun tick() {
+        val looper = shadowOf(Looper.getMainLooper())
+        looper.idleFor(Duration.ofMillis(20))
+        idle()
+        if (!released && player.isPlaying) {
+            val until = System.nanoTime() + 1_000_000_000L
+            while ((!Speaker.isPlaying() || Speaker.queued() < 960) && player.isPlaying && System.nanoTime() < until) {
+                LockSupport.parkNanos(200_000)
+                looper.idle()
+            }
+            framesHeard += Speaker.advance(960)
+        }
+        idle()
+    }
+
+    fun play(what: String, max: Int = 1_500, done: () -> Boolean) {
+        // Paced, so the song never runs away from the threads that prepare what plays next.
+        repeat(max) { if (done()) return; tick(); LockSupport.parkNanos(2_000_000) }
+        check(done()) { "never reached $what\n${dump()}" }
+    }
+
+    // --- queries ----------------------------------------------------------------------------
+
+    fun generationOf(line: String) = line.substringAfter(" generation=").substringBefore(' ').toLong()
+    fun count(name: String) = lines.count { it.startsWith("$name ") }
+    fun logged(name: String, generation: Long) = lines.count { it.startsWith("$name ") && generationOf(it) == generation }
+    fun targets() = lines.filter { it.startsWith("STEM_TARGET ") }.map(::generationOf)
+    fun endings(generation: Long) = logged("STEM_UPGRADE_ARMED", generation) + logged("STEM_UPGRADE_MISSED", generation)
+    fun dump() = "tokens=${tokens.map { it.generation }} closed=$closed lane=${laneState()} " +
+        "sepCalls=${separator.calls.get()} built=${built.map { it.generation to it.submitted.get() }} " +
+        "buildGate=${buildGate.entered.get()} dryGate=${dryGate.entered.get()} speakQ=${runCatching { Speaker.queued() }.getOrNull()} planId=${runCatching { player.planId() }.getOrNull()} " +
+        "state=${runCatching { player.playbackState }.getOrNull()} pos=${runCatching { player.currentPosition }.getOrNull()} " +
+        "playing=${runCatching { player.isPlaying }.getOrNull()} idx=${runCatching { player.currentMediaItemIndex }.getOrNull()} count=${runCatching { player.mediaItemCount }.getOrNull()} " +
+        "genNow=${runCatching { player.generationNow() }.getOrNull()}\n" +
+        Thread.getAllStackTraces().entries
+            .filter { it.key.name.contains("AutoMix") || it.key.name.contains("stem", true) }
+            .joinToString("\n") { (t, frames) -> "  thread ${t.name}: " + frames.take(14)
+                .filter { it.className.contains("bitchord") }.joinToString(" <- ") { "${it.className.substringAfterLast('.')}:${it.lineNumber}" } } + "\n" +
+        lines.takeLast(30).joinToString("\n") { "  " + it.take(220) }
+    private fun laneState() = "work=${(field(lane, "stemWorkActive") as AtomicInteger).get()} " +
+        "live=${field(lane, "liveStemRequests")} held=${DjmixHeavyJobLock.held} separating=${separator.running.get()}"
+
+    fun laneQuiet() = (field(lane, "stemWorkActive") as AtomicInteger).get() == 0 &&
+        (field(lane, "liveStemRequests") as java.util.concurrent.atomic.AtomicLong).get() == 0L &&
+        separator.running.get() == 0 && building.get() == 0 && !DjmixHeavyJobLock.held
+
+    /** Every attempt has ended and nothing of it is still running, and stays so. */
+    fun settle() {
+        var still = 0
+        var last = -1
+        val until = System.nanoTime() + 20_000_000_000L
+        while (true) {
+            idle()
+            // With no token yet, the dry floor must have armed first: a target is only
+            // issued from the dry SCRIPT_ARMED event, which needs pumped render space.
+            val floorArmed = released || runCatching { player.planId() != null }.getOrDefault(false)
+            val over = released || (tokens.all { t -> t.generation in closed || logged("STEM_UPGRADE_ARMED", t.generation) > 0 } &&
+                (tokens.isNotEmpty() || floorArmed))
+            val quiet = laneQuiet()
+            still = if (over && quiet && lines.size == last) still + 1 else 0
+            last = lines.size
+            if (still > 40) return
+            check(System.nanoTime() < until) { "timed out waiting for the attempts to settle\n${dump()}" }
+            LockSupport.parkNanos(1_000_000)
+            if (!released) shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1))
+            // Pump only while an ending is still outstanding: the stability tail must
+            // not advance the song (a commit-hold settle would otherwise cross the
+            // exit and hand over inside settle instead of in playOn).
+            if (!over || !quiet) pumpSpeaker()
+        }
+    }
+
+    /** The token can do no more work: its attempt is closed, or a newer one replaced it. */
+    fun inert(token: StemToken) = schedule.decide(StemPurpose.TARGET, token, null, null) != StemGateDecision.RUN
+
+    fun prefetchDecision(out: String, into: String) =
+        schedule.decide(StemPurpose.PREFETCH, schedule.beginPrefetch(out to into), null, null)
+
+    // --- transport --------------------------------------------------------------------------
+
+    fun item(n: Int): MediaItem = MediaItem.Builder().setMediaId("song$n").setUri(Uri.parse("file:///song$n")).build()
+
+    fun start() {
+        player.setMediaItems(List(5) { item(it) })
+        player.prepare()
+        player.play()
+        await("playback to be ready") { player.playbackState == Player.STATE_READY }
+    }
+
+    /** Occupies the one stem lane, so the next target's job waits in its queue. */
+    fun blockStemLane() {
+        blockerGate.hold()
+        blocker = DjmixHeavyJobLock.submitStems(onSkipped = {}, generation = Long.MAX_VALUE - 1) { blockerGate.pass() }
+        await("the blocker") { blockerGate.entered.get() > 0 }
+    }
+
+    fun releaseAll() {
+        dryGate.release()
+        buildGate.release()
+        blockerGate.release()
+        separator.gate.release()
+        blocker?.get(10, TimeUnit.SECONDS)
+        blocker = null
+    }
+
+    fun replanOnAnalysis() {
+        quality = TrackAnalysis.QUALITY_FULL
+        val a = player.currentMediaItem!!.mediaId
+        check(updates.tryEmit(a))
+    }
+
+    fun release() {
+        if (released) return
+        collect()
+        released = true
+        player.release()
+        shadowOf(Looper.getMainLooper()).idle()
+        collect()
+    }
+
+    /** The lane and the permit are free: a job submitted now runs, and the permit frees again. */
+    fun assertLaneFree() {
+        check(!DjmixHeavyJobLock.held) { "permit still held" }
+        val ran = CountDownLatch(1)
+        val probe = DjmixHeavyJobLock.submitStems(onSkipped = {}, generation = Long.MAX_VALUE - 2) { ran.countDown() }
+        check(ran.await(5, TimeUnit.SECONDS)) { "the stem lane is stuck" }
+        probe.get(5, TimeUnit.SECONDS)
+        check(!DjmixHeavyJobLock.held) { "permit not released after the probe" }
+    }
+
+    fun close() {
+        releaseAll()
+        release()
+        lane.release()
+        shadowOf(Looper.getMainLooper()).idle()
+        cacheDir.deleteRecursively()
+    }
+}
