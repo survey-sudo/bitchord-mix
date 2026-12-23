@@ -82,6 +82,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.PathOperation
 import kotlin.math.exp
 import androidx.compose.ui.geometry.Size
@@ -1076,6 +1077,27 @@ private class EmblemCache {
     }
 }
 
+/**
+ * The least skew that still counts as one: a thousandth of a pixel at the far
+ * corner of any card, and see [drawMoving] for what it is for.
+ */
+private val UncachedMask = Matrix().apply { this[1, 0] = 1e-6f }
+
+/**
+ * Draws a path whose place, size or dashes change from frame to frame.
+ *
+ * Skia rasterises an outline like these on the CPU and keeps the mask, keyed
+ * by the path and the exact transform and style it was drawn with, for as long
+ * as the path lives. The emblems' outlines live as long as their card, so a
+ * heart beating through a new scale every frame left a new half-megabyte mask
+ * behind each time: 888 of them, 252 MB, were found on a phone, held under Now
+ * Playing long after Home was covered. Skia only keeps masks for transforms
+ * that stay square to the axes, so a skew too small to see is what tells it
+ * this one will not be wanted again; it then draws every frame through the
+ * same few reused buffers.
+ */
+internal fun DrawScope.drawMoving(draw: DrawScope.() -> Unit) = withTransform({ transform(UncachedMask) }, draw)
+
 private fun DrawScope.drawEmblem(
     mood: TopPickMood,
     f: Frame,
@@ -1095,8 +1117,12 @@ private fun DrawScope.drawEmblem(
             val t = (phase - 0.28f) / 0.26f
             val flash = if (t in 0f..1f) sin(PI.toFloat() * t) else 0f
             if (flash > 0f) {
-                translate(left = side * 0.07f * flash) { drawPath(path, color.copy(alpha = 0.55f * flash), style = stroke) }
-                translate(left = -side * 0.05f * flash) { drawPath(path, color.copy(alpha = 0.35f * flash), style = stroke) }
+                translate(left = side * 0.07f * flash) {
+                    drawMoving { drawPath(path, color.copy(alpha = 0.55f * flash), style = stroke) }
+                }
+                translate(left = -side * 0.05f * flash) {
+                    drawMoving { drawPath(path, color.copy(alpha = 0.35f * flash), style = stroke) }
+                }
             }
             drawPath(path, color, style = stroke)
         }
@@ -1133,7 +1159,7 @@ private fun DrawScope.drawEmblem(
             }
             segment.reset()
             if (to > from) cache.measure.getSegment(from, to, segment, true)
-            drawPath(segment, color, style = stroke)
+            drawMoving { drawPath(segment, color, style = stroke) }
         }
         TopPickMood.FEEL_GOOD -> {
             val path = cache.outline(size) { star(it, f) }
@@ -1155,16 +1181,18 @@ private fun DrawScope.drawEmblem(
             val path = cache.outline(size) { heart(it, f) }
             val dash = side * 0.075f
             val gap = side * 0.055f
-            drawPath(
-                path,
-                color,
-                style = Stroke(
-                    width = stroke.width,
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(dash, gap), -phase * (dash + gap) * 2f),
-                ),
-            )
+            drawMoving {
+                drawPath(
+                    path,
+                    color,
+                    style = Stroke(
+                        width = stroke.width,
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(dash, gap), -phase * (dash + gap) * 2f),
+                    ),
+                )
+            }
         }
         TopPickMood.LOVE -> {
             val path = cache.outline(size) { heart(it, f) }
@@ -1174,7 +1202,7 @@ private fun DrawScope.drawEmblem(
                 return exp(-d * d)
             }
             val beat = 1f + 0.07f * (bump(0.15f) + 0.7f * bump(0.38f))
-            scale(beat, beat, f.center) { drawPath(path, color, style = stroke) }
+            scale(beat, beat, f.center) { drawMoving { drawPath(path, color, style = stroke) } }
         }
         TopPickMood.AFTER_HOURS -> {
             drawPath(cache.outline(size) { crescent(it, f, 0.42f, 0.52f, 0.34f) }, color, style = stroke)

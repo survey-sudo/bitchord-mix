@@ -59,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.LongState
 import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
@@ -2808,6 +2809,15 @@ private fun String.stripParens(): String = replace("(", "").replace(")", "").tri
 /** The strip's fixed line box — about what Latin type at 16sp makes of itself. */
 private val STRIP_LINE_HEIGHT = 20.sp
 
+/** The strip's opacity for a line shown from [start] to [end]; changes only while it fades out. */
+internal fun stripLineAlpha(clock: LongState, start: Long, end: Long): State<Float> {
+    val fade = ((end - start) * LYRIC_FADE_FRACTION).coerceIn(LYRIC_FADE_MIN_MS, LYRIC_FADE_MAX_MS)
+    return derivedStateOf(structuralEqualityPolicy()) {
+        val remaining = (end - clock.longValue).toFloat()
+        0.78f * (remaining / fade).coerceIn(0f, 1f)
+    }
+}
+
 /** How much of a line's own length it spends fading out at the end, clamped to this range. */
 private const val LYRIC_FADE_FRACTION = 0.28f
 private const val LYRIC_FADE_MIN_MS = 160f
@@ -3048,16 +3058,17 @@ private fun CurrentLyricLine(
             // slides off, and the one arriving is at full strength from its
             // first frame. A single fade on the row would hand the old line the
             // new line's alpha the instant the index changed.
-            val lineAlpha: () -> Float = {
-                val start = lines.getOrNull(itemIndex)?.timeMs ?: 0L
-                val end = lines.getOrNull(itemIndex + 1)?.timeMs
-                    ?: durationMs.takeIf { it > start }
-                    ?: (start + 4_000L)
-                val fade = ((end - start) * LYRIC_FADE_FRACTION)
-                    .coerceIn(LYRIC_FADE_MIN_MS, LYRIC_FADE_MAX_MS)
-                val remaining = (end - clock.longValue).toFloat()
-                0.78f * (remaining / fade).coerceIn(0f, 1f)
-            }
+            //
+            // Derived from the clock rather than read off it: the clock ticks
+            // every frame and the fade is only the line's last stretch, so read
+            // directly it redrew the player on every frame of a song to put the
+            // same alpha back.
+            val fadeStart = lines.getOrNull(itemIndex)?.timeMs ?: 0L
+            val fadeEnd = lines.getOrNull(itemIndex + 1)?.timeMs
+                ?: durationMs.takeIf { it > fadeStart }
+                ?: (fadeStart + 4_000L)
+            val lineAlphaState = remember(clock, fadeStart, fadeEnd) { stripLineAlpha(clock, fadeStart, fadeEnd) }
+            val lineAlpha: () -> Float = { lineAlphaState.value }
             val fading = if (!itemInstrumental && swept != null && itemIndex == index && glow > 0.01f) {
                 Modifier.alphaLayerWithOutset(alpha = lineAlpha, outset = GLOW_ROOM)
             } else {
