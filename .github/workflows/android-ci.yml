@@ -228,6 +228,11 @@ jobs:
                native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
                native/loopmix/engine_stress_test.cpp -o /tmp/engine_stress_test_asan
            /tmp/engine_stress_test_asan 200
+           echo "--- continuous engine: a move or seek refills from RAM, same samples (ASan/UBSan) ---"
+           g++ $CXXFLAGS -pthread -I native -I native/third_party \
+               native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
+               native/loopmix/solo_ring_move_test.cpp -o /tmp/solo_ring_move_test_asan
+           /tmp/solo_ring_move_test_asan
            echo "--- loopmix 48 kHz probe-vs-playback parity (ASan/UBSan) ---"
            g++ $CXXFLAGS -pthread -I native -I native/third_party \
                native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \

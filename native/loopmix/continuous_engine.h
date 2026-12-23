@@ -347,6 +347,9 @@ class ContinuousEngine {
   bool armFallbackFade(int64_t generation, int64_t startSourceFrame, int64_t lengthFrames);
   // Control thread, only after joining render. Drain before retrying a saturated move.
   void drainStopped() { applyCommands(); collectRetired(); }
+  /** Solo frames a move or seek reads ahead on the control thread: the output ring refills its whole depth
+   * at once afterwards, faster than the worker can follow (OutputRing asserts this covers it). */
+  static constexpr int kStoppedPrimeFrames = 94 * 256;
   bool moveTo(std::shared_ptr<TapeSource> tape, int64_t sourceFrame, float gain = 1.f, uint64_t token = 0);
   /** In-place seek within the active deck: preserves the standby deck and re-anchors any still-valid armed script. */
   bool seekActiveDeck(int64_t sourceFrame, float gain = 1.f);
@@ -478,6 +481,9 @@ class ContinuousEngine {
     const TapeSource* pinTape = nullptr;
     const TapeSource* pinPrevTape = nullptr;
     int64_t pinFrame = 0;
+    // Primed while the render thread was stopped: until a block has been rendered (publishedFrame_ moves
+    // on from this value) the published position is the old one and must not steer the worker. -1 = not so.
+    int64_t pinEngineFrame = -1;
   };
   SoloProducer soloProd_[2];
   std::mutex soloMutex_;
@@ -489,7 +495,9 @@ class ContinuousEngine {
   void retargetSoloProducerLocked(int slot, const TapeSource* tapePtr, int64_t startFrame);
   bool fillSoloBlockLocked(int slot, const TapeSource& tape);
   bool produceSoloBlock(int slot);
-  void primeSolo(int slot, const std::shared_ptr<TapeSource>& tape, int64_t startFrame);
+  /** [renderStopped]: the caller has joined the render thread, so the ring's unread blocks can be dropped. */
+  void primeSolo(int slot, const std::shared_ptr<TapeSource>& tape, int64_t startFrame,
+                 bool renderStopped = false);
   // Consumer state (audio/render thread only).
   struct SoloConsumer {
     uint64_t epoch = 0;

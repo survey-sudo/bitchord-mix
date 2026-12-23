@@ -20,6 +20,7 @@ class OutputRing {
  public:
   static constexpr int kFrames = 24000, kBlock = 480, kSkip = 2880, kSeek = 1440;
   static_assert(kFrames % kBlock == 0, "the ring holds whole render blocks");
+  static_assert(ContinuousEngine::kStoppedPrimeFrames >= kFrames, "a move primes the whole refill");
   // Lock-free callback-duration histogram (QA/G4 surface): 5 us buckets over 0..4000 us, last bucket
   // collects overflow; percentiles are upper bucket edges. Only the single render thread writes, any
   // control/QA thread reads; no allocation, no locks, relaxed atomics on the audio thread.

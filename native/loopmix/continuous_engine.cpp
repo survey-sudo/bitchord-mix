@@ -606,6 +606,8 @@ bool ContinuousEngine::fillSoloBlockLocked(int slot, const TapeSource& tape) {
 
 bool ContinuousEngine::produceSoloBlock(int slot) {
   if (slot < 0 || slot > 1) return false;
+  // Before the target: a new engine frame means the target read below is at least as new.
+  const int64_t engineFrameNow = publishedFrame_.load(std::memory_order_acquire);
   const int active = publishedActiveDeck_.load(std::memory_order_acquire);
   const TapeSource* targetTape = nullptr;
   int64_t targetFrame = 0;
@@ -626,6 +628,7 @@ bool ContinuousEngine::produceSoloBlock(int slot) {
     if (!tape) return false;
     auto& prod = soloProd_[slot];
     if (prod.pinned) {
+      if (engineFrameNow <= prod.pinEngineFrame) return false;  // nothing rendered since the move or seek
       if (targetTape == prod.pinTape && targetFrame >= prod.pinFrame) {
         prod.pinned = false;  // render thread published the primed target
       } else if (targetTape == prod.pinPrevTape) {
@@ -654,7 +657,8 @@ bool ContinuousEngine::produceSoloBlock(int slot) {
   }
 }
 
-void ContinuousEngine::primeSolo(int slot, const std::shared_ptr<TapeSource>& tape, int64_t startFrame) {
+void ContinuousEngine::primeSolo(int slot, const std::shared_ptr<TapeSource>& tape, int64_t startFrame,
+                                 bool renderStopped) {
   if (!tape || slot < 0 || slot > 1) return;
   if (!preRenderEnabled_.load(std::memory_order_acquire)) return;
   registerSoloTape(tape);
@@ -664,8 +668,14 @@ void ContinuousEngine::primeSolo(int slot, const std::shared_ptr<TapeSource>& ta
   prod.pinTape = tape.get();
   prod.pinPrevTape = prod.tapePtr;
   prod.pinFrame = startFrame;
+  prod.pinEngineFrame = renderStopped ? publishedFrame_.load(std::memory_order_acquire) : -1;
   retargetSoloProducerLocked(slot, tape.get(), startFrame);
-  for (int i = 0; i < 32; ++i) {
+  // Playback parks with this ring full of the old position. Only the consumer frees blocks, so without this
+  // the fill below is refused and the first half second after the move is read from the file by the render
+  // thread. With that thread joined, dropping them here is what it would do on its next block.
+  if (renderStopped) solo_[slot].consumed.store(prod.seqNext, std::memory_order_release);
+  const int blocks = renderStopped ? kStoppedPrimeFrames / kSoloBlockFrames : 32;
+  for (int i = 0; i < blocks; ++i) {
     if (!fillSoloBlockLocked(slot, *tape)) break;
   }
 }
@@ -842,7 +852,7 @@ bool ContinuousEngine::moveTo(std::shared_ptr<TapeSource> tape, int64_t frame, f
   command.token = token;
   if (commands_.push(command)) {
     prefetchWindow(resource->tape.get(), frame, frame + int64_t(sampleRate_) * 48);
-    primeSolo(0, primeTape, frame);
+    primeSolo(0, primeTape, frame, true);
     return true;
   }
   resources_.pop_back();
@@ -873,7 +883,7 @@ bool ContinuousEngine::seekActiveDeck(int64_t sourceFrame, float gain) {
   if (activeOwner) {
     prefetchWindow(active, sourceFrame, sourceFrame + int64_t(sampleRate_) * 48);
     primeSolo(publishedActiveDeck_.load(std::memory_order_acquire), activeOwner,
-              std::max<int64_t>(0, sourceFrame));
+              std::max<int64_t>(0, sourceFrame), true);
   }
   return true;
 }
