@@ -122,7 +122,8 @@ class StemScheduleGateTest {
         // (~137.7 s in the cold trace) must warm its containing tile first.
         val tiles = listOf(100.0 to 148.0, 124.5 to 172.5, 131.0 to 179.0)
         val ordered = orderStemWindowsByAnchor(tiles, anchorSec = 137.7)
-        assertEquals(124.5 to 172.5, ordered.first())
+        // All three contain the anchor; the nearest start (131.0) wins the tie.
+        assertEquals(131.0 to 179.0, ordered.first())
         // Same set, only reordered.
         assertEquals(tiles.toSet(), ordered.toSet())
         // Containing window wins over merely-near ones; unusable anchors keep order.
