@@ -1,20 +1,22 @@
 package com.music.bitchord.playback.smart
 
+import com.music.bitchord.playback.djmix.StemBudgetGate
 import com.music.bitchord.playback.loopmix.LoopRegion
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Replay-style coverage of the stem schedule gate, built from the two M6
- * traces (cand 4340d527 cold/warm) plus the lead-review blockers:
- * attempt-token identity (stale miss cannot kill a newer target), the
- * commit→handover hold expiring on newer generations, remaining-work
- * mid-window estimates (admitted jobs are not killed by their full-window
- * estimate; a 20% overrun that still beats the cutoff completes), total
- * admission scope (all required windows + measured replan), and the
- * in-flight containing tile being kept only when ready first.
+ * Replay-style coverage of the stem schedule gate (real production decisions:
+ * [StemSchedule.admission]/[StemSchedule.abortCause] are the exact functions
+ * `runStemWindows` calls, and [awaitStemAdmission]/[prefetchStemWindows] are
+ * the real lane plumbing around them), built from the two M6 traces plus the
+ * independent-review findings B1/B2/H1/M1/M2.
  */
 class StemScheduleGateTest {
 
@@ -44,43 +46,40 @@ class StemScheduleGateTest {
     fun oldMissAfterNewTargetDoesNotCloseNewAttempt() {
         val s = StemSchedule()
         val oldToken = target(s, gen = 5L)
-        // Replan/seek: newer generation issues its own target for the same songs.
         val newToken = target(s, gen = 6L)
-        // The old attempt's late miss lands now (superseded/request_changed paths).
         s.onAttemptClosed(oldToken)
         assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.TARGET, newToken, null, null))
-        // The old token is closed by its own miss, and must not run.
         assertEquals(StemGateDecision.STOP_PAIR_CLOSED, s.decide(StemPurpose.TARGET, oldToken, null, null))
-        // Prefetch for the pair's next attempt (gen 6 snapshot) is not blocked by gen 5's miss.
         val nextPrefetch = s.beginPrefetch(pair)
-        // (still superseded while the gen-6 target is active — by design)
         assertEquals(
             StemGateDecision.STOP_PURPOSE_SUPERSEDED,
             s.decide(StemPurpose.PREFETCH, nextPrefetch, null, null),
         )
         s.onAttemptClosed(newToken)
-        // That prefetch belonged to the gen-6 attempt era: closed with it.
         assertEquals(
             StemGateDecision.STOP_PAIR_CLOSED,
             s.decide(StemPurpose.PREFETCH, nextPrefetch, null, null),
         )
-        // A prefetch begun under the NEXT generation is a fresh attempt.
         s.onGeneration(7L)
         val freshPrefetch = s.beginPrefetch(pair)
         assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.PREFETCH, freshPrefetch, null, null))
     }
 
     @Test
-    fun seekBackAndRepeatOneGetFreshAttempt() {
+    fun seekBackRepeatOneAndReviveGetFreshAttempt() {
         val s = StemSchedule()
         val first = target(s, gen = 5L)
         s.onCommit(pair, generation = 5L)
         assertEquals(StemGateDecision.STOP_PAIR_CLOSED, s.decide(StemPurpose.TARGET, first, null, null))
-        // Seek back / repeat-one: generation moves on, same pair re-issued.
+        // In-place seek back, same generation, script kept armed: revive.
+        s.onAttemptRevived(pair, generation = 5L)
+        val prefetch = s.beginPrefetch(pair)
+        // Revived: not closed, and the gen-5 commit hold is lifted.
+        assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.PREFETCH, prefetch, null, null))
+        // New generation attempts are unaffected by the old closure either way.
         s.onGeneration(6L)
         val again = target(s, gen = 7L)
         assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.TARGET, again, null, null))
-        // A-B-A queue: pair recurs later under a newer generation.
         val later = target(s, gen = 9L)
         assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.TARGET, later, null, null))
         assertEquals(StemGateDecision.STOP_STALE_TOKEN, s.decide(StemPurpose.TARGET, again, null, null))
@@ -88,9 +87,6 @@ class StemScheduleGateTest {
 
     @Test
     fun commitHoldExpiresOnEveryExitPath() {
-        // Each scenario: commit at gen 5, then an exit. The commit hold must be
-        // gone afterwards (decision != STOP_COMMIT_HANDOVER); where no target
-        // supersedes it, the waiting prefetch runs again.
         fun scenario(exit: (StemSchedule) -> Unit, expected: StemGateDecision) {
             val s = StemSchedule()
             target(s, gen = 5L)
@@ -107,12 +103,9 @@ class StemScheduleGateTest {
                 s.decide(StemPurpose.PREFETCH, waiting, null, null),
             )
         }
-        scenario({ it.onHandover(pair, generation = 5L) }, StemGateDecision.RUN) // normal handover
-        scenario({ it.onGeneration(6L) }, StemGateDecision.RUN) // seek/stop/replan/new pair (funnel)
-        // Next pair's own target supersedes its prefetch (cold logic), but the
-        // commit hold itself is expired — not STOP_COMMIT_HANDOVER, not stuck.
+        scenario({ it.onHandover(pair, generation = 5L) }, StemGateDecision.RUN)
+        scenario({ it.onGeneration(6L) }, StemGateDecision.RUN)
         scenario({ it.onTargetIssued(nextPair, generation = 6L) }, StemGateDecision.STOP_PURPOSE_SUPERSEDED)
-        // Handover of the next pair closes its attempt; hold is expired too.
         scenario({ it.onHandover(nextPair, generation = 6L) }, StemGateDecision.STOP_PAIR_CLOSED)
     }
 
@@ -124,63 +117,166 @@ class StemScheduleGateTest {
         assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.PREFETCH, nextPrefetch, null, null))
     }
 
+    /**
+     * B1: a next-pair prefetch requested between commit and handover waits in
+     * the real admission loop (yield, no polling of its own, no lost request)
+     * and runs by itself when handover lands; superseding the pair cancels
+     * the wait via giveUp.
+     */
     @Test
-    fun admittedJobRunsToCompletionIncludingTwentyPercentOverrun() {
-        // Simulated clock: estimate is 50 s of work, 70 s remain to cutoff.
-        // The job actually takes 60 s (20% overrun) and beats the cutoff.
-        // Mid-window, estimated REMAINING work must never exceed remaining
-        // time in a way that kills it (the old full-window comparison did).
+    fun commitHeldPrefetchWaitsInAdmissionThenRunsAtHandover() = runBlocking {
         val s = StemSchedule()
-        val token = target(s)
-        s.timings.record(audioSeconds = 25.0, elapsedMs = 50_000L) // 2 s per audio-second
-        s.replan.record(10_000L)
-        val windows = listOf(25.0)
-        assertEquals(60_000L, s.estimatedRemainingMs(windows, elapsedInWindowMs = 0L))
-        // Admission: 60 s estimated (50 work + 10 replan) vs 70 s remaining.
-        assertEquals(
-            StemGateDecision.RUN,
-            s.decide(StemPurpose.TARGET, token, s.estimatedRemainingMs(windows, 0L), remainingMs = 70_000L),
-        )
-        // Poll every 10 s of simulated elapsed; position advances in real time.
-        var elapsed = 0L
-        while (elapsed < 60_000L) {
-            elapsed += 10_000L
-            val decision = s.decide(
-                StemPurpose.TARGET, token,
-                estimatedMs = s.estimatedRemainingMs(windows, elapsed),
-                remainingMs = 70_000L - elapsed,
-                windowStartSec = 137.7, windowEndSec = 162.7,
-            )
-            assertEquals(StemGateDecision.RUN, decision)
+        target(s, gen = 5L)
+        s.onCommit(pair, generation = 5L)
+        val waiting = s.beginPrefetch(nextPair)
+        val heldLatch = CountDownLatch(1)
+        val handoverThread = Thread {
+            // Ensure the admission loop actually observed the hold first.
+            heldLatch.await(5L, TimeUnit.SECONDS)
+            s.onHandover(pair, generation = 5L)
         }
-        // At completion the estimate of remaining work floors at the replan only.
-        assertEquals(10_000L, s.estimatedRemainingMs(windows, elapsedInWindowMs = 60_000L))
+        var waited = false
+        handoverThread.start()
+        val admitted = awaitStemAdmission(
+            yieldReason = {
+                if (s.decide(StemPurpose.PREFETCH, waiting, null, null) == StemGateDecision.STOP_COMMIT_HANDOVER) {
+                    "commit_handover"
+                } else null
+            },
+            giveUp = { false },
+            pollMs = 5L,
+            onWaiting = { reason ->
+                if (reason == "commit_handover") {
+                    waited = true
+                    heldLatch.countDown()
+                }
+            },
+        )
+        handoverThread.join(5_000L)
+        assertTrue("admission must pass once handover lands", admitted)
+        assertTrue("the hold must actually have yielded first", waited)
+        assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.PREFETCH, waiting, null, null))
+
+        // Cancellable when the pair is superseded while waiting.
+        val s2 = StemSchedule()
+        target(s2, gen = 5L)
+        s2.onCommit(pair, generation = 5L)
+        val waiting2 = s2.beginPrefetch(nextPair)
+        val superseded = AtomicBoolean(false)
+        val flippers = Thread {
+            // Flip superseded shortly after admission starts waiting.
+            Thread.sleep(30L)
+            superseded.set(true)
+        }
+        flippers.start()
+        val admitted2 = awaitStemAdmission(
+            yieldReason = {
+                if (s2.decide(StemPurpose.PREFETCH, waiting2, null, null) == StemGateDecision.STOP_COMMIT_HANDOVER) {
+                    "commit_handover"
+                } else null
+            },
+            giveUp = { superseded.get() },
+            pollMs = 5L,
+        )
+        flippers.join(5_000L)
+        assertTrue("superseded pair must cancel the wait", !admitted2)
+        Unit
     }
 
     @Test
-    fun admissionCountsAllRemainingWindowsPlusReplan() {
+    fun abortCauseYieldsCommitHoldAndStopsOtherRefusals() {
+        val s = StemSchedule()
+        s.timings.record(audioSeconds = 25.0, elapsedMs = 50_000L)
+        s.replan.record(10_000L, frozenPlan = false)
+        val token = target(s)
+        val uncovered = listOf(25.0)
+        // Admitted at estimate: no cause.
+        assertNull(s.abortCause(StemPurpose.TARGET, token, uncovered, 0L, 70_000L, frozenPlan = false))
+        // Estimate now misses by a lot: terminal stop.
+        assertEquals(
+            "schedule_stop",
+            s.abortCause(StemPurpose.TARGET, token, uncovered, 0L, 10_000L, frozenPlan = false),
+        )
+        // Prefetch under commit hold: yield (retry after handover), not stop.
+        val s2 = StemSchedule()
+        target(s2, gen = 5L)
+        s2.onCommit(pair, generation = 5L)
+        val prefetch = s2.beginPrefetch(nextPair)
+        assertEquals(
+            "yield_commit_handover",
+            s2.abortCause(StemPurpose.PREFETCH, prefetch, listOf(48.0), 0L, null, frozenPlan = false),
+        )
+        s2.onHandover(pair, generation = 5L)
+        assertNull(s2.abortCause(StemPurpose.PREFETCH, prefetch, listOf(48.0), 0L, null, frozenPlan = false))
+        // Superseded prefetch: terminal stop.
+        val s3 = StemSchedule()
+        val p3 = s3.beginPrefetch(pair)
+        target(s3)
+        assertEquals(
+            "schedule_stop",
+            s3.abortCause(StemPurpose.PREFETCH, p3, listOf(48.0), 0L, null, frozenPlan = false),
+        )
+    }
+
+    @Test
+    fun admittedJobRunsToCompletionIncludingTwentyPercentOverrun() {
         val s = StemSchedule()
         val token = target(s)
-        s.timings.record(audioSeconds = 48.0, elapsedMs = 62_700L)
-        // Two 28 s decks at the cold trace's rate + a 13.6 s-class measured replan.
-        s.replan.record(13_600L)
-        val bothDecksEst = s.estimatedRemainingMs(listOf(28.0, 28.0), elapsedInWindowMs = 0L)
-        assertTrue(bothDecksEst != null && bothDecksEst > 62_700L)
-        // Deck 1 alone would fit a 70 s cutoff; the complete target cannot.
+        s.timings.record(audioSeconds = 25.0, elapsedMs = 50_000L)
+        s.replan.record(10_000L, frozenPlan = false)
+        val windows = listOf(25.0)
+        assertEquals(60_000L, s.estimatedRemainingMs(windows, elapsedInWindowMs = 0L, frozenPlan = false))
+        assertEquals(
+            StemGateDecision.RUN,
+            s.admission(StemPurpose.TARGET, token, windows, remainingMs = 70_000L, frozenPlan = false),
+        )
+        var elapsed = 0L
+        while (elapsed < 60_000L) {
+            elapsed += 10_000L
+            assertEquals(
+                StemGateDecision.RUN,
+                s.decide(
+                    StemPurpose.TARGET, token,
+                    estimatedMs = s.estimatedRemainingMs(windows, elapsed, frozenPlan = false),
+                    remainingMs = 70_000L - elapsed,
+                ),
+            )
+        }
+        assertEquals(10_000L, s.estimatedRemainingMs(windows, elapsedInWindowMs = 60_000L, frozenPlan = false))
+    }
+
+    @Test
+    fun admissionCountsUncachedWindowsPlusReplanOnly() {
+        val s = StemSchedule()
+        val token = target(s)
+        s.timings.record(audioSeconds = 48.0, elapsedMs = 62_700L) // cold-trace rate
+        s.replan.record(13_600L, frozenPlan = false)
+        val bothDecks = listOf(28.0, 28.0)
+        // Two uncached decks genuinely cannot fit 70 s.
         assertEquals(
             StemGateDecision.STOP_ESTIMATED_LATE,
-            s.decide(StemPurpose.TARGET, token, bothDecksEst, remainingMs = 70_000L),
+            s.admission(StemPurpose.TARGET, token, bothDecks, remainingMs = 70_000L, frozenPlan = false),
         )
+        // B2: the second deck is already cached — it must leave the estimate.
+        val uncovered = uncoveredRemainingSecs(listOf(137.7 to 165.7, 0.0 to 28.0), fromIndex = 0) { idx -> idx == 1 }
+        assertEquals(listOf(28.0), uncovered)
+        assertEquals(
+            StemGateDecision.RUN,
+            s.admission(StemPurpose.TARGET, token, uncovered, remainingMs = 70_000L, frozenPlan = false),
+        )
+        // Frozen-plan replan is measured separately and does not blend with full.
+        s.replan.record(2_000L, frozenPlan = true)
+        assertEquals(2_000L, s.replan.estimateMs(frozenPlan = true))
+        assertEquals(13_600L, s.replan.estimateMs(frozenPlan = false))
         // Unknown replan (nothing measured yet): never refuse on a partial estimate.
         val fresh = StemSchedule()
         val freshToken = target(fresh)
         fresh.timings.record(audioSeconds = 48.0, elapsedMs = 62_700L)
-        assertNull(fresh.estimatedRemainingMs(listOf(28.0, 28.0), elapsedInWindowMs = 0L))
+        assertNull(fresh.estimatedRemainingMs(bothDecks, elapsedInWindowMs = 0L, frozenPlan = false))
         assertEquals(
             StemGateDecision.RUN,
-            fresh.decide(StemPurpose.TARGET, freshToken, fresh.estimatedRemainingMs(listOf(28.0, 28.0), 0L), remainingMs = 1_000L),
+            fresh.admission(StemPurpose.TARGET, freshToken, bothDecks, remainingMs = 1_000L, frozenPlan = false),
         )
-        // Unknown window rate: never refuse either.
         val blind = StemSchedule()
         val blindToken = target(blind)
         assertEquals(
@@ -190,71 +286,49 @@ class StemScheduleGateTest {
     }
 
     @Test
-    fun inFlightContainingTileKeptOnlyWhenReadyFirst() {
-        // Cold-trace geometry: in-flight tile [124.5, 172.5], target [137.7, 165.7].
+    fun inFlightContainingTileIsStillSupersededByTarget() {
+        // H1 resolved by dropping the keep rule: a containing tile — however
+        // far along — is superseded when the exact target is issued (the
+        // simpler, provably safe behavior; the evidence legs favored fresh
+        // separation on time anyway). The old keep-rule returned RUN here.
         val s = StemSchedule()
-        s.timings.record(audioSeconds = 48.0, elapsedMs = 107_520L) // 2.24 s per audio-second (cold target rate)
+        s.timings.record(audioSeconds = 48.0, elapsedMs = 107_520L)
         val prefetch = s.beginPrefetch(pair)
-        s.onPrefetchWindowStarted(prefetch, startSec = 124.5, endSec = 172.5, nowMs = 1_000L)
-        val token = target(s)
-        s.onTargetWindows(token, mapOf("out" to (137.7 to 165.7)))
-        // 8.5 s in (cold trace): remaining est ~99 s vs fresh target ~63 s -> superseded.
+        target(s)
         assertEquals(
             StemGateDecision.STOP_PURPOSE_SUPERSEDED,
-            s.decide(
-                StemPurpose.PREFETCH, prefetch, estimatedMs = null, remainingMs = null,
-                windowStartSec = 124.5, windowEndSec = 172.5,
-                targetWindowSec = 137.7 to 165.7, nowMs = 9_500L,
-            ),
+            s.decide(StemPurpose.PREFETCH, prefetch, null, null),
         )
-        // 95 s in: remaining est ~12 s < fresh ~63 s -> keep the in-flight tile.
         assertEquals(
-            StemGateDecision.RUN,
-            s.decide(
-                StemPurpose.PREFETCH, prefetch, estimatedMs = null, remainingMs = null,
-                windowStartSec = 124.5, windowEndSec = 172.5,
-                targetWindowSec = 137.7 to 165.7, nowMs = 96_000L,
-            ),
-        )
-        // A different (next) tile of the same lane is still superseded.
-        s.onPrefetchWindowFinished(prefetch)
-        s.onPrefetchWindowStarted(prefetch, startSec = 96.0, endSec = 144.0, nowMs = 96_000L)
-        assertEquals(
-            StemGateDecision.STOP_PURPOSE_SUPERSEDED,
-            s.decide(
-                StemPurpose.PREFETCH, prefetch, estimatedMs = null, remainingMs = null,
-                windowStartSec = 96.0, windowEndSec = 144.0,
-                targetWindowSec = 137.7 to 165.7, nowMs = 97_000L,
-            ),
+            "schedule_stop",
+            s.abortCause(StemPurpose.PREFETCH, prefetch, listOf(48.0), 95_000L, null, frozenPlan = false),
         )
     }
 
     /**
-     * Drives the actual abort plumbing (`prefetchStemWindows` stage checks with a
-     * `shouldAbort` built from the schedule exactly as runStemWindows builds its
-     * abort lambda): an admitted target job whose separation runs 20% over its
-     * estimate still completes; a superseded prefetch is stopped mid-window.
+     * Drives the real `prefetchStemWindows` stage plumbing with a `shouldAbort`
+     * built from the schedule exactly as runStemWindows builds its abort
+     * (token-scoped abortCause): a 20%-overrun target completes; a superseded
+     * prefetch stops at the next stage check.
      */
     @Test
     fun abortPathStopsSupersededPrefetchButNotOverrunningTarget() {
         fun region(start: Double) = LoopRegion(FloatArray(10), FloatArray(10), start)
         fun fakeStems(start: Double) = StemSet(10, 10, start, emptyMap(), emptyMap(), 4, .9f)
 
-        // --- Target: 20% overrun completes (estimate 50 s, actual 60 s, cutoff 70 s).
         run {
             val s = StemSchedule()
             val token = target(s)
             s.timings.record(audioSeconds = 25.0, elapsedMs = 50_000L)
-            s.replan.record(10_000L)
+            s.replan.record(10_000L, frozenPlan = false)
             var elapsed = 0L
             var abortedMidWindow = false
             val results = mutableListOf<String>()
             val abortNow = {
-                s.decide(
-                    StemPurpose.TARGET, token,
-                    s.estimatedRemainingMs(listOf(25.0), elapsed),
-                    remainingMs = 70_000L - elapsed,
-                ) != StemGateDecision.RUN
+                s.abortCause(
+                    StemPurpose.TARGET, token, listOf(25.0), elapsed,
+                    remainingMs = 70_000L - elapsed, frozenPlan = false,
+                ) != null
             }
             prefetchStemWindows(
                 windows = listOf(137.7 to 162.7),
@@ -263,8 +337,6 @@ class StemScheduleGateTest {
                 decode = { a, _ -> region(a) },
                 cached = { null },
                 separate = { pcm ->
-                    // Simulate chunked separation polling the abort between chunks,
-                    // exactly as runStemWindows' abort lambda is polled by the engine.
                     var stopped = false
                     while (elapsed < 60_000L && !stopped) {
                         elapsed += 5_000L
@@ -279,7 +351,6 @@ class StemScheduleGateTest {
             assertTrue(!abortedMidWindow)
         }
 
-        // --- Prefetch: target issued mid-window stops it at the next stage check.
         run {
             val s = StemSchedule()
             val prefetch = s.beginPrefetch(pair)
@@ -289,18 +360,17 @@ class StemScheduleGateTest {
                 windows = listOf(124.5 to 172.5),
                 enabled = { true },
                 shouldAbort = {
-                    s.decide(StemPurpose.PREFETCH, prefetch, null, null) != StemGateDecision.RUN
+                    s.abortCause(StemPurpose.PREFETCH, prefetch, listOf(48.0), 0L, null, frozenPlan = false) != null
                 },
                 decode = { a, _ -> region(a) },
                 cached = { null },
                 separate = {
-                    issued = true // target lands while this window separates
+                    issued = true
                     target(s)
                     null
                 },
                 onResult = { _, status, _ -> results.add(status) },
             )
-            // separate aborted (null), and the following stage checks see superseded.
             assertEquals(listOf("absent"), results)
             assertTrue(issued)
             assertEquals(
@@ -311,10 +381,59 @@ class StemScheduleGateTest {
     }
 
     @Test
+    fun timingSamplesOnlyFromComputedCompleteCurrentWindows() {
+        // Cache hits never sample; partial Stage-A (not window-ready) never samples.
+        assertTrue(!shouldRecordTimingSample("cached", windowReady = true, tokenCurrent = true))
+        assertTrue(!shouldRecordTimingSample("computed", windowReady = false, tokenCurrent = true))
+        assertTrue(!shouldRecordTimingSample("computed", windowReady = true, tokenCurrent = false))
+        assertTrue(!shouldRecordTimingSample("absent", windowReady = true, tokenCurrent = true))
+        // Freshly computed + complete + current samples — even when too late
+        // for the cutoff (dropping slow samples would bias the rate fast).
+        assertTrue(shouldRecordTimingSample("computed", windowReady = true, tokenCurrent = true))
+
+        val s = StemSchedule()
+        val token = target(s)
+        assertTrue(s.isCurrentAttempt(StemPurpose.TARGET, token))
+        val stale = target(s, gen = 6L)
+        assertTrue(!s.isCurrentAttempt(StemPurpose.TARGET, token))
+        assertTrue(s.isCurrentAttempt(StemPurpose.TARGET, stale))
+        s.onAttemptClosed(stale)
+        assertTrue(!s.isCurrentAttempt(StemPurpose.TARGET, stale))
+    }
+
+    @Test
+    fun leadRuleNeverAppliesToTarget() {
+        // M2: the 45 s lead rule gates prefetch admission only; an admitted
+        // target is governed by its cutoff + estimate (thermal/battery/memory
+        // still apply through the same deferReason).
+        assertEquals(Long.MAX_VALUE, leadTimeForPurpose(StemPurpose.TARGET, leadMs = 1_000L))
+        assertEquals(Long.MAX_VALUE, leadTimeForPurpose(StemPurpose.TARGET, leadMs = null))
+        assertEquals(1_000L, leadTimeForPurpose(StemPurpose.PREFETCH, leadMs = 1_000L))
+        assertNull(leadTimeForPurpose(StemPurpose.PREFETCH, leadMs = null))
+
+        assertEquals(
+            "lead",
+            StemBudgetGate.deferReason(
+                thermalStatus = StemBudgetGate.NOMINAL_THERMAL_STATUS,
+                batteryPercent = 100,
+                leadTimeMs = 1_000L,
+                peakIncrementBytes = 0L,
+            ),
+        )
+        assertNull(
+            StemBudgetGate.deferReason(
+                thermalStatus = StemBudgetGate.NOMINAL_THERMAL_STATUS,
+                batteryPercent = 100,
+                leadTimeMs = leadTimeForPurpose(StemPurpose.TARGET, leadMs = 1_000L),
+                peakIncrementBytes = 0L,
+            ),
+        )
+    }
+
+    @Test
     fun prefetchTilesOrderByProximityToLikelyAnchor() {
         val tiles = listOf(100.0 to 148.0, 124.5 to 172.5, 131.0 to 179.0)
         val ordered = orderStemWindowsByAnchor(tiles, anchorSec = 137.7)
-        // All three contain the anchor; the nearest start (131.0) wins the tie.
         assertEquals(131.0 to 179.0, ordered.first())
         assertEquals(tiles.toSet(), ordered.toSet())
         assertEquals(tiles, orderStemWindowsByAnchor(tiles, anchorSec = 0.0))

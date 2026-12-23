@@ -35,9 +35,10 @@ object DevOverrides {
 
     /**
      * The one override allowed outside debug builds: the qa flavor (signed QA
-     * capture builds, `BuildConfig.FLAVOR == "qa"`). Prod flavor can never
-     * enable it in any build type — the predicate is flavor-based, not a
-     * runtime toggle a prod build could reach.
+     * capture builds, `BuildConfig.FLAVOR == "qa"`). Reachable exactly when
+     * DEBUG (any flavor's debug build type, e.g. prodDebug — a non-shippable
+     * build) or the qa flavor is in use. Unreachable in prod/dev *release*
+     * and benchmark builds, which is what ships.
      */
     internal fun qaOverrideAllowed(debug: Boolean, flavor: String?): Boolean =
         debug || flavor == "qa"

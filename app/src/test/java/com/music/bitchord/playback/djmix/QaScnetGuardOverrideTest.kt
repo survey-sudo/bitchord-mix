@@ -5,15 +5,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The QA SCNet-guard override must be impossible to reach in prod builds:
- * the predicate is flavor-based (qa flavor or debug build type), so a prod
- * flavor request — even with the override file present — never enables it.
- * Default state everywhere is guarded (override off).
+ * The QA SCNet-guard override must be impossible to reach in shippable
+ * builds: prod/dev *release* (and benchmark) have DEBUG=false and a
+ * non-qa flavor, so the predicate is false there regardless of the file.
+ * Debug build types of any flavor (e.g. prodDebug, non-shippable) and the
+ * qa flavor may enable it. Default state everywhere is guarded (off).
+ * Note: this branch has no `qa` flavor of its own (it lives on the QA
+ * capture branch); a phone QA run of this code needs a debug build.
  */
 class QaScnetGuardOverrideTest {
 
     @Test
-    fun prodFlavorCanNeverEnableTheOverride() {
+    fun prodReleaseCanNeverEnableTheOverride() {
         assertFalse(DevOverrides.qaOverrideAllowed(debug = false, flavor = "prod"))
         assertFalse(DevOverrides.qaOverrideAllowed(debug = false, flavor = null))
         assertFalse(DevOverrides.qaOverrideAllowed(debug = false, flavor = "dev"))
