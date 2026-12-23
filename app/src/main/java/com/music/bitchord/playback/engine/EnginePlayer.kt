@@ -1672,7 +1672,11 @@ internal class EnginePlayer(
                 // Wave 6 schedule gate: the commit→handover interval ends here;
                 // prefetch for the next pair may resume. The handed-over attempt
                 // closes (roles swap in cross(), after this event is recorded).
-                active?.let { a -> incoming?.let { b -> analyzer.onStemHandover(a.id, b.id, v[2]) } }
+                // Generation-guarded like the commit/start calls: a stale boundary
+                // must never close or revive the current attempt.
+                if (v[2] == generation) {
+                    active?.let { a -> incoming?.let { b -> analyzer.onStemHandover(a.id, b.id, v[2]) } }
+                }
             }
         }
     }
