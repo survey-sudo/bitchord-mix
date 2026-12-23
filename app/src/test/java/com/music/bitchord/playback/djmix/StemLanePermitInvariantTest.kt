@@ -136,6 +136,48 @@ class StemLanePermitInvariantTest {
     }
 
     @Test
+    fun cancelWhileQueuedBeforeTokenOpensStillSkipsNativeWork() {
+        val events = newEvents()
+        val blockerEntered = CountDownLatch(1)
+        val blockerRelease = CountDownLatch(1)
+        val aRan = AtomicBoolean(false)
+        val aSkipped = CountDownLatch(1)
+        val bRan = CountDownLatch(1)
+
+        // Occupy the single stem thread so A's task cannot start (and cannot
+        // open its token) until we choose.
+        val blocker = DjmixHeavyJobLock.submitStems(onSkipped = {}, generation = 90L) { token ->
+            events.add("blocker-start")
+            blockerEntered.countDown()
+            pollUntil(token, blockerRelease)
+            events.add("blocker-exit")
+        }
+        assertTrue(blockerEntered.await(5L, TimeUnit.SECONDS))
+
+        val futureA = DjmixHeavyJobLock.submitStems(onSkipped = { aSkipped.countDown() }, generation = 91L) { _ ->
+            aRan.set(true)
+        }
+        // Late-cancel-before-start: A is queued, its token does not exist yet.
+        DjmixHeavyJobLock.cancelActiveStems(91L)
+        assertEquals(listOf("blocker-start"), events.toList())
+
+        blockerRelease.countDown()
+        assertTrue("queued A must skip via its pre-cancelled token", aSkipped.await(5L, TimeUnit.SECONDS))
+        assertFalse("A never ran native work", aRan.get())
+        blocker.get(5L, TimeUnit.SECONDS)
+        futureA.get(5L, TimeUnit.SECONDS)
+
+        // The next song is unaffected and runs normally.
+        val futureB = DjmixHeavyJobLock.submitStems(onSkipped = {}, generation = 92L) { token ->
+            assertTrue(token.beforeChunk())
+            bRan.countDown()
+        }
+        assertTrue(bRan.await(5L, TimeUnit.SECONDS))
+        futureB.get(5L, TimeUnit.SECONDS)
+        assertFalse(DjmixHeavyJobLock.held)
+    }
+
+    @Test
     fun cancelWhileWaitingForPermitSkipsNativeWorkAndFreesNothingTwice() {
         val aRan = AtomicBoolean(false)
         val aSkipped = CountDownLatch(1)

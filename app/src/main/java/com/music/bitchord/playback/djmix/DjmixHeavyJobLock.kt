@@ -97,20 +97,41 @@ object DjmixHeavyJobLock {
 
     fun activeStemToken(): StemCancellationToken? = activeStemToken.get()
 
-    /** Opens the token Lane 2 will poll, scoped to [generation]. Replaces any previous token. */
+    /**
+     * Opens the token Lane 2 will poll, scoped to [generation]. Replaces any previous token.
+     * If [generation] was already cancelled while this job waited to start, the
+     * returned token is pre-cancelled so the job skips native work entirely.
+     */
     fun openStemWork(generation: Long = -1L): StemCancellationToken {
         val token = StemCancellationToken(generation)
         activeStemToken.set(token)
+        if (generation >= 0L && generation in cancelledGenerations) token.cancel()
         return token
     }
+
+    /**
+     * Generations cancelled while their job was still queued (token not yet
+     * opened by the lane thread). Without this memory a skip racing task
+     * start would be lost and the queued job would run anyway. Bounded FIFO;
+     * generations are monotonic per attempt so stale entries are inert.
+     */
+    private val cancelledGenerations = java.util.Collections.synchronizedSet(LinkedHashSet<Long>())
 
     /**
      * Signals the active Lane 2 job of [generation] to stop between chunks.
      * Identity-scoped: a late cancel for an older generation is a no-op if a
      * newer job's token is active, so it can never stop (or be charged to)
-     * the current attempt. Does not take the render permit.
+     * the current attempt. The generation is also remembered so a job whose
+     * task has not started yet opens a pre-cancelled token instead of running.
+     * Does not take the render permit.
      */
     fun cancelActiveStems(generation: Long) {
+        if (generation >= 0L) {
+            synchronized(cancelledGenerations) {
+                cancelledGenerations.add(generation)
+                while (cancelledGenerations.size > 64) cancelledGenerations.remove(cancelledGenerations.first())
+            }
+        }
         val token = activeStemToken.get()
         if (token != null && token.generation == generation) token.cancel()
     }
