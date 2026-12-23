@@ -1,7 +1,7 @@
 package com.music.bitchord.ui.screens
 
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
+import com.music.bitchord.data.model.TopPickMood
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertTrue
@@ -13,13 +13,13 @@ class LoveCardLateProviderTest {
     @Test
     fun installingTheProviderIsSeenByAnEarlierReader() {
         val read = mutableSetOf<Any>()
-        val snapshot = Snapshot.takeSnapshot { read += it }
+        val snapshot = Snapshot.takeSnapshot { read.add(it) }
         try { snapshot.enter { LoveCardMoodSlot.forcedMood() } } finally { snapshot.dispose() }
         val changed = mutableSetOf<Any>()
-        val handle = Snapshot.registerApplyObserver { states, _ -> changed += states }
+        val handle = Snapshot.registerApplyObserver { states, _ -> changed.addAll(states) }
         try {
             LoveCardMoodSlot.provider = object : LoveCardMoodProvider {
-                override fun forcedMood() = mutableStateOf(TopPickMood.LOVE).value
+                override fun forcedMood() = TopPickMood.LOVE
             }
             Snapshot.sendApplyNotifications()
         } finally {
