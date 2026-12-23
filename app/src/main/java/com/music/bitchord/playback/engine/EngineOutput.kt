@@ -244,6 +244,10 @@ internal class EngineOutput(
     /** QA-only continuous pre-sink tap; null unless explicitly armed by [startQaPreSinkCapture]. */
     @Volatile private var qaTap: QaPreSinkWavTap? = null
 
+    /** QA-only timebase of the capture that is running or finished last; null when none was armed on this output. */
+    @Volatile var qaCaptureTimebase: (() -> QaCaptureTimebase)? = null
+        private set
+
     /** [gain] is the track's loudness-normalization gain, the one the ExoPlayer path applies. */
     fun move(tape: Tape, frame: Long, skip: Boolean, gain: Float, token: Long): Long {
         halt()
@@ -534,7 +538,7 @@ internal class EngineOutput(
                     val truePeakDb = truePeakMeter.currentDbtp()
                     if (truePeakDb > preSinkTruePeakDbtp) preSinkTruePeakDbtp = truePeakDb
                     // QA-only pre-sink tap: exact post-DSP float32 samples handed to the AudioTrack.
-                    qaTap?.push(block.samples, n)
+                    qaTap?.push(block.samples, n, written)
                     meter.onBlock(block.samples, n, OutputMeter.NO_POSITION, true)
                     lastBlockWallMs = System.currentTimeMillis()
                     copyIntoRing(block.samples, pending, cursor * 2, n * 2)
@@ -656,7 +660,9 @@ internal class EngineOutput(
     /** QA-only, default-OFF: arms a continuous tap of the exact post-DSP samples handed to the AudioTrack. */
     @Synchronized fun startQaPreSinkCapture(file: File) {
         stopQaPreSinkCapture()
-        qaTap = QaPreSinkWavTap(file).start()
+        val tap = QaPreSinkWavTap(file).start()
+        qaCaptureTimebase = tap::timebase
+        qaTap = tap
     }
 
     /** QA-only: disarms the pre-sink tap, patches the WAV header, and returns frames written (0 when not armed). */
@@ -703,6 +709,21 @@ internal class EngineOutput(
 }
 
 /**
+ * Where a QA capture sits on the engine's cumulative frame axis (the axis of `engine.script_started` and
+ * `engine.handover` frames). WAV frame k is engine frame [startFrame] + k only while [discontinuities] and
+ * [droppedFrames] are both 0; anything else makes the capture unusable for frame-exact checks.
+ */
+internal data class QaCaptureTimebase(
+    /** Engine frame of WAV sample 0, or -1 before the first block. */
+    val startFrame: Long,
+    /** Engine frame just past the last block offered to the tap, or -1 before the first block. */
+    val endFrame: Long,
+    val discontinuities: Long,
+    val droppedFrames: Long,
+    val failed: Boolean,
+)
+
+/**
  * QA-only continuous pre-sink WAV tap: 48 kHz, stereo, IEEE-float32.
  *
  * The audio writer thread pushes each post-DSP block into a preallocated bounded ring without blocking or
@@ -726,6 +747,13 @@ internal class QaPreSinkWavTap(private val file: File) {
 
     val droppedFrames: Long get() = dropped
 
+    // Written only by the audio writer thread in [push].
+    @Volatile private var firstEngineFrame = -1L
+    @Volatile private var nextEngineFrame = -1L
+    @Volatile private var breaks = 0L
+
+    fun timebase() = QaCaptureTimebase(firstEngineFrame, nextEngineFrame, breaks, dropped, failure != null)
+
     @Synchronized fun start(): QaPreSinkWavTap {
         if (started) return this
         file.parentFile?.mkdirs()
@@ -739,8 +767,11 @@ internal class QaPreSinkWavTap(private val file: File) {
     }
 
     /** Audio-thread entry point: copies up to the free ring space and drops overflow; never blocks or allocates. */
-    fun push(samples: FloatArray, frames: Int) {
+    fun push(samples: FloatArray, frames: Int, engineFrame: Long) {
         if (!started || frames <= 0) return
+        if (firstEngineFrame < 0) firstEngineFrame = engineFrame
+        else if (engineFrame != nextEngineFrame) breaks += 1
+        nextEngineFrame = engineFrame + frames
         val p = produced
         val c = consumed
         val free = capacityFrames - (p - c)

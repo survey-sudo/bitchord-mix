@@ -717,6 +717,9 @@ internal class EnginePlayer(
         return output?.stopQaPreSinkCapture() ?: 0L
     }
 
+    /** QA-only: engine-frame timebase of the current or last pre-sink capture; null when none was armed. */
+    internal fun qaCaptureTimebase(): QaCaptureTimebase? = output?.qaCaptureTimebase?.invoke()
+
     private fun matchesAnalysis(tape: Tape): Boolean =
         analyzer.analysisMatchesSource(tape.id, tape.sourceKey, tape.sourceHash, tape.canonical)
 

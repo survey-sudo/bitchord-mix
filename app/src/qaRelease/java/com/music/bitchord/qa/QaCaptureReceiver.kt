@@ -189,6 +189,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
         } else {
             0L
         }
+        // Engine-axis position of WAV sample 0, plus the counters that prove the axis stayed exact.
+        val timebase = engine?.let { withContext(Dispatchers.Main) { it.qaCaptureTimebase() } }
         synchronized(stateLock) {
             armed = false
             deadlineMs = 0L
@@ -208,6 +210,11 @@ class QaCaptureReceiver : BroadcastReceiver() {
             "armed" to "false",
             "path" to wav.absolutePath,
             "frames" to frames.toString(),
+            "captureStartFrame" to (timebase?.startFrame ?: -1L).toString(),
+            "captureEndFrame" to (timebase?.endFrame ?: -1L).toString(),
+            "captureDiscontinuities" to (timebase?.discontinuities ?: -1L).toString(),
+            "captureDroppedFrames" to (timebase?.droppedFrames ?: -1L).toString(),
+            "captureFailed" to (timebase?.failed ?: true).toString(),
             "bytes" to if (wav.isFile) wav.length().toString() else "0",
             "planWritten" to planWritten.toString(),
         )

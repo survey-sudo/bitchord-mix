@@ -117,10 +117,27 @@ class EngineOutputBatch6Test {
         val dir = Files.createTempDirectory("qa-tap-unstarted").toFile()
         val file = File(dir, "mix_capture.wav")
         val tap = QaPreSinkWavTap(file)
-        tap.push(FloatArray(960) { it.toFloat() }, 480)
+        tap.push(FloatArray(960) { it.toFloat() }, 480, 0L)
         assertEquals(0L, tap.close())
         assertFalse(file.exists())
         assertEquals(0L, tap.close())
+    }
+
+    @Test fun qaPreSinkTapReportsBreaksAndDropsOnTheEngineAxis() {
+        val dir = Files.createTempDirectory("qa-tap-axis").toFile()
+        val gap = QaPreSinkWavTap(File(dir, "gap.wav")).start()
+        assertEquals(QaCaptureTimebase(-1L, -1L, 0L, 0L, false), gap.timebase())
+        gap.push(FloatArray(960), 480, 1_000L)
+        gap.push(FloatArray(960), 480, 1_481L)
+        gap.close()
+        assertEquals(QaCaptureTimebase(1_000L, 1_961L, 1L, 0L, false), gap.timebase())
+
+        // One push larger than the 2 s ring must be counted, never silently shortened.
+        val frames = 96_010
+        val overflow = QaPreSinkWavTap(File(dir, "overflow.wav")).start()
+        overflow.push(FloatArray(frames * 2), frames, 0L)
+        assertEquals(96_000L, overflow.close())
+        assertEquals(QaCaptureTimebase(0L, frames.toLong(), 0L, 10L, false), overflow.timebase())
     }
 
     @Test fun qaPreSinkTapWritesExactFloatWavAndPatchesHeader() {
@@ -134,10 +151,11 @@ class EngineOutputBatch6Test {
         val second = FloatArray(blockFrames * 2) { i ->
             if (i % 2 == 0) -1.5f + i * 0.001f else 3.25f - i * 0.002f
         }
-        tap.push(first, blockFrames)
-        tap.push(second, blockFrames)
+        tap.push(first, blockFrames, 7_000_123L)
+        tap.push(second, blockFrames, 7_000_123L + blockFrames)
         val frames = tap.close()
         assertNull(tap.failure)
+        assertEquals(QaCaptureTimebase(7_000_123L, 7_000_123L + frames, 0L, 0L, false), tap.timebase())
         assertEquals((blockFrames * 2).toLong(), frames)
 
         val raw = file.readBytes()
