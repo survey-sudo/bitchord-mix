@@ -225,23 +225,32 @@ JNIEXPORT jint JNICALL ENGINE(collect)(JNIEnv*, jobject, jlong h) {
   return s.lateMs.exchange(0);
 }
 // QA/G4 diagnostics: render-callback duration histogram (p50/p95/p99/max us, count), event-queue
-// lostEvents, and ERB unmasker timing (last/max/total us, calls). All lock-free atomics read on
-// the caller's (control/QA) thread; the audio callback only increments them.
+// lostEvents, ERB unmasker timing (last/max/total us, calls), and (when out.length >= 14)
+// solo pre-reader / script pre-render counters (soloRingHits, soloDirectFallbacks,
+// preRenderFallbackBlocks, preRenderWaitEvents). All lock-free atomics read on the caller's
+// (control/QA) thread; the audio callback only increments them.
 JNIEXPORT void JNICALL ENGINE(callbackStats)(JNIEnv* env, jobject, jlong h, jlongArray out) {
   auto& s = stream(h);
-  if (!out || env->GetArrayLength(out) < 10) return;
+  if (!out) return;
+  const jsize len = env->GetArrayLength(out);
+  if (len < 10) return;
   int64_t hist[5] = {};
   s.callbackHistogram(hist);
   using Erb = bitchord::loopmix::vc108::ErbUnmasker;
-  jlong data[10] = {
+  jlong data[14] = {
       jlong(hist[0]), jlong(hist[1]), jlong(hist[2]), jlong(hist[3]), jlong(hist[4]),
       jlong(s.engine.lostEvents()),
       jlong((Erb::lastElapsedNs() + 999) / 1000),
       jlong((Erb::maxElapsedNs() + 999) / 1000),
       jlong((Erb::totalElapsedNs() + 999) / 1000),
       jlong(Erb::calls()),
+      jlong(s.engine.soloRingHits()),
+      jlong(s.engine.soloDirectFallbacks()),
+      jlong(s.engine.preRenderFallbackBlocks()),
+      jlong(s.engine.preRenderWaitEvents()),
   };
-  env->SetLongArrayRegion(out, 0, 10, data);
+  // Legacy callers passing len < 14 (including 11..13) receive the unchanged 10-value contract.
+  env->SetLongArrayRegion(out, 0, len >= 14 ? 14 : 10, data);
 }
 // Milliseconds of audio the producer had in hand ahead of the device at its tightest block since the
 // last call, or -1 when no block was produced. Reading it resets it.

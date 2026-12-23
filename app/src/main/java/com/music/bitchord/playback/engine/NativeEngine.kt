@@ -44,9 +44,9 @@ internal object NativeEngine {
     /** Tightest render-ahead in ms since the last call (-1 if none); resets on read. */
     external fun lead(handle: Long): Int
     /**
-     * QA/G4 diagnostics into [out] (10 values): callback p50Us, p95Us, p99Us, maxUs, callbackCount,
-     * lostEvents, ERB last/max/total elapsed us, ERB calls. Lock-free native atomics; never
-     * called from the audio thread.
+     * QA/G4 diagnostics on the control/QA thread. [out] length 10 preserves the legacy histogram,
+     * lostEvents and ERB view; length >= 14 appends soloRingHits, soloDirectFallbacks,
+     * preRenderFallbackBlocks and preRenderWaitEvents. No callback histogram is reset.
      */
     external fun callbackStats(handle: Long, out: LongArray)
     external fun poll(handle: Long, data: LongArray): String?

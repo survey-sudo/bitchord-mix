@@ -200,7 +200,7 @@ internal class EngineOutput(
     private val truePeakMeter = PreSinkTruePeakMeter()
     @Volatile var preSinkTruePeakDbtp: Float = -120f
         private set
-    private val callbackStatsBuf = LongArray(10)
+    private val callbackStatsBuf = LongArray(14)
     /** True while the writer is legitimately parked because playback is paused. */
     @Volatile var writerParked = true
         private set
@@ -672,7 +672,7 @@ internal class EngineOutput(
         return out
     }
 
-    fun callbackStats(): LongArray = fillCallbackStats(LongArray(10))
+    fun callbackStats(): LongArray = fillCallbackStats(LongArray(14))
 
     /** Refresh the process-wide QA diagnostics snapshot from this output (throttled by the poll loop). */
     fun refreshQaMetrics(throttleMs: Long = 100L) = EngineQaMetrics.refresh(this, throttleMs)

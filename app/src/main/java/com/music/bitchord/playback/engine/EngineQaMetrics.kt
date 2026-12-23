@@ -30,6 +30,15 @@ internal object EngineQaMetrics {
         private set
     @Volatile var erbCalls: Long = 0L
         private set
+    // Null means there is currently no engine handle to measure, never zero fallbacks.
+    @Volatile var soloRingHits: Long? = null
+        private set
+    @Volatile var soloDirectFallbacks: Long? = null
+        private set
+    @Volatile var preRenderFallbackBlocks: Long? = null
+        private set
+    @Volatile var preRenderWaitEvents: Long? = null
+        private set
     @Volatile var preSinkTruePeakDbtp: Float? = null
         private set
     @Volatile var routeType: String = "other"
@@ -39,13 +48,23 @@ internal object EngineQaMetrics {
     @Volatile var updatedAtElapsedMs: Long = 0L
         private set
 
-    private val stats = LongArray(10)
+    private val stats = LongArray(14)
     @Volatile private var lastRefreshElapsedMs = 0L
+
+    private fun clearMechanismCounters() {
+        // These counters are per native handle, not process-wide. Do not
+        // retain or invent an engine measurement when no handle exists.
+        soloRingHits = null
+        soloDirectFallbacks = null
+        preRenderFallbackBlocks = null
+        preRenderWaitEvents = null
+    }
 
     @Synchronized
     fun refresh(out: EngineOutput?, throttleMs: Long = 100L) {
         val now = SystemClock.elapsedRealtime()
         if (throttleMs > 0L && lastRefreshElapsedMs != 0L && now - lastRefreshElapsedMs < throttleMs) {
+            if (out == null) clearMechanismCounters()
             refreshRouteAndPeak(out)
             return
         }
@@ -62,6 +81,12 @@ internal object EngineQaMetrics {
             erbMaxUs = stats[7]
             erbTotalUs = stats[8]
             erbCalls = stats[9]
+            soloRingHits = stats[10]
+            soloDirectFallbacks = stats[11]
+            preRenderFallbackBlocks = stats[12]
+            preRenderWaitEvents = stats[13]
+        } else {
+            clearMechanismCounters()
         }
         refreshRouteAndPeak(out)
         updatedAtElapsedMs = now
@@ -88,6 +113,10 @@ internal object EngineQaMetrics {
             "erbMaxUs" to erbMaxUs,
             "erbTotalUs" to erbTotalUs,
             "erbCalls" to erbCalls,
+            "soloRingHits" to soloRingHits,
+            "soloDirectFallbacks" to soloDirectFallbacks,
+            "preRenderFallbackBlocks" to preRenderFallbackBlocks,
+            "preRenderWaitEvents" to preRenderWaitEvents,
             "preSinkTruePeakDbtp" to preSinkTruePeakDbtp,
             "routeType" to routeType,
             "routeCeilingDbtp" to routeCeilingDbtp,

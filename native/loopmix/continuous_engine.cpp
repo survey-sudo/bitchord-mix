@@ -540,6 +540,18 @@ void ContinuousEngine::registerSoloTape(const std::shared_ptr<TapeSource>& tape)
 void ContinuousEngine::unregisterSoloTape(const TapeSource* tape) {
   if (!tape) return;
   std::lock_guard<std::mutex> lock(soloMutex_);
+  for (int s = 0; s < 2; ++s) {
+    if (!soloProd_[s].pinned) continue;
+    if (soloProd_[s].pinTape == tape) {
+      soloProd_[s].pinned = false;
+      soloProd_[s].pinTape = nullptr;
+      soloProd_[s].pinPrevTape = nullptr;
+    } else if (soloProd_[s].pinPrevTape == tape) {
+      // Clear stale pre-command raw pointer so address reuse cannot stall the worker,
+      // while preserving the active pin on the still-registered pinTape.
+      soloProd_[s].pinPrevTape = nullptr;
+    }
+  }
   for (auto it = soloRegistry_.begin(); it != soloRegistry_.end(); ++it) {
     if (it->first == tape) { soloRegistry_.erase(it); return; }
   }
@@ -630,6 +642,13 @@ bool ContinuousEngine::produceSoloBlock(int slot) {
       prod.lastTarget = targetFrame;
     } else {
       prod.lastTarget = targetFrame;
+    }
+    // Standby deck only needs a half-ring pre-fill (~341 ms), leaving room for
+    // an immediate synchronous 32-block primeSolo() from armScript() without
+    // hitting ring-full before the next renderBlock reclaims old-epoch slots.
+    if (slot != active) {
+      const uint64_t consumed = solo_[slot].consumed.load(std::memory_order_acquire);
+      if (prod.seqNext - consumed >= static_cast<uint64_t>(kSoloBlocks / 2)) return false;
     }
     return fillSoloBlockLocked(slot, *tape);
   }
@@ -774,10 +793,20 @@ bool ContinuousEngine::armScript(std::shared_ptr<PreparedScript> script) {
   // so the first running block is already buffered when the origin arrives.
   resetPreRender(*script);
   PreparedScript* rawScript = script.get();
+  std::shared_ptr<TapeSource> primeInTape = script->inTape;
+  const int64_t handoverInFrame = std::max<int64_t>(0, script->handoverInSourceFrame);
   auto* resource = retain({}, std::move(script));
   if (!resource) return false;
   if (commands_.push({Command::ARM, resource})) {
     attachPreRender(rawScript);
+    if (primeInTape) {
+      prefetchWindow(primeInTape.get(), handoverInFrame,
+                     handoverInFrame + int64_t(sampleRate_) * 48);
+      // Register and prime the script's incoming tape on the control thread so
+      // post-handover solo playback hits the off-audio pre-reader ring immediately.
+      primeSolo(1 - publishedActiveDeck_.load(std::memory_order_acquire), primeInTape,
+                handoverInFrame);
+    }
     return true;
   }
   resources_.pop_back();
@@ -831,12 +860,19 @@ bool ContinuousEngine::seekActiveDeck(int64_t sourceFrame, float gain) {
   // the prefetch. No match just skips the optimization (collectRetired's
   // rolling prefetch follows the published source frame after the seek).
   const TapeSource* active = publishedActiveTape_.load(std::memory_order_acquire);
-  const auto found = active ? std::find_if(resources_.begin(), resources_.end(),
-                            [active](const auto& item) { return item->tape.get() == active; })
-                            : resources_.end();
-  if (found != resources_.end()) {
+  std::shared_ptr<TapeSource> activeOwner;
+  if (active) {
+    for (const auto& item : resources_) {
+      if (item->tape.get() == active) { activeOwner = item->tape; break; }
+      if (item->script && item->script->inTape.get() == active) {
+        activeOwner = item->script->inTape;
+        break;
+      }
+    }
+  }
+  if (activeOwner) {
     prefetchWindow(active, sourceFrame, sourceFrame + int64_t(sampleRate_) * 48);
-    primeSolo(publishedActiveDeck_.load(std::memory_order_acquire), (*found)->tape,
+    primeSolo(publishedActiveDeck_.load(std::memory_order_acquire), activeOwner,
               std::max<int64_t>(0, sourceFrame));
   }
   return true;
@@ -868,10 +904,26 @@ void ContinuousEngine::collectRetired() {
     if (found != resources_.end()) {
       // Quiesce the pre-render worker before the script's memory is released.
       if ((*found)->script) detachPreRender((*found)->script.get());
-      // The solo registry copy is the worker's lifetime guarantee; drop it
-      // under the producer mutex before the Resource's own ref goes away.
-      if ((*found)->tape) unregisterSoloTape((*found)->tape.get());
+      // Record tapes owned by this retiring Resource before erasing it.
+      const TapeSource* retiringTape = (*found)->tape.get();
+      const TapeSource* retiringScriptIn =
+          (*found)->script ? (*found)->script->inTape.get() : nullptr;
       resources_.erase(found);
+      // Unregister a tape from the solo pre-reader only after its last live
+      // owner in resources_ retires (a deck Resource and a script Resource may
+      // share the same TapeSource, and the active deck inherits script->inTape).
+      auto stillOwned = [this](const TapeSource* raw) {
+        if (!raw) return true;
+        for (const auto& item : resources_) {
+          if (item->tape.get() == raw) return true;
+          if (item->script && item->script->inTape.get() == raw) return true;
+        }
+        return false;
+      };
+      if (retiringTape && !stillOwned(retiringTape)) unregisterSoloTape(retiringTape);
+      if (retiringScriptIn && retiringScriptIn != retiringTape && !stillOwned(retiringScriptIn)) {
+        unregisterSoloTape(retiringScriptIn);
+      }
     }
   }
   // Rolling readahead, control thread only (never the audio thread): the
@@ -890,10 +942,14 @@ void ContinuousEngine::collectRetired() {
         item->tape->prefetch(item->controlStartFrame, int64_t(sampleRate_) * 8);
     }
     if (item->script) {
-      prefetchWindow(item->script->outTape.get(), item->script->outStartSourceFrame,
-                     item->script->outEndSourceFrame);
-      prefetchWindow(item->script->inTape.get(), item->script->inStartSourceFrame,
-                     item->script->handoverInSourceFrame);
+      if (item->script->inTape && item->script->inTape.get() == active) {
+        item->script->inTape->prefetch(publishedSource, int64_t(sampleRate_) * 8);
+      } else {
+        prefetchWindow(item->script->outTape.get(), item->script->outStartSourceFrame,
+                       item->script->outEndSourceFrame);
+        prefetchWindow(item->script->inTape.get(), item->script->inStartSourceFrame,
+                       item->script->handoverInSourceFrame);
+      }
     }
   }
 }
@@ -1601,6 +1657,18 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
     } else starvedReported_ = false;
     engineFrame_ += sub;
     offset += sub;
+  }
+  // Reclaim stale pre-retarget blocks in the idle standby solo ring so repeated
+  // arm/withdraw/loadNextDeck cycles on the standby slot never fill the ring
+  // before the standby deck becomes active (single-writer on solo_[].consumed).
+  if (preEnabled && !fallbackRunning_) {
+    const int idleSlot = 1 - activeDeck_;
+    auto& ring = solo_[idleSlot];
+    const uint64_t base = ring.epochBase.load(std::memory_order_acquire);
+    if (ring.consumed.load(std::memory_order_relaxed) < base) {
+      ring.consumed.store(base, std::memory_order_release);
+      soloCons_[idleSlot].started = false;
+    }
   }
   publishedSource_.store(decks_[activeDeck_].sourceFrame, std::memory_order_release);
   publishedActiveTape_.store(decks_[activeDeck_].tape, std::memory_order_release);
