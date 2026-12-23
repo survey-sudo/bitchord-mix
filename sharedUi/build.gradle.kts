@@ -91,6 +91,15 @@ kotlin {
         jvmTest.dependencies {
             implementation(kotlin("test"))
             implementation("junit:junit:4.13.2")
+            // The native half of the skiko that ui-desktop resolves, for the
+            // tests that draw. Tests only: the desktop app brings its own.
+            val os = System.getProperty("os.name").lowercase()
+            val target = when {
+                "mac" in os -> "macos"
+                "win" in os -> "windows"
+                else -> "linux"
+            } + if (System.getProperty("os.arch") in setOf("aarch64", "arm64")) "-arm64" else "-x64"
+            runtimeOnly("org.jetbrains.skiko:skiko-awt-runtime-$target:0.150.1")
         }
         androidMain.dependencies {
             // The phone's own versions, so nothing here moves them.
