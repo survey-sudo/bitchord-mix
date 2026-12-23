@@ -744,6 +744,29 @@ class TrackAnalyzer(
     private val liveStemRequests = AtomicLong()
 
     /**
+     * Wave 6 stem scheduling: every separation lane carries an explicit purpose
+     * and cutoff. [stemScheduleGate] stops prefetch once its pair's target is
+     * issued, stops everything for a pair at miss/commit/start/handover, keeps
+     * later-pair prefetch off the cores between commit and handover, and refuses
+     * a target window whose measured estimate cannot beat its cutoff.
+     * [stemTimingTracker] learns the estimate from completed windows only.
+     */
+    private val stemScheduleGate = StemScheduleGate()
+    private val stemTimingTracker = StemTimingTracker()
+
+    /** EnginePlayer issued the exact target windows for this pair (stem_target). */
+    fun onStemTargetIssued(outId: String, inId: String) = stemScheduleGate.onTargetIssued(outId to inId)
+
+    /** The pair missed, committed, started, or handed over: no stem purpose remains. */
+    fun onStemPairClosed(outId: String, inId: String) = stemScheduleGate.onPairClosed(outId to inId)
+
+    /** Script committed: later-pair prefetch waits until handover completes. */
+    fun onStemCommitHandoverStart() = stemScheduleGate.onCommitHandoverStart()
+
+    /** Handover done: prefetch may resume for the next pair. */
+    fun onStemHandover() = stemScheduleGate.onHandover()
+
+    /**
      * Stem separations currently executing (prefetch lane and live two-stage).
      * The idle reap must never fire while this is non-zero: its release closes
      * the stem engine's sessions and clears the caches a running separation
@@ -755,6 +778,7 @@ class TrackAnalyzer(
     internal suspend fun prepareEngineStems(
         a: Tape, b: Tape, outBounds: Pair<Double, Double>?, inBounds: Pair<Double, Double>?,
         stillWanted: () -> Boolean,
+        cutoffMs: Long? = null,
     ) {
         if (!stemsEnabled() || !stillWanted()) return
         fun window(tape: Tape, bounds: Pair<Double, Double>) = PendingStemWindow(
@@ -763,8 +787,16 @@ class TrackAnalyzer(
         if (windows.isEmpty()) return
         liveStemRequests.incrementAndGet()
         try {
+            // Intent telemetry: what was wanted, for which recipe window, against
+            // which cutoff — execution outcomes carry the same detail keys.
+            windows.forEach { w ->
+                stemTelemetry(a.id, b.id, w.trackId, w.start, "schedule", 0, "target_wanted",
+                    detail = "purpose=target cutoffMs=$cutoffMs windowSec=${w.end - w.start}")
+            }
             runStemWindows(a.id, b.id, 48_000, windows,
-                stemMemoryGeneration.get(), fourStemWanted(background = true), stillWanted, live = true)
+                stemMemoryGeneration.get(), fourStemWanted(background = true), stillWanted, live = true,
+                purpose = StemPurpose.TARGET, cutoffMs = cutoffMs,
+                positionMs = { if (playbackTrackId() == a.id) playbackPositionMs() else null })
         } finally {
             liveStemRequests.decrementAndGet()
         }
@@ -806,7 +838,12 @@ class TrackAnalyzer(
             try {
                 // The prefetch owns its relevance: it stays wanted until a different pair replaces it.
                 // An analysis cancel (a timed-out or retried prep) is not a reason to throw away SCNet.
-                if (preparePairAndStems(outId, inId, sampleRate, stillWanted = { stemPrefetchPair == pair })) synchronized(this@TrackAnalyzer) {
+                // Wave 6: and until the schedule gate says its purpose is gone (target
+                // issued for this pair, pair closed, commit→handover interval).
+                if (preparePairAndStems(outId, inId, sampleRate, stillWanted = {
+                        stemPrefetchPair == pair &&
+                            stemScheduleGate.decide(StemPurpose.PREFETCH, outId to inId, null, null) == StemGateDecision.RUN
+                    })) synchronized(this@TrackAnalyzer) {
                     if (stemPrefetchPair == pair) stemPrefetchComplete = true
                 }
             } catch (cancelled: CancellationException) {
@@ -925,7 +962,20 @@ class TrackAnalyzer(
     private suspend fun runStemWindows(
         outId: String, inId: String, sampleRate: Int, pending: List<PendingStemWindow>,
         memoryGeneration: Long, requireFourStems: Boolean, stillWanted: (() -> Boolean)?, live: Boolean = false,
+        purpose: StemPurpose = StemPurpose.PREFETCH, cutoffMs: Long? = null,
+        positionMs: () -> Long? = { null },
     ): Boolean {
+        val pair = outId to inId
+        // Remaining time before this job's cutoff, in the caller's timeline;
+        // null when unknown (estimate then never refuses).
+        fun remainingMs(): Long? {
+            val cutoff = cutoffMs ?: return null
+            val pos = positionMs() ?: return null
+            return (cutoff - pos).coerceAtLeast(0L)
+        }
+        fun gateDecision(windowSec: Double): StemGateDecision = stemScheduleGate.decide(
+            purpose, pair, stemTimingTracker.estimateMs(windowSec), remainingMs(),
+        )
         // Wave 5 PSS: hold the idle reap off for the whole stem lane, then
         // re-arm it on exit (below) — stem completion is a reap trigger the
         // analysis-finish path cannot see.
@@ -942,6 +992,21 @@ class TrackAnalyzer(
             if (version != null && stemSeparator.hasCachedCoverage(stemAssetKey(id, version), sampleRate, start, end, wantFourForWindow)) {
                 stemTelemetry(outId, inId, id, start, "window", 0, "covered")
                 continue
+            }
+            // Wave 6 schedule gate: never start a window whose purpose is gone
+            // (target issued for this pair, pair closed, commit→handover) or
+            // whose measured estimate cannot beat the target cutoff. Cached
+            // coverage above never consults the gate. Partial-overlap reuse is
+            // deliberately not attempted for the uncovered remainder: separation
+            // chunk framing depends on the region start, so splicing a cached
+            // tile's stems with a fresh remainder would change samples at the
+            // seam — only full containment (the covered check) is sample-exact.
+            val gate = gateDecision(end - start)
+            if (gate != StemGateDecision.RUN) {
+                stemTelemetry(outId, inId, id, start, "schedule", 0, "refused",
+                    detail = "purpose=${purpose.name.lowercase()} decision=$gate " +
+                        "estMs=${stemTimingTracker.estimateMs(end - start)} remainingMs=${remainingMs()} cutoffMs=$cutoffMs")
+                return false
             }
             val deferReason = freshStemDeferReason(outId)
             if (deferReason != null) {
@@ -993,6 +1058,10 @@ class TrackAnalyzer(
                                 !continuation.isActive -> "cancelled"
                                 released || stopped -> "stopped"
                                 !wanted() -> "pair_changed"
+                                // Wave 6: purpose gone or estimate now misses the cutoff
+                                // mid-window (target issued under a prefetch, pair
+                                // closed, commit reached, remaining time spent).
+                                gateDecision(end - start) != StemGateDecision.RUN -> "schedule_stop"
                                 memoryGeneration != stemMemoryGeneration.get() -> "memory_generation"
                                 !npuStemBridge.canPrepareStems() -> "stems_unavailable"
                                 token.isCancelled -> "token_cancelled"
@@ -1044,6 +1113,9 @@ class TrackAnalyzer(
                                     // permanently complete prefetch while Stage B is still available.
                                     windowReady.set(stems != null && !abort() &&
                                         (stems.stemCount >= 4 || !wantFourForWindow || !stemSeparator.fourStemAllowed()))
+                                    // Wave 6: a completed window is a measured sample for the
+                                    // schedule gate's estimate (decode + separation wall time).
+                                    if (stems != null) stemTimingTracker.record(end - start, elapsedNow() - began)
                                     stemTelemetry(outId, inId, id, start, "window", elapsedNow() - began, status,
                                         stems?.stemCount ?: 0, detail = abortCause.get())
                                     if (stems != null && !abort()) runCatching { onStemCacheUpdated?.invoke(id) }

@@ -1403,6 +1403,9 @@ internal class EnginePlayer(
         frozen: PreparedPair?, a: Tape, b: Tape, out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
         val gen = dry.generation
         fun missed(reason: String, detail: String = "") {
+            // Wave 6: a miss closes this pair's stem purpose in the schedule gate,
+            // so neither lane keeps separating for it after this point.
+            analyzer.onStemPairClosed(a.id, b.id)
             if (generation == gen) log("STEM_UPGRADE_MISSED",
                 "reason=$reason $detail recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs}")
         }
@@ -1425,8 +1428,12 @@ internal class EnginePlayer(
             missed(expiryReason() ?: "expired", "posMs=${out.source / 48} cutoffMs=$cutoff")
             return
         }
+        // Wave 6: issuing the target supersedes generic prefetch for this pair in
+        // the schedule gate (its tiles no longer serve any purpose the exact
+        // windows do not), and arms the pair's cutoff for measured estimates.
+        analyzer.onStemTargetIssued(a.id, b.id)
         log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs} samePlan=${hint.samePlan} " +
-            "decks=${hint.requiredStemDecks.joinToString(",")}")
+            "decks=${hint.requiredStemDecks.joinToString(",")} purpose=target cutoffMs=$cutoff")
         scope.launch {
             try {
                 val targeted = withContext(Dispatchers.Default) {
@@ -1435,7 +1442,7 @@ internal class EnginePlayer(
                             frozen.outRegion?.assetVersion != a.asset || frozen.inRegion?.assetVersion != b.asset) return@withContext false
                         StemWindowPlanner.frozenStemWindows(frozen) ?: return@withContext false
                     } else hint.estimatedWindows(a.seconds, b.seconds)
-                    analyzer.prepareEngineStems(a, b, outgoing, incoming) { !expired() }
+                    analyzer.prepareEngineStems(a, b, outgoing, incoming, { !expired() }, cutoffMs = cutoff)
                     true
                 }
                 if (!targeted) {
@@ -1589,7 +1596,16 @@ internal class EnginePlayer(
                 attempt = MixMachine.engineStep(true, null, attempt)
                 plan()
             }
-            "SCRIPT_COMMITTED" -> if (v[2] == generation) { committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null }
+            "SCRIPT_COMMITTED" -> if (v[2] == generation) {
+                committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null
+                // Wave 6 schedule gate: this pair's stem purpose ends at commit, and
+                // later-pair prefetch stays off the cores until handover.
+                analyzer.onStemCommitHandoverStart()
+                active?.let { a -> incoming?.let { b -> analyzer.onStemPairClosed(a.id, b.id) } }
+            }
+            "SCRIPT_STARTED" -> if (v[2] == generation) {
+                active?.let { a -> incoming?.let { b -> analyzer.onStemPairClosed(a.id, b.id) } }
+            }
             "FALLBACK_ARMED" -> if (v[2] == generation) crossfadeArmedGeneration = v[2]
             "FALLBACK_STARTED" -> if (v[2] == generation) { fading = true; attempt = EngineStep.CROSSFADE }
             "FALLBACK_REFUSED" -> if (v[2] == generation) {
@@ -1611,6 +1627,11 @@ internal class EnginePlayer(
                 boundaryIn = heardIn
                 boundaryTimeline = timeline
                 boundaryWasFallbackFade = name == "GAPLESS_BOUNDARY" && info.endsWith("|fallback_fade")
+                // Wave 6 schedule gate: the commit→handover interval ends here;
+                // prefetch for the next pair may resume. The handed-over pair is
+                // closed (roles swap in cross(), after this event is recorded).
+                analyzer.onStemHandover()
+                active?.let { a -> incoming?.let { b -> analyzer.onStemPairClosed(a.id, b.id) } }
             }
         }
     }
