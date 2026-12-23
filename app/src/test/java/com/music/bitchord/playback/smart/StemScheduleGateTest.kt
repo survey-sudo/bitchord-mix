@@ -268,13 +268,17 @@ class StemScheduleGateTest {
         s.replan.record(2_000L, frozenPlan = true)
         assertEquals(2_000L, s.replan.estimateMs(frozenPlan = true))
         assertEquals(13_600L, s.replan.estimateMs(frozenPlan = false))
-        // Unknown replan (nothing measured yet): never refuse on a partial estimate.
+        // Unknown replan counts as 0 (review-2 N2): the rate-only lower bound
+        // still refuses, and never wrongly — it omits only the replan.
         val fresh = StemSchedule()
         val freshToken = target(fresh)
         fresh.timings.record(audioSeconds = 48.0, elapsedMs = 62_700L)
-        assertNull(fresh.estimatedRemainingMs(bothDecks, elapsedInWindowMs = 0L, frozenPlan = false))
         assertEquals(
-            StemGateDecision.RUN,
+            73_150L,
+            fresh.estimatedRemainingMs(bothDecks, elapsedInWindowMs = 0L, frozenPlan = false),
+        )
+        assertEquals(
+            StemGateDecision.STOP_ESTIMATED_LATE,
             fresh.admission(StemPurpose.TARGET, freshToken, bothDecks, remainingMs = 1_000L, frozenPlan = false),
         )
         val blind = StemSchedule()
@@ -403,13 +407,29 @@ class StemScheduleGateTest {
 
     @Test
     fun leadRuleNeverAppliesToTarget() {
-        // M2: the 45 s lead rule gates prefetch admission only; an admitted
-        // target is governed by its cutoff + estimate (thermal/battery/memory
-        // still apply through the same deferReason).
-        assertEquals(Long.MAX_VALUE, leadTimeForPurpose(StemPurpose.TARGET, leadMs = 1_000L))
-        assertEquals(Long.MAX_VALUE, leadTimeForPurpose(StemPurpose.TARGET, leadMs = null))
-        assertEquals(1_000L, leadTimeForPurpose(StemPurpose.PREFETCH, leadMs = 1_000L))
-        assertNull(leadTimeForPurpose(StemPurpose.PREFETCH, leadMs = null))
+        // M2 + review-2 N2: lead gates prefetch always; a target only at the
+        // START while the separation rate is unmeasured; never mid-window.
+        assertEquals(
+            Long.MAX_VALUE,
+            leadTimeForPurpose(StemPurpose.TARGET, leadMs = 1_000L, rateMeasured = true, admission = true),
+        )
+        assertEquals(
+            Long.MAX_VALUE,
+            leadTimeForPurpose(StemPurpose.TARGET, leadMs = 1_000L, rateMeasured = false, admission = false),
+        )
+        assertEquals(
+            Long.MAX_VALUE,
+            leadTimeForPurpose(StemPurpose.TARGET, leadMs = null, rateMeasured = true, admission = true),
+        )
+        assertEquals(
+            1_000L,
+            leadTimeForPurpose(StemPurpose.TARGET, leadMs = 1_000L, rateMeasured = false, admission = true),
+        )
+        assertEquals(
+            1_000L,
+            leadTimeForPurpose(StemPurpose.PREFETCH, leadMs = 1_000L, rateMeasured = true, admission = false),
+        )
+        assertNull(leadTimeForPurpose(StemPurpose.PREFETCH, leadMs = null, rateMeasured = true, admission = true))
 
         assertEquals(
             "lead",
@@ -424,9 +444,24 @@ class StemScheduleGateTest {
             StemBudgetGate.deferReason(
                 thermalStatus = StemBudgetGate.NOMINAL_THERMAL_STATUS,
                 batteryPercent = 100,
-                leadTimeMs = leadTimeForPurpose(StemPurpose.TARGET, leadMs = 1_000L),
+                leadTimeMs = leadTimeForPurpose(
+                    StemPurpose.TARGET, leadMs = 1_000L, rateMeasured = true, admission = true,
+                ),
                 peakIncrementBytes = 0L,
             ),
+        )
+        // Unmeasured replan counts as 0 (lower bound): rate-only estimate
+        // still refuses work that cannot fit.
+        val s = StemSchedule()
+        val token = target(s)
+        s.timings.record(audioSeconds = 48.0, elapsedMs = 62_700L)
+        assertEquals(
+            73_150L,
+            s.estimatedRemainingMs(listOf(28.0, 28.0), elapsedInWindowMs = 0L, frozenPlan = false),
+        )
+        assertEquals(
+            StemGateDecision.STOP_ESTIMATED_LATE,
+            s.admission(StemPurpose.TARGET, token, listOf(28.0, 28.0), remainingMs = 1_000L, frozenPlan = false),
         )
     }
 

@@ -1084,7 +1084,10 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             val cancelled = AtomicBoolean(false)
             val resumed = AtomicBoolean(false)
             val computeDeadlineNs = AtomicLong(Long.MAX_VALUE)
-            val stemToken = DjmixHeavyJobLock.openStemWork(gen)
+            // Token opens synchronously here and preLockAbort checks host.isAborted(gen),
+            // so remembered cancels (generation-keyed, collision-prone across test
+            // instances with per-instance counters) must not pre-cancel this token.
+            val stemToken = DjmixHeavyJobLock.openStemWork(gen, honorRememberedCancels = false)
             val preLockAbort = {
                 cancelled.get() || stemToken.isCancelled || host.isAborted(gen) ||
                     !host.canUseStems() || !host.awaitPrepThermalBudget(gen) || !freshBudgetOk()

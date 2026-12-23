@@ -151,6 +151,7 @@ import com.music.bitchord.data.sources.SourceRegistry
 import com.music.bitchord.download.Downloads
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import com.music.bitchord.data.Http
@@ -1210,6 +1211,15 @@ class PlaybackService : MediaLibraryService() {
      */
     private val playerPositionMsSnapshot = AtomicLong(0L)
     private val playerMediaIdSnapshot = AtomicReference<String?>(null)
+
+    /**
+     * Play-state snapshot for background threads (stem schedule gate): the live
+     * player's `playWhenReady` is main/looper-confined in media3 and throws off
+     * that thread, so analysis/stem threads must only read this atomic, written
+     * on the main thread by [refreshPlayerPositionSnapshot] and by the
+     * play-state listener — the same pattern as the position snapshot above.
+     */
+    private val playerPlayWhenReadySnapshot = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val playerPositionSnapshotTick = object : Runnable {
         override fun run() {
@@ -1236,6 +1246,8 @@ class PlaybackService : MediaLibraryService() {
         }
         playerPositionMsSnapshot.set(posMs.coerceAtLeast(0L))
         playerMediaIdSnapshot.set(runCatching { activePlayer?.currentMediaItem?.mediaId }.getOrNull())
+        // Same main-thread confinement: never read playWhenReady off this thread.
+        playerPlayWhenReadySnapshot.set(runCatching { activePlayer?.playWhenReady ?: false }.getOrDefault(false))
     }
 
     private var crossfade: CrossfadeController? = null
@@ -1385,7 +1397,7 @@ class PlaybackService : MediaLibraryService() {
         this, AudioCache,
         playbackTrackId = { playerMediaIdSnapshot.get() },
         playbackPositionMs = { playerPositionMsSnapshot.get() },
-        playbackActive = { activePlayer?.playWhenReady ?: false },
+        playbackActive = { playerPlayWhenReadySnapshot.get() },
     )
 
     private val lyricLinesByTrack = java.util.concurrent.ConcurrentHashMap<String, List<LyricLine>>()
@@ -1863,6 +1875,9 @@ class PlaybackService : MediaLibraryService() {
          * on the audio, which is what the media notification shows too.
          */
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            // Main-thread callback: keep the background-readable snapshot current
+            // even between position ticks (resume flips it immediately).
+            playerPlayWhenReadySnapshot.set(playWhenReady)
             // A pause or resume the listener asked for, or one that arrived
             // from a headset, the notification or audio focus. The queue
             // running out is not a pause: the next track is about to arrive.

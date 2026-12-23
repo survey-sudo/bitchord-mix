@@ -100,12 +100,17 @@ object DjmixHeavyJobLock {
     /**
      * Opens the token Lane 2 will poll, scoped to [generation]. Replaces any previous token.
      * If [generation] was already cancelled while this job waited to start, the
-     * returned token is pre-cancelled so the job skips native work entirely.
+     * returned token is pre-cancelled so the job skips native work entirely —
+     * unless [honorRememberedCancels] is false. Callers that open their token
+     * synchronously at submit time (StemWindowPlanner.separateBounded) opt out:
+     * remembered cancels are keyed by generation numbers that are unique in
+     * production but reuse small values across unit-test instances, and their
+     * own `isAborted(generation)` check already covers the tiny open race.
      */
-    fun openStemWork(generation: Long = -1L): StemCancellationToken {
+    fun openStemWork(generation: Long = -1L, honorRememberedCancels: Boolean = true): StemCancellationToken {
         val token = StemCancellationToken(generation)
         activeStemToken.set(token)
-        if (generation >= 0L && generation in cancelledGenerations) token.cancel()
+        if (honorRememberedCancels && generation >= 0L && generation in cancelledGenerations) token.cancel()
         return token
     }
 

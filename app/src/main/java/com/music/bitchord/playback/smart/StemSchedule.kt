@@ -24,9 +24,11 @@ package com.music.bitchord.playback.smart
  * its own full-window estimate. An estimate stop can still fire when later
  * windows plus replan no longer fit before the cutoff — that is estimation
  * doing its job, distinct from the hard cutoff (the caller's deadline, which
- * applies regardless). Unknown estimates never refuse. A prefetch held by
+ * applies regardless). An unmeasured separation rate never refuses; an
+ * unmeasured replan counts as 0 (lower bound). A prefetch held by
  * commit→handover waits (yield) instead of refusing, and resumes by itself
- * when the hold expires; it is never dropped and never polls.
+ * when the hold expires; it is never dropped (it waits in the existing
+ * admission poll, holding no lane or permit).
  *
  * Musical selection is untouched: the gate never chooses recipes or windows.
  * Cached stems never consult the gate (callers check coverage first).
@@ -116,9 +118,22 @@ internal class StemReplanTracker {
 internal fun shouldRecordTimingSample(status: String, windowReady: Boolean, tokenCurrent: Boolean): Boolean =
     status == "computed" && windowReady && tokenCurrent
 
-/** The 45 s lead rule applies to prefetch admission only, never to an admitted target. */
-internal fun leadTimeForPurpose(purpose: StemPurpose, leadMs: Long?): Long? =
-    if (purpose == StemPurpose.TARGET) Long.MAX_VALUE else leadMs
+/**
+ * The 45 s lead rule: always for prefetch; for a target only at the START
+ * (admission) and only while the separation rate is unmeasured (no estimate
+ * exists to judge the cutoff with). Never mid-window, so an admitted target
+ * is never killed by the lead rule shortening as playback advances.
+ */
+internal fun leadTimeForPurpose(
+    purpose: StemPurpose,
+    leadMs: Long?,
+    rateMeasured: Boolean,
+    admission: Boolean,
+): Long? = when {
+    purpose == StemPurpose.PREFETCH -> leadMs
+    admission && !rateMeasured -> leadMs
+    else -> Long.MAX_VALUE
+}
 
 /**
  * Purpose/cutoff state for both lanes plus the measured estimators. Thread-safe;
@@ -208,7 +223,10 @@ internal class StemSchedule {
      * Estimated remaining work for a target: the current window's remaining
      * estimate (full estimate minus elapsed, floored at 0) plus every later
      * *uncached* required window plus the measured replan for this plan kind —
-     * or null when any component is unmeasured (unknown estimates never refuse).
+     * or null when the separation rate is unmeasured. An unmeasured replan
+     * counts as 0: the sum is then a lower bound, so it can never refuse
+     * work that would actually fit (it can only miss a refusal it could not
+     * have justified anyway).
      *
      * @param remainingWindowSecs seconds of audio per remaining uncached window,
      *   current window first. Cached windows must already be excluded by the
@@ -217,7 +235,7 @@ internal class StemSchedule {
      */
     fun estimatedRemainingMs(remainingWindowSecs: List<Double>, elapsedInWindowMs: Long, frozenPlan: Boolean): Long? {
         if (remainingWindowSecs.isEmpty()) return null
-        val replanMs = replan.estimateMs(frozenPlan) ?: return null
+        val replanMs = replan.estimateMs(frozenPlan) ?: 0L
         var total = replanMs
         for ((index, sec) in remainingWindowSecs.withIndex()) {
             val est = timings.estimateMs(sec) ?: return null

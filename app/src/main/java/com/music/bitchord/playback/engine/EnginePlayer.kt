@@ -1462,8 +1462,9 @@ internal class EnginePlayer(
                 if (scheduleRefused) {
                     // The gate refused/stopped the windows (purpose gone or measured
                     // estimate cannot beat the cutoff): the replan below could only
-                    // miss without its stems, so skip it and report the true reason.
-                    missed("schedule_refused", "posMs=${out.source / 48} cutoffMs=$cutoff")
+                    // miss without its stems, so skip it and report the true reason
+                    // (expiry first: committed/deadline stops are not refusals).
+                    missed(expiryReason() ?: "schedule_refused", "posMs=${out.source / 48} cutoffMs=$cutoff")
                     return@launch
                 }
                 if (!targeted) {
@@ -1593,11 +1594,9 @@ internal class EnginePlayer(
                     log("ANALYSIS_REPLAN_ARMED", "plan=${anchor?.planId} technique=${anchor?.choreography?.technique}")
                     // H3: the anchor this stem target was computed for is replaced;
                     // close the attempt so separation stops instead of running to
-                    // a pointless anchor_changed miss.
-                    active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
-                } else {
-                    // SWAP_REFUSED for the replan script: the old target's plan is
-                    // being replaced by the follow-up plan() — close it too.
+                    // a pointless anchor_changed miss. On SWAP_REFUSED the engine
+                    // keeps the old armed anchor, so the target stays valid and
+                    // must NOT be closed here (review 2, N3).
                     active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
                 }
             }
@@ -2032,7 +2031,9 @@ internal class EnginePlayer(
                 log("USER_SEEK", "source=$frame keptArmed=$keptArmed plan=${anchor?.planId}")
                 // In-place seek with the script kept armed: generation is unchanged,
                 // so revive this attempt in the schedule gate (a prior closure must
-                // not keep the pair closed for prefetch forever).
+                // not keep the pair closed for prefetch forever). Note (review 2,
+                // N5): this only reopens the gate — no new target is issued here,
+                // so a stopped upgrade is not retried by the revive itself.
                 active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptRevived(a.id, b.id, generation) } }
                 invalidateState()
                 // The seek cleared the native safety-net fade; give it back from the new position.

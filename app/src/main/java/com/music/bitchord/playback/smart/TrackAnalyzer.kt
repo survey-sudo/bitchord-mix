@@ -838,7 +838,11 @@ class TrackAnalyzer(
      * `stem_memory_budget` (telemetry detail `budget_stem_memory_budget`) before any
      * decode or session opens.
      */
-    private fun freshStemDeferReason(outId: String, purpose: StemPurpose = StemPurpose.PREFETCH): String? {
+    private fun freshStemDeferReason(
+        outId: String,
+        purpose: StemPurpose = StemPurpose.PREFETCH,
+        admission: Boolean = true,
+    ): String? {
         val out = results[outId]
         val exitMs = out?.let { analysis ->
             val exitSec = analysis.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
@@ -848,6 +852,8 @@ class TrackAnalyzer(
         val leadMs = leadTimeForPurpose(
             purpose,
             StemBudgetGate.leadTimeMs(playbackTrackId(), outId, playbackPositionMs(), exitMs),
+            rateMeasured = stemSchedule.timings.estimateMs(1.0) != null,
+            admission = admission,
         )
         return StemBudgetGate.deferReason(
             StemBudgetGate.thermalStatus(context),
@@ -1092,8 +1098,12 @@ class TrackAnalyzer(
                 // Hold off, holding nothing, while higher-priority work needs the cores.
                 // A prefetch under the commit→handover hold waits here (yield) and
                 // resumes by itself at handover — never refused, never lost, and
-                // cancellable via giveUp when the pair is superseded.
-                if (!awaitStemAdmission(
+                // cancellable via giveUp when the pair is superseded. The wait does
+                // not count as active stem work, so the idle reaper may still drop
+                // an idle loaded model while a paused blend holds the wait open.
+                stemWorkActive.decrementAndGet()
+                val admitted = try {
+                    awaitStemAdmission(
                         yieldReason = {
                             if (!live && stemSchedule.decide(purpose, gateToken, null, null) == StemGateDecision.STOP_COMMIT_HANDOVER) {
                                 "commit_handover"
@@ -1108,7 +1118,11 @@ class TrackAnalyzer(
                             Log.i(TAG, "stem window held: reason=$reason track=$id start=${"%.1f".format(Locale.ROOT, start)}s")
                             stemTelemetry(outId, inId, id, start, "yield", 0, reason)
                         },
-                    )) return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
+                    )
+                } finally {
+                    stemWorkActive.incrementAndGet()
+                }
+                if (!admitted) return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
                 if (!stemMemorySufficient(128L * 1024 * 1024)) return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
                 // One process-wide stem lane + shared analysis memory permit. No 18 s live wrapper.
                 suspendCancellableCoroutine<Unit> { continuation ->
@@ -1118,7 +1132,7 @@ class TrackAnalyzer(
                         val abort = {
                             val thermalPause = PrepThermalGate.shouldPause(PrepThermalGate.currentStatus(context))
                             if (thermalPause) thermalInterrupted.set(true)
-                            val budgetDeferred = freshStemDeferReason(outId, purpose)
+                            val budgetDeferred = freshStemDeferReason(outId, purpose, admission = false)
                             val scheduleCause = stemSchedule.abortCause(
                                 purpose, gateToken, remainingUncoveredSecs,
                                 elapsedNow() - began, remainingMs(), frozenPlan,
