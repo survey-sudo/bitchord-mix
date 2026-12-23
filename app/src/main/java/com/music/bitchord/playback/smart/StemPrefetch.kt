@@ -55,6 +55,43 @@ internal fun stemPrefetchWindows(
 
 private const val COVERAGE_EPSILON_SEC = 1e-6
 
+/**
+ * Seconds of audio still needing separation from window [fromIndex] onward:
+ * windows the cache already covers are excluded (they cost no separation, and
+ * counting them in a schedule estimate wrongly refuses work that would fit —
+ * warm caches are the cheapest case, not the most expensive). The caller owns
+ * the cache probe ([covered] by window index); this is pure list arithmetic.
+ */
+internal fun uncoveredRemainingSecs(
+    windows: List<Pair<Double, Double>>,
+    fromIndex: Int,
+    covered: (index: Int) -> Boolean,
+): List<Double> = windows.drop(fromIndex).mapIndexedNotNull { offset, (start, end) ->
+    if (covered(fromIndex + offset)) null else (end - start)
+}
+
+/**
+ * Wave 6: order prefetch tiles by proximity to the deck's likely anchor (the
+ * analysed mix-out point for the outgoing deck, mix-in for the incoming), so
+ * the window the eventual plan most likely needs is separated first instead
+ * of an arbitrary tile. Same window set, same stems — order only. A window
+ * containing the anchor sorts first (distance 0, ties by nearest start).
+ * An unusable anchor leaves the order untouched.
+ */
+internal fun orderStemWindowsByAnchor(
+    windows: List<Pair<Double, Double>>,
+    anchorSec: Double,
+): List<Pair<Double, Double>> {
+    if (!anchorSec.isFinite() || anchorSec <= 0.0 || windows.size < 2) return windows
+    fun distance(window: Pair<Double, Double>): Double = when {
+        anchorSec < window.first -> window.first - anchorSec
+        anchorSec > window.second -> anchorSec - window.second
+        else -> 0.0
+    }
+    // Containing windows tie at distance 0; prefer the start nearest the anchor.
+    return windows.sortedWith(compareBy({ distance(it) }, { kotlin.math.abs(it.first - anchorSec) }))
+}
+
 /** Blocking queue-lane work. Settings and cancellation are checked again before each costly stage. */
 internal fun prefetchStemWindows(
     windows: List<Pair<Double, Double>>,

@@ -374,6 +374,151 @@ class PairPreparerTest {
     }
 
     @Test
+    fun abandonedGenerationReleasesItsFloorBeforeIdleIsVisible() {
+        // Bounded trace: a spinning reader records (generation, state, floorReserved)
+        // transitions and counts every observation of IDLE for the current generation while
+        // its floor is still reserved. StateFlow publishes the value before waking collectors,
+        // so releasing the floor from the collector alone makes that observation a scheduling
+        // window; releasing before publication makes it impossible. The trace also separates
+        // that transient window from a leaked reservation, which would still hold after the
+        // bounded spin ends (asserted via floorReserved() once IDLE has settled below).
+        val cycles = 40
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val worker = Executors.newSingleThreadExecutor()
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { TrackAnalysis(trackId = it) },
+            analysisUpdates = MutableSharedFlow(),
+            analysisRunningFor = { false },
+            planSelector = TransitionPlanSelector { input -> selectedTestPlan(input, testPlan(), "S5") },
+            canUseStems = { false }, capabilities = { 0 },
+            decodeRegion = ::decodedRegion, separateStems = { _, _, _, _, _, _ -> null },
+            executor = worker, mainDispatcher = Dispatchers.Unconfined,
+            fullStructureWaitMs = 0L, analysisWaitTimeoutMs = 30L,
+        )
+        try {
+            for (gen in 1L..cycles.toLong()) {
+                val trace = CopyOnWriteArrayList<String>()
+                val violations = AtomicInteger()
+                val stop = AtomicBoolean(false)
+                val reader = Thread {
+                    var last = ""
+                    var spins = 0L
+                    while (!stop.get() && spins < 20_000_000L) {
+                        spins++
+                        val pair = preparer.state.value
+                        if (pair != null && pair.generation == gen) {
+                            val reserved = preparer.floorReserved()
+                            val entry = "gen=$gen state=${pair.state} floorReserved=$reserved"
+                            if (entry != last) {
+                                if (trace.size < 128) trace.add(entry)
+                                last = entry
+                            }
+                            if (pair.state == PrepState.IDLE && reserved) violations.incrementAndGet()
+                        }
+                    }
+                }
+                reader.start()
+                preparer.trigger(PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB,
+                    10.0, 8_000, machineGeneration = gen, occurrenceToken = "slot-$gen"))
+                assertNotNull(AtomicReferenceLatch().await {
+                    preparer.state.value?.takeIf { it.generation == gen && it.state == PrepState.IDLE }
+                })
+                stop.set(true)
+                reader.join(4_000)
+                assertEquals("IDLE(gen=$gen) observed with its floor still reserved; trace=$trace",
+                    0, violations.get())
+                assertFalse("floor for gen=$gen must be released once IDLE has settled",
+                    preparer.floorReserved())
+            }
+        } finally { preparer.release(); scope.cancel() }
+    }
+
+    @Test
+    fun staleGenerationReleaseDoesNotDropNewerReservation() {
+        val owner = Any()
+        try {
+            PrepPriority.reserveFloor(owner, 1L)
+            PrepPriority.reserveFloor(owner, 2L)
+            PrepPriority.releaseFloor(owner, 1L)
+            assertTrue("a stale generation's release must not drop the newer reservation",
+                PrepPriority.floorReservedBy(owner))
+            PrepPriority.releaseFloor(owner, 2L)
+            assertFalse(PrepPriority.floorReservedBy(owner))
+        } finally { PrepPriority.releaseFloor(owner) }
+    }
+
+    @Test
+    fun staleFloorRestoreDoesNotResurrectOverNewerReservation() {
+        // Deterministic replay, in program order, of the CAS-failure restore race: generation 1
+        // pre-releases before its terminal CAS, loses the CAS, and its restore runs only after
+        // generation 2's trigger has reserved. An unconditional reserve there (the v1 restore)
+        // overwrites the held generation 2 with 1; generation 2's guarded release then misses
+        // the entry and the floor leaks until the 120 s reservation expiry. The monotonic
+        // reserve must leave generation 2 held, and its release must clear the floor.
+        val owner = Any()
+        try {
+            PrepPriority.reserveFloor(owner, 1L)
+            PrepPriority.releaseFloor(owner, 1L)
+            PrepPriority.reserveFloor(owner, 2L)
+            PrepPriority.reserveFloorIfNotStale(owner, 1L)
+            assertTrue("the newer reservation must survive a stale restore",
+                PrepPriority.floorReservedBy(owner))
+            PrepPriority.releaseFloor(owner, 2L)
+            assertFalse("no stale generation may remain held after the newer release",
+                PrepPriority.floorReservedBy(owner))
+            // Advancing is allowed: a late collector for generation 3 heals a missing hold.
+            PrepPriority.reserveFloorIfNotStale(owner, 3L)
+            assertTrue(PrepPriority.floorReservedBy(owner))
+            PrepPriority.releaseFloor(owner, 3L)
+            assertFalse(PrepPriority.floorReservedBy(owner))
+        } finally { PrepPriority.releaseFloor(owner) }
+    }
+
+    @Test
+    fun supersededPipelineNeverLeaksTheFloor() {
+        // Each cycle the first generation's pipeline is superseded by the second trigger while
+        // it is still in flight; its abandon then races the newer generation's publication on
+        // the worker thread (CAS-failure restore and the lagging floor collector both run late
+        // here). If either resurrects the stale generation over the newer hold, the newer
+        // guarded release misses and floorReserved() stays true long past the terminal publish
+        // (bounded spin below, far under the 120 s expiry that would otherwise hide the leak).
+        // Triggers stay on this thread, as in production; only the pipeline races them.
+        val cycles = 80
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val worker = Executors.newSingleThreadExecutor()
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { TrackAnalysis(trackId = it) },
+            analysisUpdates = MutableSharedFlow(),
+            analysisRunningFor = { false },
+            planSelector = TransitionPlanSelector { input -> selectedTestPlan(input, testPlan(), "S5") },
+            canUseStems = { false }, capabilities = { 0 },
+            decodeRegion = ::decodedRegion, separateStems = { _, _, _, _, _, _ -> null },
+            executor = worker, mainDispatcher = Dispatchers.Unconfined,
+            fullStructureWaitMs = 0L, analysisWaitTimeoutMs = 30L,
+        )
+        try {
+            fun request(gen: Long) = PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), DjLevel.CLUB,
+                10.0, 8_000, machineGeneration = gen, occurrenceToken = "slot-$gen")
+            for (cycle in 1..cycles) {
+                val genA = 2L * cycle - 1
+                val genB = 2L * cycle
+                preparer.trigger(request(genA))
+                preparer.trigger(request(genB))
+                assertNotNull("cycle $cycle never published IDLE for generation $genB",
+                    AtomicReferenceLatch().await {
+                        preparer.state.value?.takeIf { it.generation == genB && it.state == PrepState.IDLE }
+                    })
+                var spins = 0L
+                while (preparer.floorReserved() && spins < 2_000_000L) spins++
+                assertFalse("cycle $cycle leaked the floor after IDLE(gen=$genB)",
+                    preparer.floorReserved())
+            }
+        } finally { preparer.release(); scope.cancel() }
+    }
+
+    @Test
     fun nativeDryPlansBypassCatalogStemGatesButRealStemRequirementsRemainBinding() {
         // The first case is a genuine native dry arrangement. The second is an independently
         // selected dry alternative; it must not be represented as an F1 stemless rewrite.
