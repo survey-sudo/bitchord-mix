@@ -335,7 +335,7 @@ jobs:
             echo "Robolectric SDK 34 jar already present and checksum-verified (cache hit)."
           else
             rm -f "$JAR.tmp"
-            curl -fL --retry 8 --retry-all-errors --retry-delay 5 --connect-timeout 30 -o "$JAR.tmp" "$URL"
+            curl -fL --retry 8 --retry-all-errors --retry-delay 5 --connect-timeout 30 --speed-limit 100000 --speed-time 30 --max-time 600 -o "$JAR.tmp" "$URL"
             echo "$SHA512  $JAR.tmp" | sha512sum -c -
             mv "$JAR.tmp" "$JAR"
           fi

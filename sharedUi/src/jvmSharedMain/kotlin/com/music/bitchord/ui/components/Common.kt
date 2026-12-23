@@ -108,6 +108,11 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.foundation.border
+import androidx.compose.runtime.MonotonicFrameClock
+import androidx.compose.runtime.monotonicFrameClock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 
 /**
  * The left and right inset every page's content sits at — the artist page's
@@ -742,6 +747,22 @@ private val motionPacer = MotionPacer(System::nanoTime)
 
 /** Call after a decorative loop's frame: returns when the next one is due. See [MotionPacer]. */
 internal suspend fun awaitNextMotionFrame() = delay(motionPacer.gapMs())
+
+/**
+ * Runs [block]'s animations on the decorative loops' shared frames instead of
+ * on every vsync, for motion built from `animateTo` rather than a loop of its
+ * own. Its timing is unchanged; it is only drawn less often.
+ */
+internal suspend fun <T> onMotionFrames(block: suspend CoroutineScope.() -> T): T =
+    withContext(MotionFrameClock(currentCoroutineContext().monotonicFrameClock, motionPacer), block)
+
+internal class MotionFrameClock(
+    private val display: MonotonicFrameClock,
+    private val pacer: MotionPacer,
+) : MonotonicFrameClock {
+    override suspend fun <R> withFrameNanos(onFrame: (frameTimeNanos: Long) -> R): R =
+        display.withFrameNanos(onFrame).also { delay(pacer.gapMs()) }
+}
 
 /**
  * Whether the playing bars may move. Off while the row they sit in isn't

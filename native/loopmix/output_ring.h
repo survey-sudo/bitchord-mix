@@ -120,6 +120,7 @@ class OutputRing {
       incomingHistory_[f % latency] = incoming_[f % kFrames];
       history_[f % latency] = source_[f % kFrames];
     }
+    if (head > previous) heard_ = true;
     played.store(head, std::memory_order_release);
     return position_;
   }
@@ -136,7 +137,7 @@ class OutputRing {
     engine.drainStopped();
     if (!engine.moveTo(pending_, target_, gain_, token_)) return false;
     const auto head = played.load();
-    keepTail(head, skip_ ? kSkip : kSeek);
+    keepTail(head, skip_ ? kSkip : kSeek, target_);
     incomingPosition_ = -1; incomingHistory_.fill(-1);
     position_ = target_; history_.fill(target_);
     played.store(ready.load());
@@ -153,7 +154,7 @@ class OutputRing {
     const int64_t clamped = std::clamp<int64_t>(source, 0, total);
     if (!engine.seekActiveDeck(clamped, gain)) return false;
     const auto head = played.load();
-    keepTail(head, kSeek);
+    keepTail(head, kSeek, clamped);
     incomingPosition_ = -1; incomingHistory_.fill(-1);
     position_ = clamped; history_.fill(clamped);
     played.store(ready.load());
@@ -164,11 +165,18 @@ class OutputRing {
   // What the speaker would have played next, faded out under the new audio. A second move before the
   // renderer has produced anything has nothing new to keep: what the listener last heard is still the
   // tail the first move kept, and dropping it cut the sound dead.
-  void keepTail(int64_t head, int wanted) {
+  void keepTail(int64_t head, int wanted, int64_t source) {
+    if (!heard_) {
+      // Nothing has reached the speaker yet, so whatever is rendered is no tail: it would itself start with a
+      // step. A song's own opening plays as written; a start inside the song fades in from silence.
+      fadePos_ = 0;
+      fadeFrames_ = source > 0 ? engine.limiterLatencyFrames() + kMinFadeIn : 0;
+      tail_.fill(0.f);
+      return;
+    }
     const int ahead = int(std::clamp<int64_t>(ready.load() - head, 0, wanted));
     if (ahead < 2 && fadePos_ == 0 && fadeFrames_ > 0) return;
     fadePos_ = 0;
-    if (ahead < 2 && head == 0) { fadeFrames_ = 0; return; }  // nothing was ever heard: a first play starts as written
     // The fade must outlast the limiter's delay line, or it is over before the new audio arrives and that
     // audio steps in at full level. With fewer real frames than that, hold the last one (at none, the last
     // frame the listener heard: the producers are stopped and its slot is not rewritten yet) while it fades.
@@ -186,6 +194,7 @@ class OutputRing {
   int64_t incomingPosition_ = -1;
   int64_t position_ = 0, target_ = 0;
   int fadeFrames_ = 0, fadePos_ = 0;
+  bool heard_ = false;  // written by the consumer, read by the control thread with both producers stopped
   bool skip_ = false;
   float gain_ = 1.f;
   uint64_t token_ = 0;

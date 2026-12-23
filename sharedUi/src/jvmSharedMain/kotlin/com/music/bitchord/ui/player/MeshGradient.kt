@@ -53,6 +53,10 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
+import androidx.compose.animation.Animatable as ColorAnimatable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.rememberUpdatedState
+import com.music.bitchord.ui.components.onMotionFrames
 
 private val FallbackColors = listOf(
     Color(0xFF3A1C71),
@@ -153,9 +157,9 @@ internal fun MeshGradientBackground(
     val colorSpec: AnimationSpec<Color> = if (directStill || reduceAnimation || !animated) snap() else tween(colorFadeMillis)
     val (animatedColors, baseColor) = key(snapKey) {
         val slots = tuned.mapIndexed { index, color ->
-            animateColorAsState(color, colorSpec, label = "meshColor$index")
+            meshColorAsState(color, colorSpec, continuous, label = "meshColor$index")
         }
-        slots to animateColorAsState(held?.base ?: tuned.first().dimmed(), colorSpec, label = "meshBase")
+        slots to meshColorAsState(held?.base ?: tuned.first().dimmed(), colorSpec, continuous, label = "meshBase")
     }
     val target = remember(mix) {
         mix?.prepared?.palette?.tunedSlots()?.let { LegacyAmbientColors(it, it.first().dimmed()) }
@@ -172,11 +176,16 @@ internal fun MeshGradientBackground(
             // infinite spec: the blobs' speeds are irrational multiples of each
             // other, so the pattern never repeats, and a linear phase keeps the
             // orbit even instead of easing to a halt each lap.
-            continuous -> while (isActive) {
-                phase.animateTo(
-                    targetValue = phase.value + (2 * PI).toFloat(),
-                    animationSpec = tween(driftMillis * 4, easing = LinearEasing),
-                )
+            // On the decorative loops' frames: asking for every vsync, the
+            // sign-in card alone redrew all of Home and its glass bars at the
+            // display's full rate for as long as it was on screen.
+            continuous -> onMotionFrames {
+                while (isActive) {
+                    phase.animateTo(
+                        targetValue = phase.value + (2 * PI).toFloat(),
+                        animationSpec = tween(driftMillis * 4, easing = LinearEasing),
+                    )
+                }
             }
             else -> phase.animateTo(
                 targetValue = phase.value + DRIFT_RADIANS,
@@ -263,6 +272,24 @@ internal fun MeshGradientBackground(
             ),
         )
     }
+}
+
+/**
+ * [animateColorAsState], but for a mesh that never rests ([decorative]) on the
+ * decorative loops' shared frames: its fades run end to end, so they too would
+ * keep the display drawing at its full rate.
+ */
+@Composable
+private fun meshColorAsState(
+    target: Color, spec: AnimationSpec<Color>, decorative: Boolean, label: String,
+): State<Color> {
+    if (!decorative) return animateColorAsState(target, spec, label = label)
+    val color = remember { ColorAnimatable(target) }
+    val currentSpec by rememberUpdatedState(spec)
+    LaunchedEffect(target) {
+        if (color.value != target) onMotionFrames { color.animateTo(target, currentSpec) }
+    }
+    return color.asState()
 }
 
 private class LastLegacyAmbientColors(var colors: LegacyAmbientColors? = null)

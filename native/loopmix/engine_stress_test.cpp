@@ -521,6 +521,56 @@ void seekTailLandingIsSmooth() {
   CHECK(std::abs(first.data(first.engine.limiterLatencyFrames() + 8)[0] - 0.19f) < 1e-4f);
 }
 
+// Before anything was heard there is only silence to come from: a first play inside a song, and a move or seek
+// that replaces audio rendered but never played, must not step in at full level.
+void unheardStartIsSmooth() {
+  std::vector<float> pcm(size_t(700000) * 2, 0.19f);
+  auto flat = std::make_shared<TapeSource>();
+  flat->openOwned(std::move(pcm), kRate, "flat");
+  const int64_t mid = 172800;
+  for (int unheardBlocks : {0, 1, 7, 50}) {
+    for (int64_t firstAt : {int64_t(0), mid}) {
+      for (int moves = 0; moves < 4; ++moves) {  // 0: the first play itself; 1: move; 2: seek; 3: two moves in a row
+        if (moves == 0 && (firstAt == 0 || unheardBlocks > 0)) continue;
+        OutputRing ring;
+        ring.requestMove(flat, firstAt, false, 1.f, 1);
+        CHECK(ring.flushMove());
+        if (moves > 0) {
+          for (int b = 0; b < unheardBlocks; ++b) CHECK(ring.produce());
+          if (moves == 2) CHECK(ring.flushSeekActive(flat->id(), mid, 1.f, 1));
+          else for (int m = 0; m < (moves == 3 ? 2 : 1); ++m) {
+            ring.requestMove(flat, mid + m, false, 1.f, 2 + m);
+            CHECK(ring.flushMove());
+          }
+        }
+        const int64_t from = ring.played.load();
+        for (int b = 0; b < 10; ++b) CHECK(ring.produce());
+        float prev = 0.f, worst = 0.f, peak = 0.f;
+        for (int64_t i = 0; i < 4800; ++i) {
+          const float x = ring.data(from + i)[0];
+          worst = std::max(worst, std::abs(x - prev)); peak = std::max(peak, std::abs(x)); prev = x;
+        }
+        std::printf("UNHEARD blocks=%d firstAt=%lld moves=%d maxStep=%.7f peak=%.4f\n",
+                    unheardBlocks, (long long)firstAt, moves, worst, peak);
+        CHECK(worst <= kClick);
+        CHECK(std::abs(prev - 0.19f) < 1e-4f && peak <= 0.1901f);
+      }
+    }
+  }
+  // Rendered but unheard, then back to 0: still a first play, still as written.
+  OutputRing ring;
+  ring.requestMove(flat, mid, false, 1.f, 1);
+  CHECK(ring.flushMove());
+  for (int b = 0; b < 7; ++b) CHECK(ring.produce());
+  ring.requestMove(flat, 0, false, 1.f, 2);
+  CHECK(ring.flushMove());
+  const int64_t from = ring.played.load();
+  CHECK(ring.produce());
+  const int latency = ring.engine.limiterLatencyFrames();
+  CHECK(ring.data(from + latency - 1)[0] == 0.f);
+  CHECK(std::abs(ring.data(from + latency + 8)[0] - 0.19f) < 1e-4f);
+}
+
 int main(int argc, char** argv) {
   const int seeds = argc > 1 ? std::atoi(argv[1]) : 200;
   const unsigned first = argc > 2 ? unsigned(std::atoi(argv[2])) : 1;
@@ -528,6 +578,7 @@ int main(int argc, char** argv) {
   seekWithdrawsALateMix();
   takeoverFollowsFiltersAndStems();
   seekTailLandingIsSmooth();
+  unheardStartIsSmooth();
   int failed = directedFailures;
   long mixes = 0, fades = 0, gaps = 0, checked = 0, late = 0;
   for (unsigned s = first; s < first + unsigned(seeds); ++s) {
