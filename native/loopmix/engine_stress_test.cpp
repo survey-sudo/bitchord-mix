@@ -448,7 +448,8 @@ void takeoverFollowsFiltersAndStems() {
 // heard stream goes from the last old frame into the new audio with no per-sample step over kClick
 // and no non-finite samples. Covers the short-ahead branch where the tail fade used to end before
 // the limiter-delayed new audio arrived (full-level onset from silence). Prints a landing hash per
-// case; for ahead >= latency + 480 the hash must match the pre-fix build bit for bit.
+// case; for ahead >= latency + 480 the hash matched the pre-fix build bit for bit
+// (compared by hand when this was fixed; it is printed, not asserted).
 void seekTailLandingIsSmooth() {
   auto sineTape = tone("song1", 92.0, 14.0);
   std::shared_ptr<TapeSource> flatTape;
@@ -476,10 +477,12 @@ void seekTailLandingIsSmooth() {
         const int64_t at = ready0 - ahead;
         ring.advance(at);
         float prev = at > 0 ? ring.data(at - 1)[0] : 0.f;
-        if (k == 3) {  // second seek mid-fade: land once with a full tail, consume one block
+        if (k == 3) {  // second seek mid-fade: two of the first fade's three blocks exist, [ahead] of them unheard
+          if (ahead > 900) continue;
           CHECK(ring.flushSeekActive(tape->id(), 100000, 1.f, 1));
-          CHECK(ring.produce());
-          ring.advance(ring.ready.load());
+          CHECK(ring.produce() && ring.produce());
+          ring.advance(ring.ready.load() - ahead);
+          CHECK(ring.ready.load() - ring.played.load() == ahead);
           prev = ring.data(ring.played.load() - 1)[0];
         }
         const int64_t readyOld = ring.ready.load();
