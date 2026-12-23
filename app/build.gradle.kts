@@ -343,7 +343,8 @@ val buildHostEngine by tasks.registering(Exec::class) {
 }
 // Both drive the real EnginePlayer on the native library: the random-listening stress test and the seeded
 // deterministic replay (virtual time, delta-debugging minimizer, injected-fault detector proof).
-val engineTransportTests = listOf("**/EngineTransportStressTest*", "**/EngineDeterministicReplayTest*")
+val engineTransportTests = listOf("**/EngineTransportStressTest*", "**/EngineDeterministicReplayTest*",
+    "**/EngineStemAttempt*")
 val testEngineTransport by tasks.registering(Test::class) {
     group = "verification"
     description = "Drives the real EnginePlayer and native engine through random listening and seeded replays."
@@ -355,7 +356,7 @@ val testEngineTransport by tasks.registering(Test::class) {
     dependsOn(buildHostEngine)
     systemProperty("java.library.path", hostEngineDir.get().asFile.absolutePath)
     listOf("bitchord.stress.seeds", "bitchord.stress.first", "bitchord.replay.seeds", "bitchord.replay.first",
-        "bitchord.replay.dir").forEach { key ->
+        "bitchord.replay.dir", "bitchord.stem.seeds", "bitchord.stem.only").forEach { key ->
         providers.gradleProperty(key).orNull?.let { systemProperty(key, it) }
     }
 }
