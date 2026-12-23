@@ -135,10 +135,10 @@ class VocalPresence(
 
     /**
      * Runs Syvenu over [spectrogram]. The graph's frame axis is dynamic (`mel: [1, frames, 128]`).
-     * A 1500-frame chunk with a 250-frame border on each side throws away a third of every interior
+     * A 750-frame chunk with a 250-frame border on each side throws away two thirds of every interior
      * chunk; the border matches the measured receptive field (~249 frames) and is not tightened,
      * so the kept interior is numerically the same as any larger chunk's. Dynamic graphs use
-     * [CHUNK_FRAMES] (1500, Batch 8A native-peak bound). A fixed-shape session still uses its
+     * [CHUNK_FRAMES] (750, Batch 8A native-peak bound). A fixed-shape session still uses its
      * declared frame count.
      *
      * Inspected contract for `syvenu.ort`:
@@ -321,17 +321,21 @@ class VocalPresence(
     companion object {
         const val MODEL_ASSET = "syvenu.ort"
         /**
-         * Dynamic-frame chunk: 1500 frames is 30 s at 50 fps, matching [BeatTracker.CHUNK_FRAMES].
+         * Dynamic-frame chunk: 750 frames is 15 s at 50 fps.
          * Batch 8A bounds the transient native peak: one forward's activation workspace scales
-         * with its frame count, so 1500 frames cuts `syvenu.ort`'s transient native memory ~4x
-         * vs the former 6000-frame (120 s) chunk (~48 MiB solo on POCO M6 Pro, Wave 4) — the
-         * input tensor alone drops from 3.07 MiB to 0.73 MiB. The cost is redundant border work
-         * (~33% of each chunk discarded vs ~8% at 6000), accepted for the `<= 25 MiB` peak gate.
+         * with its frame count. Wave 6 (Komodo, one process per variant, production session
+         * options): the first-run native transient of a 1500-frame forward measured ~17 MiB
+         * (VmHWM growth) vs ~8 MiB at 750 frames, and on identical input every kept frame's
+         * output agreed to 5.5e-06 max abs diff between the two chunkings. The cost is
+         * redundant border work (stride 250 = ~3x the forwards of the 1500 chunk on a whole
+         * track; the whole-track deadline has ample headroom), accepted for the `<= 25 MiB`
+         * peak gate. The cost vs the former 6000-frame chunk (~48 MiB solo on POCO M6 Pro,
+         * Wave 4) stays ~6x lower; the input tensor alone is 0.37 MiB.
          * An impulse through `syvenu.ort` moved output frames 238 left and 249 right of the
          * spike, so [BORDER_FRAMES] stays at the receptive-field radius and every kept frame is
          * still computed with its full 250-frame context — predictions are unchanged.
          */
-        const val CHUNK_FRAMES = 1_500
+        const val CHUNK_FRAMES = 750
         const val BORDER_FRAMES = 250
         const val DEFAULT_INTRA_OP_THREADS = 2
 
