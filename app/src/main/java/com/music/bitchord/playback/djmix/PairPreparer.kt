@@ -480,7 +480,10 @@ class PairPreparer(
     /** Measured peak native increment of the fresh stem model this lane would open. */
     private val freshStemPeakBytes: () -> Long = { StemBudgetGate.SCNET_CPU_PEAK_INCREMENT_BYTES },
     /** True only when a certified accelerator will actually run the fresh stem graph. */
-    private val freshStemAcceleratorCertified: () -> Boolean = { false },
+    // Default false (guarded); the QA-only override (DevOverrides, impossible in
+    // prod flavor/release) flips it so a test build can run fresh SCNet past the
+    // memory budget. Production wiring passes no explicit value.
+    private val freshStemAcceleratorCertified: () -> Boolean = { DevOverrides.qaScnetGuardOff() },
     private val requestLookaheadAnalysis: (PrepTrack) -> Boolean = { false },
     private val fullStructureWaitMs: Long = 12_000L,
     private val planlessPrepDeadlineMs: Long = MixMachineConfig.DEFAULT.planlessPrepDeadlineMs,
@@ -786,7 +789,15 @@ class PairPreparer(
         floorCollectorJob = scope.launch(Dispatchers.Unconfined) {
             _state.collect { pair ->
                 if (!released && pair != null && pair.state in FLOOR_PENDING_STATES) {
-                    PrepPriority.reserveFloor(this@PairPreparer, pair.generation)
+                    // Monotonic: this collector can process a stale pending value after a newer
+                    // trigger reserved; going backwards would resurrect the stale generation and
+                    // the newer generation's guarded release would then leak the floor.
+                    PrepPriority.reserveFloorIfNotStale(this@PairPreparer, pair.generation)
+                } else if (pair != null) {
+                    // Backstop for the synchronous release at publication. Generation-guarded so a
+                    // lagging collector processing a stale terminal value cannot drop a newer
+                    // generation's reservation (trigger reserves before it publishes).
+                    PrepPriority.releaseFloor(this@PairPreparer, pair.generation)
                 } else {
                     PrepPriority.releaseFloor(this@PairPreparer)
                 }
@@ -1182,12 +1193,19 @@ class PairPreparer(
             variantRevision = promoted.variantRevision)
         val accepted = if (execution == null) {
             val live = _state.value ?: return false
-            live.generation == current.generation && live.transitionPlanV1?.planId == current.transitionPlanV1?.planId &&
-                _state.compareAndSet(live, promoted)
+            // Validate before the pre-release: a stale `current` must not drop the live floor.
+            val liveIsCurrent = live.generation == current.generation &&
+                live.transitionPlanV1?.planId == current.transitionPlanV1?.planId
+            if (liveIsCurrent && promoted.state !in FLOOR_PENDING_STATES) releaseFloorBeforePublish(promoted)
+            liveIsCurrent && _state.compareAndSet(live, promoted)
         } else execution.publishPlanIfAccepted(event) {
             publishIfCurrent(current.generation) { promoted }
         }
-        if (!accepted) return false
+        if (!accepted) {
+            if (promoted.state !in FLOOR_PENDING_STATES) restoreFloorAfterFailedPublish(current.generation)
+            return false
+        }
+        if (promoted.state !in FLOOR_PENDING_STATES) PrepPriority.releaseFloor(this, promoted.generation)
         // Replacing an already-warmed alternate must retire its displaced renderer too.
         cacheVerifiedPair(promoted)
         if (current.preparedSession != null) cacheVerifiedPair(current)
@@ -1624,6 +1642,7 @@ class PairPreparer(
         val cur = _state.value
         sessionManager.closeSupersededSession(cur, -1L)
         if (cur != null && cur.state != PrepState.IDLE) {
+            PrepPriority.releaseFloor(this, cur.generation)
             _state.value = cur.copy(
                 state = PrepState.IDLE,
                 outStems = null,
@@ -1634,6 +1653,7 @@ class PairPreparer(
                 safeSession = null,
                 timings = if (reason.isNotEmpty()) cur.timings.copy(fallbackReason = reason) else cur.timings,
             )
+            PrepPriority.releaseFloor(this, cur.generation)
         }
     }
 
@@ -1653,6 +1673,7 @@ class PairPreparer(
         collectorJob?.cancel()
         collectorJob = null
         sessionManager.closeSupersededSession(cur, -1L)
+        PrepPriority.releaseFloor(this)
         _state.value = null
         publishInspectorSnapshot(null)
         inspectorCollectorJob?.cancel()
@@ -1884,10 +1905,13 @@ class PairPreparer(
             val cur = _state.value ?: return null
             if (cur.outId != outId || cur.inId != inId) return null
             val next = transform(cur)
+            releaseFloorBeforePublish(next)
             if (_state.compareAndSet(cur, next)) {
+                if (next.state !in FLOOR_PENDING_STATES) PrepPriority.releaseFloor(this, next.generation)
                 retainAcceptedPair(next)
                 return next
             }
+            if (next.state !in FLOOR_PENDING_STATES) restoreFloorAfterFailedPublish(cur.generation)
         }
     }
 
@@ -2998,13 +3022,47 @@ class PairPreparer(
         )
     }
 
+    /**
+     * The floor follows publication, never trails it: a reader who can see a non-pending state
+     * (IDLE after abandon, PREPARED) must never also see that generation's floor still reserved.
+     * StateFlow publishes the value before waking its collectors, so releasing in the collector
+     * alone leaves that window open to any concurrent reader. Release (generation-guarded)
+     * before the CAS instead; the collector remains as a backstop.
+     */
+    private fun releaseFloorBeforePublish(next: PreparedPair) {
+        if (next.state !in FLOOR_PENDING_STATES) PrepPriority.releaseFloor(this, next.generation)
+    }
+
+    /**
+     * Undoes [releaseFloorBeforePublish] when a concurrent publish won the CAS and the state is
+     * still pending. Reserve first, then re-read the state, and never overwrite a newer
+     * generation's hold: between a check and an unconditional reserve, a newer trigger or a
+     * same-generation terminal publish can interleave, resurrecting this stale generation — the
+     * newer generation's guarded release would then miss the held entry and leak the floor
+     * until expiry. Reserve-then-re-read closes that window together with the post-publish
+     * release at each funnel: a reserve landing before the terminal publish is removed by that
+     * publisher's post-publish release, and one landing after fails this re-read and is removed
+     * here (guarded, so a newer hold is untouched).
+     */
+    private fun restoreFloorAfterFailedPublish(gen: Long) {
+        PrepPriority.reserveFloorIfNotStale(this, gen)
+        val winner = _state.value
+        if (winner != null && winner.state in FLOOR_PENDING_STATES) {
+            PrepPriority.reserveFloorIfNotStale(this, winner.generation)
+        } else {
+            PrepPriority.releaseFloor(this, gen)
+        }
+    }
+
     private fun publishIfCurrent(gen: Long, transform: (PreparedPair) -> PreparedPair) {
         while (true) {
             if (released || generation.get() != gen) return
             val cur = _state.value ?: return
             if (cur.generation != gen) return
             val next = withRetainedPortfolio(transform(cur))
+            releaseFloorBeforePublish(next)
             if (_state.compareAndSet(cur, next)) {
+                if (next.state !in FLOOR_PENDING_STATES) PrepPriority.releaseFloor(this, next.generation)
                 if (cur.performanceStamp() != next.performanceStamp()) {
                     sessionManager.cancelObsoleteBuilds(next.performanceStamp())
                     if (cur.preparedSession !== next.preparedSession) sessionManager.closeSessionAsync(cur.preparedSession)
@@ -3014,6 +3072,7 @@ class PairPreparer(
                 warmVerifiedPortfolio(next)
                 return
             }
+            if (next.state !in FLOOR_PENDING_STATES) restoreFloorAfterFailedPublish(gen)
         }
     }
 

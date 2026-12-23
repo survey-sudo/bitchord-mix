@@ -89,6 +89,15 @@ def scan_apk(path, expect_devctl=False):
         raise ValueError('QA RT-probe RT_PROBE_* action in APK manifest')
     if rt_symbol:
         raise ValueError('QA RT-probe JNI symbol in libbitchord_exclusive.so')
+    if not expect_devctl:
+        # QA capture surface (incl. QUEUE36) is qaRelease-only: it must be
+        # absent from prod/dev release artifacts exactly like DEVCTL is.
+        qa_classes = sorted(c for c in classes if 'QaCaptureReceiver' in c or 'QaQueue36' in c)
+        if qa_classes:
+            raise ValueError(f'QA capture classes in release: {qa_classes}')
+        if b'com.music.bitchord.qa.' in binary_manifest or \
+                'com.music.bitchord.qa.'.encode('utf-16le') in binary_manifest:
+            raise ValueError('QA capture actions in release manifest')
     return dict(apk=str(path), dexFiles=len(names), classes=len(classes), devctlClasses=matches, manifestContainsDevctl=contains_manifest, rtProbeClasses=rt_classes, manifestContainsRtProbe=manifest_rt, rtProbeSymbol=rt_symbol, loveCardQaClasses=love_card_classes, manifestContainsLoveCard=contains_love_card_manifest)
 
 

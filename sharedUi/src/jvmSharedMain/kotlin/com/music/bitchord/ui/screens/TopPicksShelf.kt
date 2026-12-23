@@ -69,7 +69,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.BlendMode
 import com.music.bitchord.ui.components.libraryGrid
-import com.music.bitchord.ui.components.MOTION_FRAME_GAP_MS
+import com.music.bitchord.ui.components.awaitNextMotionFrame
 import com.music.bitchord.ui.components.LIBRARY_GRID_SPACING
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -698,7 +698,7 @@ private fun loopPhase(periodMs: Int): State<Float> {
             }
             // A nine-second breath doesn't need every vsync, and each frame of
             // it redraws the page under the glass — see MOTION_FRAME_GAP_MS.
-            delay(MOTION_FRAME_GAP_MS)
+            awaitNextMotionFrame()
         }
     }
     return phase
@@ -1127,7 +1127,9 @@ interface LoveCardMoodProvider {
 }
 
 object LoveCardMoodSlot {
-    @Volatile var provider: LoveCardMoodProvider? = null
+    // Snapshot state: a card composed before the provider is installed has to
+    // notice it arrive, or it never reads the provider's own state.
+    var provider: LoveCardMoodProvider? by mutableStateOf(null)
 
     fun forcedMood(): TopPickMood? = provider?.forcedMood()
 }

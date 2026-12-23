@@ -450,6 +450,8 @@ class OrtStemEngine(
          * SCNet workers. A caller still passing the old hard cap of 2 is raised to the device
          * ceiling (2..4) so an 8-core phone is not stuck on the outdated 2-thread limit.
          * An explicit request above 2 is kept and clamped to 4.
+         * (Honoring AutomixPerformanceMode exactly is staged on test/stem-thread-modes
+         * pending a phone A/B; Balanced must not silently drop 4→2 threads here.)
          */
         internal const val ARENA_SHRINKAGE_KEY = "memory.enable_memory_arena_shrinkage"
         internal const val ARENA_SHRINKAGE_VALUE = "cpu:0"

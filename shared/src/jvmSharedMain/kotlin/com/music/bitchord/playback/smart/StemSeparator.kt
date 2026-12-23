@@ -237,6 +237,11 @@ class StemSeparator(
                 val four = fourStem(active, left, right, rate, start, stopCheck)
                 if (four != null) {
                     fourStemFailures = 0
+                    // Deliberate: a job that finished its native work caches its stems
+                    // under its own asset/window key even if abort landed meanwhile —
+                    // the result is valid for that key and dry-probe-checked on lookup.
+                    // Publishing to the *caller* is a separate decision: callers re-check
+                    // abort/generation before any stem-ready callback or resume.
                     cache.put(id, active.tag, four, left, right)
                     cache.remove(id, LEGACY_TAG, four)
                     return four

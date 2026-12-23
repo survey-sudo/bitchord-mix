@@ -8,7 +8,7 @@ and binary manifest strings, not source-set intent):
 
   positive: QaCaptureReceiver and LoveCardQa classes present; manifest names
             the receiver, android.permission.DUMP, and the ARM_CAPTURE /
-            PAIR_ONKISS / PAIR / LIST_LIBRARY / LOVE_CARD /
+            PAIR_ONKISS / PAIR / QUEUE36 / LIST_LIBRARY / LOVE_CARD /
             LOVE_CARD_RESTORE actions.
   positive: the QA-only RT probe (RtProbeQa/RtProbeNative classes, the
             RT_PROBE_START / RT_PROBE_STOP manifest actions, and the JNI
@@ -99,6 +99,7 @@ def check(apk_path: Path, mapping_path: Path | None) -> dict:
         ('android.permission.DUMP', 'DUMP permission'),
         ('com.music.bitchord.qa.ARM_CAPTURE', 'ARM_CAPTURE action'),
         ('com.music.bitchord.qa.PAIR_ONKISS', 'PAIR_ONKISS action'),
+        ('com.music.bitchord.qa.QUEUE36', 'QUEUE36 action'),
         ('com.music.bitchord.qa.LIST_LIBRARY', 'LIST_LIBRARY action'),
         ('com.music.bitchord.qa.LOVE_CARD_RESTORE', 'LOVE_CARD_RESTORE action'),
         ('com.music.bitchord.qa.RT_PROBE_START', 'RT_PROBE_START action'),

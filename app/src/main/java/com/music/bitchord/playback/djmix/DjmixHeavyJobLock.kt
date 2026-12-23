@@ -39,9 +39,12 @@ object DjmixHeavyJobLock {
 
     /**
      * Polled by Lane 2 before and between stem chunks. Cancel is sticky until the token
-     * is replaced by the next stem job.
+     * is replaced by the next stem job. [generation] scopes the token to one player
+     * attempt: a cancel addressed to an older generation must never land on a newer
+     * job's token (late-cancel ownership), and unscoped (-1) tokens are never
+     * cancelled by a scoped request.
      */
-    class StemCancellationToken {
+    class StemCancellationToken(val generation: Long = -1L) {
         private val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
 
         @Volatile
@@ -94,16 +97,53 @@ object DjmixHeavyJobLock {
 
     fun activeStemToken(): StemCancellationToken? = activeStemToken.get()
 
-    /** Opens the token Lane 2 will poll. Replaces any previous token. */
-    fun openStemWork(): StemCancellationToken {
-        val token = StemCancellationToken()
+    /**
+     * Opens the token Lane 2 will poll, scoped to [generation]. Replaces any previous token.
+     * If [generation] was already cancelled while this job waited to start, the
+     * returned token is pre-cancelled so the job skips native work entirely —
+     * unless [honorRememberedCancels] is false. Callers that open their token
+     * synchronously at submit time (StemWindowPlanner.separateBounded) opt out:
+     * remembered cancels are keyed by generation numbers that are unique in
+     * production but reuse small values across unit-test instances, and their
+     * own `isAborted(generation)` check already covers the tiny open race.
+     */
+    fun openStemWork(generation: Long = -1L, honorRememberedCancels: Boolean = true): StemCancellationToken {
+        val token = StemCancellationToken(generation)
         activeStemToken.set(token)
+        if (honorRememberedCancels && generation >= 0L && generation in cancelledGenerations) token.cancel()
         return token
     }
 
-    /** Signals the active Lane 2 job to stop between chunks. Does not take the render permit. */
-    fun cancelActiveStems() {
-        activeStemToken.get()?.cancel()
+    /**
+     * Generations cancelled while their job was still queued (token not yet
+     * opened by the lane thread). Without this memory a skip racing task
+     * start would be lost and the queued job would run anyway. Bounded FIFO;
+     * generations are monotonic per attempt so stale entries are inert.
+     */
+    private val cancelledGenerations = java.util.Collections.synchronizedSet(LinkedHashSet<Long>())
+
+    /**
+     * Signals the active Lane 2 job of [generation] to stop between chunks.
+     * Identity-scoped: a late cancel for an older generation is a no-op if a
+     * newer job's token is active, so it can never stop (or be charged to)
+     * the current attempt. The generation is also remembered so a job whose
+     * task has not started yet opens a pre-cancelled token instead of running.
+     * Does not take the render permit.
+     */
+    fun cancelActiveStems(generation: Long) {
+        if (generation >= 0L) {
+            synchronized(cancelledGenerations) {
+                cancelledGenerations.add(generation)
+                while (cancelledGenerations.size > 64) cancelledGenerations.remove(cancelledGenerations.first())
+            }
+        }
+        val token = activeStemToken.get()
+        if (token != null && token.generation == generation) token.cancel()
+    }
+
+    /** Clears the active token only if it is still [token] (identity retire). */
+    fun retireStemToken(token: StemCancellationToken) {
+        if (activeStemToken.get() === token) activeStemToken.compareAndSet(token, null)
     }
 
     /**
@@ -175,13 +215,21 @@ object DjmixHeavyJobLock {
     fun submitStems(block: () -> Unit): Future<*> = submitStems(onSkipped = {}) { block() }
 
     /** A suspending queue owner must also be completed when cancellation skips admission. */
-    fun submitStems(onSkipped: () -> Unit, block: (StemCancellationToken) -> Unit): Future<*> = stemExecutor.submit {
-        val token = openStemWork()
+    fun submitStems(onSkipped: () -> Unit, block: (StemCancellationToken) -> Unit): Future<*> =
+        submitStems(onSkipped, generation = -1L, block)
+
+    /**
+     * [generation] scopes the opened token to one player attempt (see
+     * [StemCancellationToken]): the lane's abort/cancel addressing uses it, so a
+     * late cancel for a previous attempt can never land on this job.
+     */
+    fun submitStems(onSkipped: () -> Unit, generation: Long, block: (StemCancellationToken) -> Unit): Future<*> = stemExecutor.submit {
+        val token = openStemWork(generation)
         try {
             val ran = if (token.beforeChunk()) withHeavyJobLock({ token.isCancelled }) { block(token); true } else null
             if (ran != true) onSkipped()
         } finally {
-            if (activeStemToken.get() === token) activeStemToken.compareAndSet(token, null)
+            retireStemToken(token)
         }
     }
 

@@ -22,6 +22,7 @@
                 <action android:name="com.music.bitchord.qa.STATUS" />
                 <action android:name="com.music.bitchord.qa.PAIR_ONKISS" />
                 <action android:name="com.music.bitchord.qa.PAIR" />
+                <action android:name="com.music.bitchord.qa.QUEUE36" />
                 <action android:name="com.music.bitchord.qa.LIST_LIBRARY" />
                 <action android:name="com.music.bitchord.qa.HEART_FREEZE" />
                 <action android:name="com.music.bitchord.qa.HEART_RESTORE" />

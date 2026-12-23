@@ -994,10 +994,13 @@ class EngineDeterministicReplayTest {
         private fun finish() {
             if (stopAfter) { stopAfter = false; act("sleepOff") { e.onStopAfterTrackChanged(false) } }
             if (!foreground) foreground = true
-            listen(20)
+            listenTerminal(20)
             var guard = 0
-            while (violation == null && !e.isPlaying && e.playbackState != Player.STATE_ENDED && guard++ < 200) tick()
-            listen(20)
+            while (violation == null && !e.isPlaying && e.playbackState != Player.STATE_ENDED && guard++ < 200) {
+                e.paceWhileBuffering(TICK_MS)
+                tick()
+            }
+            listenTerminal(20)
             if (violation == null && e.playWhenReady && e.playbackState == Player.STATE_BUFFERING) fail("STUCK_BUFFERING", "stuck buffering at the end")
         }
 
@@ -1369,6 +1372,11 @@ class EngineDeterministicReplayTest {
         // ----- one tick of virtual time ------------------------------------------------------------------------
 
         private fun listen(n: Int) { repeat(n) { if (violation == null) tick() } }
+
+        /** Terminal ticks only ([finish]): the same count as [listen], paced on the real clock while buffering. */
+        private fun listenTerminal(n: Int) {
+            repeat(n) { if (violation == null) { e.paceWhileBuffering(TICK_MS); tick() } }
+        }
 
         /** ExoPlayer plain playback: the tick still runs, and still must never plan, hold or mark. */
         private fun plainTick() {

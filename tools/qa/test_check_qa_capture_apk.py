@@ -10,8 +10,10 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'devctl'))
 
 import check_qa_capture_apk
+import check_release
 
 
 def dex_with_classes(class_names):
@@ -59,6 +61,7 @@ MANIFEST_NEEDLES = [
     'com.music.bitchord.qa.RT_PROBE_START',
     'com.music.bitchord.qa.RT_PROBE_STOP',
     'com.music.bitchord.qa.PAIR',
+    'com.music.bitchord.qa.QUEUE36',
     'com.music.bitchord.qa.LOVE_CARD',
     'com.music.bitchord.qa.LOVE_CARD_RESTORE',
 ]
@@ -119,6 +122,24 @@ class QaCaptureApkTest(unittest.TestCase):
             apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER], manifest_text=manifest)
             with self.assertRaisesRegex(ValueError, 'LOVE_CARD_RESTORE'):
                 check_qa_capture_apk.check(apk, None)
+
+    def test_missing_queue36_action_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = ' '.join(x for x in MANIFEST_NEEDLES if 'QUEUE36' not in x)
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER], manifest_text=manifest)
+            with self.assertRaisesRegex(ValueError, 'QUEUE36'):
+                check_qa_capture_apk.check(apk, None)
+
+    def test_release_scan_rejects_the_qa_surface(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = qa_apk(tmp, [PLAYER, RECEIVER], manifest_text='none', so=b'')
+            with self.assertRaisesRegex(ValueError, 'QA capture classes'):
+                check_release.scan_apk(apk)
+            apk = qa_apk(tmp, [PLAYER], manifest_text='com.music.bitchord.qa.QUEUE36', so=b'')
+            with self.assertRaisesRegex(ValueError, 'QA capture actions'):
+                check_release.scan_apk(apk)
+            apk = qa_apk(tmp, [PLAYER], manifest_text='com.example.PLAY', so=b'')
+            self.assertEqual([], check_release.scan_apk(apk)['devctlClasses'])
 
     def test_devctl_class_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
