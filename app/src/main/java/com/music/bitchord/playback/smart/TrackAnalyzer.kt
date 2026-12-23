@@ -1088,7 +1088,7 @@ class TrackAnalyzer(
                 // One process-wide stem lane + shared analysis memory permit. No 18 s live wrapper.
                 suspendCancellableCoroutine<Unit> { continuation ->
                     val abortCause = AtomicReference<String?>(null)
-                    val future = DjmixHeavyJobLock.submitStems(block = { token ->
+                    val future = DjmixHeavyJobLock.submitStems(generation = gateToken.generation, block = { token ->
                         var began = elapsedNow()
                         val abort = {
                             val thermalPause = PrepThermalGate.shouldPause(PrepThermalGate.currentStatus(context))
@@ -1167,8 +1167,10 @@ class TrackAnalyzer(
                                     windowReady.set(stems != null && !abort() &&
                                         (stems.stemCount >= 4 || !wantFourForWindow || !stemSeparator.fourStemAllowed()))
                                     // Wave 6: a completed window is a measured sample for the
-                                    // schedule gate's estimate (decode + separation wall time).
-                                    if (stems != null) stemSchedule.timings.record(end - start, elapsedNow() - began)
+                                    // schedule gate's estimate (decode + separation wall time) —
+                                    // but only when this attempt awaits the result. A stale
+                                    // late completion must not re-estimate the current attempt.
+                                    if (stems != null && !abort()) stemSchedule.timings.record(end - start, elapsedNow() - began)
                                     stemTelemetry(outId, inId, id, start, "window", elapsedNow() - began, status,
                                         stems?.stemCount ?: 0, detail = abortCause.get())
                                     if (stems != null && !abort()) runCatching { onStemCacheUpdated?.invoke(id) }

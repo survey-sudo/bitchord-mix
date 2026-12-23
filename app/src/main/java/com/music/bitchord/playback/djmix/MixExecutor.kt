@@ -853,7 +853,9 @@ class MixExecutor(
             )
             is MixEffect.CancelPrepare -> deckAdapter.cancelPrepare(effect.generation)
             is MixEffect.CancelStemCompute -> {
-                DjmixHeavyJobLock.cancelActiveStems()
+                // Scoped to this effect's generation: a late cancel for an older
+                // attempt must never stop a newer attempt's stem token.
+                DjmixHeavyJobLock.cancelActiveStems(effect.generation)
                 deckAdapter.cancelStemCompute(effect.generation)
             }
             is MixEffect.PrepareRenderer -> deckAdapter.prepareTieredRenderer(
