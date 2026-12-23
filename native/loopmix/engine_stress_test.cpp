@@ -557,18 +557,39 @@ void unheardStartIsSmooth() {
       }
     }
   }
-  // Rendered but unheard, then back to 0: still a first play, still as written.
-  OutputRing ring;
-  ring.requestMove(flat, mid, false, 1.f, 1);
-  CHECK(ring.flushMove());
-  for (int b = 0; b < 7; ++b) CHECK(ring.produce());
-  ring.requestMove(flat, 0, false, 1.f, 2);
-  CHECK(ring.flushMove());
-  const int64_t from = ring.played.load();
-  CHECK(ring.produce());
-  const int latency = ring.engine.limiterLatencyFrames();
-  CHECK(ring.data(from + latency - 1)[0] == 0.f);
-  CHECK(std::abs(ring.data(from + latency + 8)[0] - 0.19f) < 1e-4f);
+  // Back to 0. Unheard, by a move or a seek: still a first play, still as written. Heard: no step either way.
+  for (int how = 0; how < 3; ++how) {
+    OutputRing ring;
+    ring.requestMove(flat, mid, false, 1.f, 1);
+    CHECK(ring.flushMove());
+    for (int b = 0; b < 7; ++b) CHECK(ring.produce());
+    float prev = 0.f;
+    if (how == 2) {
+      const int64_t heard = ring.played.load() + 4 * OutputRing::kBlock;
+      CHECK(ring.advance(heard) >= 0);
+      prev = ring.data(heard - 1)[0];
+      CHECK(std::abs(prev - 0.19f) < 1e-4f);
+    }
+    if (how == 0) {
+      ring.requestMove(flat, 0, false, 1.f, 2);
+      CHECK(ring.flushMove());
+    } else CHECK(ring.flushSeekActive(flat->id(), 0, 1.f, 1));
+    const int64_t from = ring.played.load();
+    for (int b = 0; b < 10; ++b) CHECK(ring.produce());
+    if (how < 2) {
+      const int latency = ring.engine.limiterLatencyFrames();
+      CHECK(ring.data(from + latency - 1)[0] == 0.f);
+      CHECK(std::abs(ring.data(from + latency + 8)[0] - 0.19f) < 1e-4f);
+      continue;
+    }
+    float worst = 0.f;
+    for (int64_t i = 0; i < 4800; ++i) {
+      const float x = ring.data(from + i)[0];
+      worst = std::max(worst, std::abs(x - prev)); prev = x;
+    }
+    std::printf("HEARD to 0 maxStep=%.7f\n", worst);
+    CHECK(worst <= kClick && std::abs(prev - 0.19f) < 1e-4f);
+  }
 }
 
 int main(int argc, char** argv) {

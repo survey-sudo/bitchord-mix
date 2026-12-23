@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -444,6 +445,16 @@ class ContinuousEngine {
    */
   int64_t releaseIdleTapePages(bool restart);
   static constexpr int64_t kIdleReleaseFrames = 2 * 1024 * 1024 / 8;
+  /**
+   * The same while playing, for what the playing song has already played: one step of at most
+   * kIdleReleaseFrames, and only once that much lies more than kPlayedBehindSec behind the playhead.
+   * Without it every second played stayed resident (~375 KiB) until the song ended. Nothing ahead of the
+   * playhead is touched, so playback never reads a released page unless the listener seeks back, and a
+   * seek reads ahead from its target like any other. Same thread as collectRetired(), as often. Returns
+   * the bytes released, 0 when there was nothing to do.
+   */
+  int64_t releasePlayedTapePages();
+  static constexpr int kPlayedBehindSec = 10;
   static constexpr int kKeepBehindSec = 2;
   /** Must exceed the 8 s collectRetired() reads ahead, or that would bring released pages straight back. */
   static constexpr int kKeepAheadSec = 12;
@@ -452,6 +463,11 @@ class ContinuousEngine {
   using FrameRange = std::pair<int64_t, int64_t>;
   /** Frames of [file] that any live deck, standby start or script may read soon. Sorted by start. */
   std::vector<FrameRange> tapeKeepWindows(TapeSource::FileKey file) const;
+  /** Every live mapping of a tape file, grouped by file. */
+  std::map<TapeSource::FileKey, std::vector<const TapeSource*>> liveTapes() const;
+  /** Drops [from, to) of one file from memory; false when a window came to need it meanwhile. */
+  bool releaseTapeRange(TapeSource::FileKey file, const std::vector<const TapeSource*>& mappings,
+                        int64_t from, int64_t to) const;
   struct Resource {
     std::shared_ptr<TapeSource> tape;
     std::shared_ptr<PreparedScript> script;
@@ -594,6 +610,9 @@ class ContinuousEngine {
   // source frame is the old position until the render thread has run again.
   TapeSource::FileKey idleReleaseFile_{0, 0};
   int64_t idleReleaseFrame_ = 0;
+  /** Where [releasePlayedTapePages] is in the playing song: everything before it is out of memory or kept for a mix. */
+  TapeSource::FileKey playedReleaseFile_{0, 0};
+  int64_t playedReleaseFrame_ = 0;
   std::chrono::steady_clock::time_point nextScriptTopUp_{};
   int64_t controlSeekFrame_ = -1;
   int64_t controlSeekEngineFrame_ = 0;

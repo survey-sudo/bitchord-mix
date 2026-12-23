@@ -223,6 +223,7 @@ JNIEXPORT jint JNICALL ENGINE(read)(JNIEnv* env, jobject, jlong h, jlong cursor,
 JNIEXPORT jint JNICALL ENGINE(collect)(JNIEnv*, jobject, jlong h) {
   auto& s = stream(h);
   s.engine.collectRetired();
+  s.engine.releasePlayedTapePages();
   return s.lateMs.exchange(0);
 }
 // One step of releasing a paused engine's tape pages; see ContinuousEngine::releaseIdleTapePages.
