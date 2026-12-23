@@ -111,3 +111,9 @@
 # variant, where this rule matches nothing. tools/qa/check_qa_capture_apk.py
 # proves the class survives in the shipped QA DEX.
 -keep class com.music.bitchord.qa.QaCaptureReceiver { *; }
+# QA-only RT probe (also qaRelease only): RtProbeNative's name is its JNI
+# symbol prefix (Java_com_music_bitchord_qa_RtProbeNative_*), and both names
+# are the artifact contract of tools/qa/check_qa_capture_apk.py (present in
+# QA) and tools/devctl/check_release.py (absent from prod/dev).
+-keep class com.music.bitchord.qa.RtProbeNative { *; }
+-keep class com.music.bitchord.qa.RtProbeQa { *; }

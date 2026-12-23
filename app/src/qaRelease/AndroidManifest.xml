@@ -27,6 +27,8 @@
                 <action android:name="com.music.bitchord.qa.HEART_RESTORE" />
                 <action android:name="com.music.bitchord.qa.LOVE_CARD" />
                 <action android:name="com.music.bitchord.qa.LOVE_CARD_RESTORE" />
+                <action android:name="com.music.bitchord.qa.RT_PROBE_START" />
+                <action android:name="com.music.bitchord.qa.RT_PROBE_STOP" />
             </intent-filter>
         </receiver>
     </application>

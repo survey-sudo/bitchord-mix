@@ -167,6 +167,45 @@ class ReleaseScannerTest(unittest.TestCase):
             clean_dev = apk('dev-clean.apk', [provider], b'com.dev.bitchord.devctl')
             self.assertEqual([], check_release.scan_apk(clean_dev, True)['loveCardQaClasses'])
 
+    def test_rtprobe_absent_from_release_and_dev(self):
+        # The QA-only RT probe must be absent from prod AND dev: class,
+        # manifest action, and the JNI symbol in libbitchord_exclusive.so
+        # each fail the scan on their own.
+        with tempfile.TemporaryDirectory() as tmp:
+            def apk(name, cls, manifest, so=b''):
+                p = Path(tmp, name)
+                with zipfile.ZipFile(p, 'w') as z:
+                    z.writestr('classes.dex', tiny_dex(cls))
+                    z.writestr('AndroidManifest.xml', manifest)
+                    if so:
+                        z.writestr('lib/arm64-v8a/libbitchord_exclusive.so', so)
+                return p
+            clean_so = apk('clean.so.apk', 'Lcom/music/Player;', b'manifest', b'\x7fELF exclusive only')
+            self.assertFalse(check_release.scan_apk(clean_so)['rtProbeSymbol'])
+            hidden_class = apk('rtclass.apk', 'Lcom/music/bitchord/qa/RtProbeNative;', b'manifest')
+            with self.assertRaisesRegex(ValueError, 'RT-probe classes'):
+                check_release.scan_apk(hidden_class)
+            hidden_handler = apk('rthandler.apk', 'Lcom/music/bitchord/qa/RtProbeQa;', b'manifest')
+            with self.assertRaisesRegex(ValueError, 'RT-probe classes'):
+                check_release.scan_apk(hidden_handler)
+            manifest_only = apk('rtmanifest.apk', 'Lcom/music/Player;', 'com.music.bitchord.qa.RT_PROBE_START'.encode('utf-16le'))
+            with self.assertRaisesRegex(ValueError, 'RT_PROBE_'):
+                check_release.scan_apk(manifest_only)
+            symbol_only = apk('rtsymbol.apk', 'Lcom/music/Player;', b'manifest',
+                              b'\x7fELF Java_com_music_bitchord_qa_RtProbeNative_start')
+            with self.assertRaisesRegex(ValueError, 'JNI symbol'):
+                check_release.scan_apk(symbol_only)
+            # devDebug positive control must also stay RT-probe-free: a dev
+            # APK carrying both the devctl provider and an RT-probe class
+            # (second DEX) passes the devctl controls but fails the RT check.
+            dex_rt = Path(tmp, 'devrt2.apk')
+            with zipfile.ZipFile(dex_rt, 'w') as z:
+                z.writestr('classes.dex', tiny_dex('Lcom/music/bitchord/devctl/DevctlProvider;'))
+                z.writestr('classes2.dex', tiny_dex('Lcom/music/bitchord/qa/RtProbeQa;'))
+                z.writestr('AndroidManifest.xml', b'com.dev.bitchord.devctl')
+            with self.assertRaisesRegex(ValueError, 'RT-probe'):
+                check_release.scan_apk(dex_rt, True)
+
     def test_missing_artifacts_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError): check_release.check(Path(tmp))

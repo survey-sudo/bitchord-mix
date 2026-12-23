@@ -1,91 +1,131 @@
 #!/usr/bin/env python3
+"""Artifact fixtures for check_qa_capture_apk: QA-positive (receiver + RT
+probe classes/actions/native symbol) and devctl-negative. Mirrors the tiny
+DEX builder in tools/devctl/test_devctl.py, generalized to several classes."""
 import struct
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import check_qa_capture_apk
 
 
-def tiny_dex_multi(class_names):
-    # Minimal multi-class DEX: string/type tables are 1:1 with the class
-    # descriptors, class_defs carry only the type index (rest zero).
-    count = len(class_names)
-    strings_off = 112
-    types_off = strings_off + 4 * count
-    class_defs_off = types_off + 4 * count
-    data_off = class_defs_off + 32 * count
-    blob = bytearray()
-    offsets = []
+def dex_with_classes(class_names):
+    # Minimal DEX string/type/class tables the scanner walks (checksum unread).
+    n = len(class_names)
+    header = 112
+    strings_off = header
+    types_off = strings_off + 4 * n
+    classes_off = types_off + 4 * n
+    data_off = classes_off + 32 * n
+    data = bytearray()
+    string_offsets = []
     for name in class_names:
-        offsets.append(data_off + len(blob))
-        encoded = name.encode()
-        blob += bytes([len(encoded)]) + encoded + b'\0'
-    data = bytearray(data_off)
-    data[:8] = b'dex\n035\0'
-    struct.pack_into('<II', data, 56, count, strings_off)
-    struct.pack_into('<II', data, 64, count, types_off)
-    struct.pack_into('<II', data, 96, count, class_defs_off)
-    for i, offset in enumerate(offsets):
-        struct.pack_into('<I', data, strings_off + 4 * i, offset)
-        struct.pack_into('<I', data, types_off + 4 * i, i)
-        struct.pack_into('<I', data, class_defs_off + 32 * i, i)
-    data += blob
-    return bytes(data)
+        string_offsets.append(data_off + len(data))
+        encoded = name.encode('utf-8')
+        data.append(len(encoded))  # uleb128 length (< 128 here)
+        data += encoded + b'\0'
+    total = data_off + len(data)
+    out = bytearray(total)
+    out[:8] = b'dex\n035\0'
+    struct.pack_into('<I', out, 32, total)   # file size
+    struct.pack_into('<I', out, 36, header)  # header size
+    struct.pack_into('<II', out, 56, n, strings_off)
+    struct.pack_into('<II', out, 64, n, types_off)
+    struct.pack_into('<II', out, 96, n, classes_off)
+    for i, off in enumerate(string_offsets):
+        struct.pack_into('<I', out, strings_off + 4 * i, off)
+        struct.pack_into('<I', out, types_off + 4 * i, i)  # type i -> string i
+        struct.pack_into('<I', out, classes_off + 32 * i, i)  # class i -> type i
+    out[data_off:] = data
+    return bytes(out)
 
 
 RECEIVER = 'Lcom/music/bitchord/qa/QaCaptureReceiver;'
 LOVE_CARD = 'Lcom/music/bitchord/qa/LoveCardQa;'
+RT_NATIVE = 'Lcom/music/bitchord/qa/RtProbeNative;'
+RT_HANDLER = 'Lcom/music/bitchord/qa/RtProbeQa;'
 PLAYER = 'Lcom/music/Player;'
-
-MANIFEST_STRINGS = [
+MANIFEST_NEEDLES = [
     'QaCaptureReceiver',
     'android.permission.DUMP',
     'com.music.bitchord.qa.ARM_CAPTURE',
     'com.music.bitchord.qa.PAIR_ONKISS',
-    'com.music.bitchord.qa.PAIR',
     'com.music.bitchord.qa.LIST_LIBRARY',
+    'com.music.bitchord.qa.RT_PROBE_START',
+    'com.music.bitchord.qa.RT_PROBE_STOP',
+    'com.music.bitchord.qa.PAIR',
     'com.music.bitchord.qa.LOVE_CARD',
     'com.music.bitchord.qa.LOVE_CARD_RESTORE',
 ]
+SYMBOL = b'Java_com_music_bitchord_qa_RtProbeNative_start\x00'
 
 
-def manifest_bytes(strings):
-    return b''.join(s.encode('utf-16le') for s in strings)
+def qa_apk(tmp, classes, manifest_text=None, so=SYMBOL):
+    p = Path(tmp, 'qa.apk')
+    manifest = (manifest_text if manifest_text is not None
+                else ' '.join(MANIFEST_NEEDLES)).encode('utf-16le')
+    with zipfile.ZipFile(p, 'w') as z:
+        z.writestr('classes.dex', dex_with_classes(classes))
+        z.writestr('AndroidManifest.xml', manifest)
+        z.writestr('lib/arm64-v8a/libbitchord_exclusive.so', b'\x7fELF ' + so)
+    return p
 
 
 class QaCaptureApkTest(unittest.TestCase):
-    def apk(self, tmp, classes, strings):
-        path = Path(tmp, 'qa.apk')
-        with zipfile.ZipFile(path, 'w') as z:
-            z.writestr('classes.dex', tiny_dex_multi(classes))
-            z.writestr('AndroidManifest.xml', manifest_bytes(strings))
-        return path
-
-    def test_qa_apk_with_love_card_passes(self):
+    def test_positive_qa_apk_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            result = check_qa_capture_apk.check(
-                self.apk(tmp, [RECEIVER, LOVE_CARD, PLAYER], MANIFEST_STRINGS), None)
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER])
+            result = check_qa_capture_apk.check(apk, None)
+            self.assertTrue(result['rtProbePresent'])
             self.assertTrue(result['qaReceiverPresent'])
             self.assertEqual([], result['devctlClasses'])
 
-    def test_missing_love_card_restore_action_fails(self):
+    def test_missing_rtprobe_class_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
-            strings = [s for s in MANIFEST_STRINGS if not s.endswith('LOVE_CARD_RESTORE')]
-            with self.assertRaises(ValueError):
-                check_qa_capture_apk.check(self.apk(tmp, [RECEIVER, LOVE_CARD], strings), None)
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_HANDLER])
+            with self.assertRaisesRegex(ValueError, 'RtProbeNative'):
+                check_qa_capture_apk.check(apk, None)
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE])
+            with self.assertRaisesRegex(ValueError, 'RtProbeQa'):
+                check_qa_capture_apk.check(apk, None)
+
+    def test_missing_rtprobe_symbol_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER], so=b'no probe here')
+            with self.assertRaisesRegex(ValueError, 'RtProbeNative_start'):
+                check_qa_capture_apk.check(apk, None)
+
+    def test_missing_rtprobe_action_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = ' '.join(x for x in MANIFEST_NEEDLES if 'RT_PROBE_STOP' not in x)
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER], manifest_text=manifest)
+            with self.assertRaisesRegex(ValueError, 'RT_PROBE_STOP'):
+                check_qa_capture_apk.check(apk, None)
 
     def test_missing_love_card_class_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(ValueError):
-                check_qa_capture_apk.check(self.apk(tmp, [RECEIVER, PLAYER], MANIFEST_STRINGS), None)
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, RT_NATIVE, RT_HANDLER])
+            with self.assertRaisesRegex(ValueError, 'LoveCardQa'):
+                check_qa_capture_apk.check(apk, None)
+
+    def test_missing_love_card_restore_action_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = ' '.join(x for x in MANIFEST_NEEDLES if not x.endswith('LOVE_CARD_RESTORE'))
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER], manifest_text=manifest)
+            with self.assertRaisesRegex(ValueError, 'LOVE_CARD_RESTORE'):
+                check_qa_capture_apk.check(apk, None)
 
     def test_devctl_class_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
-            classes = [RECEIVER, LOVE_CARD, 'Lcom/music/bitchord/devctl/DevctlCommands;']
-            with self.assertRaises(ValueError):
-                check_qa_capture_apk.check(self.apk(tmp, classes, MANIFEST_STRINGS), None)
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER,
+                               'Lcom/music/bitchord/devctl/DevctlProvider;'])
+            with self.assertRaisesRegex(ValueError, 'DEVCTL classes'):
+                check_qa_capture_apk.check(apk, None)
 
 
 if __name__ == '__main__':
