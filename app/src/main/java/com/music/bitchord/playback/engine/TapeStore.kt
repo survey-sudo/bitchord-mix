@@ -104,8 +104,7 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
             handle = NativeEngine.tapeCreate(path, capacity, key)
             if (handle == 0L) return null
             val decodeAbort = { abort() || overflowed }
-            fun writer() = TapePcmWriter { stereo ->
-                val n = stereo.size / 2
+            fun writer() = TapePcmWriter { stereo, n ->
                 if (n <= 0) return@TapePcmWriter
                 if (overflowed || n.toLong() > capacity - written || !NativeEngine.tapeAppend(handle, stereo, n)) {
                     overflowed = true
@@ -214,8 +213,11 @@ internal class TapeStore(cache: File, private val analyzer: TrackAnalyzer) {
 
 /** Keep the same integer-second phase and overlapping input as whole-tape decoding.
  * Emit the available half seconds early, leaving a guard for the 32-zero-crossing
- * kernel. The final window still uses the original resampler's exact output length. */
-internal class TapePcmWriter(private val emit: (FloatArray) -> Unit) {
+ * kernel. The final window still uses the original resampler's exact output length.
+ * [emit] gets interleaved stereo and its frame count, in a buffer that is reused: read it before returning. */
+internal class TapePcmWriter(private val emit: (FloatArray, Int) -> Unit) {
+    private val packet = FloatArray(STEP * 2)
+    private val stereo by lazy { Array(2) { FloatArray(STEP) } }
     private lateinit var channels: Array<FloatArray>
     private var rate = 0
     private var size = 0
@@ -229,7 +231,7 @@ internal class TapePcmWriter(private val emit: (FloatArray) -> Unit) {
         }
         require(hz == rate)
         if (rate == 48000) {
-            if (left.isNotEmpty()) interleave(left, right, 0, left.size)
+            for (from in left.indices step STEP) interleave(left, right, from, minOf(STEP, left.size - from))
             return
         }
         var pos = 0
@@ -253,22 +255,27 @@ internal class TapePcmWriter(private val emit: (FloatArray) -> Unit) {
     fun finish() { if (size > 0) write(null) }
 
     private fun write(until: Int?) {
-        val stereo = channels.map {
-            checkNotNull(MelSpectrogram.resample(it.copyOf(size), rate.toDouble(), 48000.0))
+        while (until == null || prefix < until) {
+            var made = 0
+            for (c in 0..1) made =
+                MelSpectrogram.resampleRange(channels[c], size, rate.toDouble(), 48000.0, prefix, stereo[c])
+            // Every early prefix ends on a whole step, so only the last window comes up short.
+            check(until == null || made == STEP)
+            if (made == 0) return
+            interleave(stereo[0], stereo[1], 0, made)
+            prefix += made
         }
-        val end = until ?: stereo[0].size
-        if (end > prefix) interleave(stereo[0], stereo[1], prefix, end)
-        prefix = end
     }
 
-    private fun interleave(l: FloatArray, r: FloatArray, from: Int, end: Int) {
-        val data = FloatArray((end - from) * 2)
-        for (i in from until end) {
-            data[2 * (i - from)] = l[i]
-            data[2 * (i - from) + 1] = r[i]
+    private fun interleave(l: FloatArray, r: FloatArray, from: Int, frames: Int) {
+        for (i in 0 until frames) {
+            packet[2 * i] = l[from + i]
+            packet[2 * i + 1] = r[from + i]
         }
-        emit(data)
+        emit(packet, frames)
     }
+
+    private companion object { const val STEP = 24000 }
 }
 
 /** Seconds the tape decoder should expect for [item]: its metadata, else the `d` query hint, else unknown. */

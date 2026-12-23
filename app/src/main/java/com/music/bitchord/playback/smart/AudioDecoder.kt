@@ -293,6 +293,7 @@ object AudioDecoder {
         val tracked = TapeSourceTracker(source)
         val hint = seconds.takeIf { it.isFinite() && it > 0.0 } ?: Double.NaN
         val telemetry = DecodeTelemetry(id, "engine_tape", 0.0, hint)
+        val scratch = FloatScratch()
         val left = ArrayList<FloatArray>()
         val right = ArrayList<FloatArray>()
         var first: Double? = null
@@ -324,7 +325,7 @@ object AudioDecoder {
             },
             ffmpeg = { attempt ->
                 decodeRawFfmpeg(tracked, 0.0, Double.POSITIVE_INFINITY, abort, attempt, { origin = it }, containerDuration) { buffer, channels, rate ->
-                    toStereoFloat(buffer, channels, left, right)
+                    toStereoFloat(buffer, channels, left, right, scratch)
                     emit(rate)
                 }
             },
@@ -382,6 +383,7 @@ object AudioDecoder {
         decodeKind: String = "stereo_region",
         abort: () -> Boolean = { false },
     ): Pair<StereoPcm, Double>? {
+        val scratch = FloatScratch()
         val left = ArrayList<FloatArray>()
         val right = ArrayList<FloatArray>()
         if (endSeconds <= startSeconds) return null
@@ -415,7 +417,7 @@ object AudioDecoder {
             var attempt = telemetry.begin("ffmpeg", "native_${fast.telemetry.reason}")
             val decoded = try {
                 decodeRawFfmpeg(source, seekStart, decodeEnd, abort, attempt) { buffer, channels, _ ->
-                    toStereoFloat(buffer, channels, left, right)
+                    toStereoFloat(buffer, channels, left, right, scratch)
                 }
             } finally { telemetry.ended(attempt) } ?: run {
                 if (abort() || Thread.currentThread().isInterrupted) return null
@@ -969,11 +971,18 @@ object AudioDecoder {
     }
 
     /** Splits one 32-bit float PCM buffer into planar left/right float chunks. */
+    /** One decode's interleaved buffer, reused from packet to packet. */
+    private class FloatScratch {
+        private var data = FloatArray(0)
+        fun atLeast(size: Int): FloatArray = if (data.size >= size) data else FloatArray(size).also { data = it }
+    }
+
     private fun toStereoFloat(
         buffer: ByteBuffer,
         channels: Int,
         left: MutableList<FloatArray>,
         right: MutableList<FloatArray>,
+        scratch: FloatScratch,
     ) {
         val safeChannels = max(1, channels)
         val floats = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
@@ -984,8 +993,8 @@ object AudioDecoder {
             floats.get(leftChunk)
             leftChunk.copyInto(rightChunk)
         } else {
-            val interleaved = FloatArray(frames * safeChannels)
-            floats.get(interleaved)
+            val interleaved = scratch.atLeast(frames * safeChannels)
+            floats.get(interleaved, 0, frames * safeChannels)
             for (index in 0 until frames) {
                 val base = index * safeChannels
                 leftChunk[index] = interleaved[base]

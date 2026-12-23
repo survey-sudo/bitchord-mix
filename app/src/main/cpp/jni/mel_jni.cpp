@@ -66,6 +66,31 @@ Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeResample(
   return result;
 }
 
+// Output samples from `from` on, as many as fit `out`, of what nativeResample makes of the first `count`
+// samples. Returns how many there were.
+JNIEXPORT jint JNICALL
+Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeResampleRange(
+    JNIEnv* env,
+    jclass /* clazz */,
+    jfloatArray samples,
+    jint count,
+    jdouble input_rate,
+    jdouble output_rate,
+    jint from,
+    jfloatArray out) {
+  if (samples == nullptr || out == nullptr || from < 0 || count <= 0 ||
+      count > env->GetArrayLength(samples)) return 0;
+  std::vector<float> input(static_cast<size_t>(count));
+  env->GetFloatArrayRegion(samples, 0, count, input.data());
+  const size_t first = static_cast<size_t>(from);
+  const std::vector<float> resampled = bitchord::smart::ResampleRange(
+      input.data(), input.size(), input_rate, output_rate, first,
+      first + static_cast<size_t>(env->GetArrayLength(out)));
+  const jsize produced = static_cast<jsize>(resampled.size());
+  if (produced > 0) env->SetFloatArrayRegion(out, 0, produced, resampled.data());
+  return produced;
+}
+
 // Returns { flattened [frames][mels], mid-band RMS dBFS [frames] }.
 JNIEXPORT jobjectArray JNICALL
 Java_com_music_bitchord_playback_smart_MelSpectrogram_nativeComputeWithBand(

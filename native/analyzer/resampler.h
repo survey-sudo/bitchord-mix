@@ -60,4 +60,14 @@ std::vector<float> Resample(
   double output_rate
 );
 
+/** Samples [from, end) of what Resample would return, bit for bit, without computing the others. */
+std::vector<float> ResampleRange(
+  const float* input,
+  size_t input_count,
+  double input_rate,
+  double output_rate,
+  size_t from,
+  size_t end
+);
+
 }  // namespace bitchord::smart

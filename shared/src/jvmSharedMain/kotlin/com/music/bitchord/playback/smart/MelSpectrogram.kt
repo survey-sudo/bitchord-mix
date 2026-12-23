@@ -198,12 +198,29 @@ object MelSpectrogram {
         return nativeResample(samples, inputRate, outputRate).takeIf { it.isNotEmpty() }
     }
 
+    /**
+     * Fills [out] with what [resample] makes of the first [count] samples, from output sample [from] on, and
+     * returns how many there were: fewer than [out] holds only at the end.
+     */
+    fun resampleRange(samples: FloatArray, count: Int, inputRate: Double, outputRate: Double, from: Int, out: FloatArray): Int {
+        check(available) { "native analysis library missing" }
+        return nativeResampleRange(samples, count, inputRate, outputRate, from, out)
+    }
+
     @JvmStatic private external fun nativeComputeWithBand(samples: FloatArray, sampleRate: Double): Array<FloatArray>?
     @JvmStatic private external fun nativeResample(
         samples: FloatArray,
         inputRate: Double,
         outputRate: Double,
     ): FloatArray
+    @JvmStatic private external fun nativeResampleRange(
+        samples: FloatArray,
+        count: Int,
+        inputRate: Double,
+        outputRate: Double,
+        from: Int,
+        out: FloatArray,
+    ): Int
     @JvmStatic private external fun nativeMelCount(): Int
     @JvmStatic private external fun nativeSampleRate(): Double
     @JvmStatic private external fun nativeHop(): Int
