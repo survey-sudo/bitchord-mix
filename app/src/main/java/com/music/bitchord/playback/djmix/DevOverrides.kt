@@ -29,7 +29,25 @@ object DevOverrides {
         val spliceOffsetFrames: Long = 0L,
         val forceMixEnergy: Int? = null,
         val stemsEnabledOverride: Boolean? = null,
+        /** QA-only: lets a test build run fresh CPU SCNet past the memory budget guard. */
+        val qaScnetGuardOff: Boolean = false,
     )
+
+    /**
+     * The one override allowed outside debug builds: the qa flavor (signed QA
+     * capture builds, `BuildConfig.FLAVOR == "qa"`). Prod flavor can never
+     * enable it in any build type — the predicate is flavor-based, not a
+     * runtime toggle a prod build could reach.
+     */
+    internal fun qaOverrideAllowed(debug: Boolean, flavor: String?): Boolean =
+        debug || flavor == "qa"
+
+    /** QA SCNet-guard override state; false unless allowed here AND requested in the file. */
+    fun qaScnetGuardOff(): Boolean {
+        if (!qaOverrideAllowed(BuildConfig.DEBUG, BuildConfig.FLAVOR)) return false
+        refreshIfNeeded(force = false)
+        return cached.qaScnetGuardOff
+    }
 
     @Volatile private var dir: File? = null
     @Volatile private var lastMtime: Long = -1L
@@ -37,7 +55,10 @@ object DevOverrides {
     @Volatile private var cached: Snapshot = Snapshot()
 
     fun init(externalFilesDir: File?) {
-        if (!BuildConfig.DEBUG) return
+        // Register the file in debug builds and in the qa flavor (for the one
+        // QA-gated override above); every other accessor stays DEBUG-only, so
+        // this widens nothing else.
+        if (!qaOverrideAllowed(BuildConfig.DEBUG, BuildConfig.FLAVOR)) return
         dir = externalFilesDir
         refreshIfNeeded(force = true)
     }
@@ -78,6 +99,7 @@ object DevOverrides {
                 stemsEnabledOverride = if (json.has("stemsEnabled") && !json.isNull("stemsEnabled")) {
                     json.optBoolean("stemsEnabled")
                 } else null,
+                qaScnetGuardOff = json.optBoolean("qaScnetGuardOff", false),
             )
         }
     }

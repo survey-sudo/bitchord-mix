@@ -480,7 +480,10 @@ class PairPreparer(
     /** Measured peak native increment of the fresh stem model this lane would open. */
     private val freshStemPeakBytes: () -> Long = { StemBudgetGate.SCNET_CPU_PEAK_INCREMENT_BYTES },
     /** True only when a certified accelerator will actually run the fresh stem graph. */
-    private val freshStemAcceleratorCertified: () -> Boolean = { false },
+    // Default false (guarded); the QA-only override (DevOverrides, impossible in
+    // prod flavor/release) flips it so a test build can run fresh SCNet past the
+    // memory budget. Production wiring passes no explicit value.
+    private val freshStemAcceleratorCertified: () -> Boolean = { DevOverrides.qaScnetGuardOff() },
     private val requestLookaheadAnalysis: (PrepTrack) -> Boolean = { false },
     private val fullStructureWaitMs: Long = 12_000L,
     private val planlessPrepDeadlineMs: Long = MixMachineConfig.DEFAULT.planlessPrepDeadlineMs,
