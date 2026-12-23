@@ -1937,13 +1937,19 @@ class TrackAnalyzer(
     ): BeatVerificationResult? {
         val verifier = beatGridVerifier ?: return null
         if (shouldAbort() || !runCatching { verifier.isAvailable() }.getOrDefault(false)) return null
-        return runCatching {
+        val result = runCatching {
             if (verifier is BeatThisGridVerifier) {
                 verifier.verify(request, spectrogram, shouldAbort)
             } else {
                 verifier.verify(request)
             }
         }.getOrNull()
+        // Wave 6 Batch 8A: free the verifier session now that this pass's verdict is
+        // in, so the sections stage that follows does not stack on its footprint.
+        // Release closes only the inner cached session and is lock-serialized inside
+        // BeatTracker; the next consultation reopens it. Result is unaffected.
+        runCatching { verifier.release() }
+        return result
     }
 
     private fun rememberAnalysisSource(trackId: String, uri: Uri, durationSeconds: Double) {
