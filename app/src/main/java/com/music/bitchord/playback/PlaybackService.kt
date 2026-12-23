@@ -1385,6 +1385,7 @@ class PlaybackService : MediaLibraryService() {
         this, AudioCache,
         playbackTrackId = { playerMediaIdSnapshot.get() },
         playbackPositionMs = { playerPositionMsSnapshot.get() },
+        playbackActive = { activePlayer?.playWhenReady ?: false },
     )
 
     private val lyricLinesByTrack = java.util.concurrent.ConcurrentHashMap<String, List<LyricLine>>()

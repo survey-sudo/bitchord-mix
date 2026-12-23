@@ -56,6 +56,21 @@ internal fun stemPrefetchWindows(
 private const val COVERAGE_EPSILON_SEC = 1e-6
 
 /**
+ * Seconds of audio still needing separation from window [fromIndex] onward:
+ * windows the cache already covers are excluded (they cost no separation, and
+ * counting them in a schedule estimate wrongly refuses work that would fit —
+ * warm caches are the cheapest case, not the most expensive). The caller owns
+ * the cache probe ([covered] by window index); this is pure list arithmetic.
+ */
+internal fun uncoveredRemainingSecs(
+    windows: List<Pair<Double, Double>>,
+    fromIndex: Int,
+    covered: (index: Int) -> Boolean,
+): List<Double> = windows.drop(fromIndex).mapIndexedNotNull { offset, (start, end) ->
+    if (covered(fromIndex + offset)) null else (end - start)
+}
+
+/**
  * Wave 6: order prefetch tiles by proximity to the deck's likely anchor (the
  * analysed mix-out point for the outgoing deck, mix-in for the incoming), so
  * the window the eventual plan most likely needs is separated first instead

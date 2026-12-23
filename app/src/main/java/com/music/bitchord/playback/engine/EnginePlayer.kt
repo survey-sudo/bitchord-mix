@@ -42,6 +42,7 @@ import com.music.bitchord.playback.djmix.StemWindowPlanner
 import com.music.bitchord.playback.djmix.automixExecutionProvider
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
 import com.music.bitchord.playback.smart.automixDspAssistFor
+import com.music.bitchord.playback.smart.StemPrepOutcome
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
@@ -1442,17 +1443,28 @@ internal class EnginePlayer(
             "decks=${hint.requiredStemDecks.joinToString(",")} purpose=target cutoffMs=$cutoff")
         scope.launch {
             try {
+                var scheduleRefused = false
                 val targeted = withContext(Dispatchers.Default) {
                     val (outgoing, incoming) = if (frozen != null) {
                         if (frozen.outPcmVersion != a.asset || frozen.inPcmVersion != b.asset ||
                             frozen.outRegion?.assetVersion != a.asset || frozen.inRegion?.assetVersion != b.asset) return@withContext false
                         StemWindowPlanner.frozenStemWindows(frozen) ?: return@withContext false
                     } else hint.estimatedWindows(a.seconds, b.seconds)
-                    analyzer.onStemTargetWindows(stemToken, mapOf(
-                        a.id to outgoing, b.id to incoming,
-                    ).filterValues { it != null }.mapValues { it.value!! })
-                    analyzer.prepareEngineStems(a, b, outgoing, incoming, { !expired() }, cutoffMs = cutoff, token = stemToken)
+                    val prepOutcome = analyzer.prepareEngineStems(
+                        a, b, outgoing, incoming, { !expired() },
+                        cutoffMs = cutoff, token = stemToken, frozenPlan = frozen != null,
+                    )
+                    if (prepOutcome == StemPrepOutcome.SCHEDULE_REFUSED) {
+                        scheduleRefused = true
+                    }
                     true
+                }
+                if (scheduleRefused) {
+                    // The gate refused/stopped the windows (purpose gone or measured
+                    // estimate cannot beat the cutoff): the replan below could only
+                    // miss without its stems, so skip it and report the true reason.
+                    missed("schedule_refused", "posMs=${out.source / 48} cutoffMs=$cutoff")
+                    return@launch
                 }
                 if (!targeted) {
                     missed("targeted_windows_unavailable", "samePlan=${hint.samePlan}")
@@ -1489,7 +1501,10 @@ internal class EnginePlayer(
                             missed(expiryReason() ?: "no_built_pair", "posMs=${out.source / 48} cutoffMs=$cutoff")
                             return@withContext
                         }
-                        analyzer.recordStemReplanMs(android.os.SystemClock.elapsedRealtime() - replanBeganMs)
+                        analyzer.recordStemReplanMs(
+                            android.os.SystemClock.elapsedRealtime() - replanBeganMs,
+                            frozenPlan = frozen != null,
+                        )
                         val plan = pair.transitionPlanV1 ?: run {
                             missed(expiryReason() ?: "no_transition_plan", "posMs=${out.source / 48} cutoffMs=$cutoff")
                             return@withContext
@@ -1553,6 +1568,9 @@ internal class EnginePlayer(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // Close this attempt in the schedule gate even on the exception path,
+                // or same-pair prefetch stays superseded until commit/new generation.
+                analyzer.onStemAttemptClosed(a.id, b.id, gen)
                 if (generation == gen) log("STEM_UPGRADE_MISSED", e.javaClass.simpleName)
             }
         }
@@ -1573,10 +1591,21 @@ internal class EnginePlayer(
                     seekAssets = null
                     controller.enginePreparer()?.retainEngineMix(pair)
                     log("ANALYSIS_REPLAN_ARMED", "plan=${anchor?.planId} technique=${anchor?.choreography?.technique}")
+                    // H3: the anchor this stem target was computed for is replaced;
+                    // close the attempt so separation stops instead of running to
+                    // a pointless anchor_changed miss.
+                    active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
+                } else {
+                    // SWAP_REFUSED for the replan script: the old target's plan is
+                    // being replaced by the follow-up plan() — close it too.
+                    active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
                 }
             }
             pendingStemMix?.takeIf { it.transitionPlanV1?.planId == info.substringBefore('|') }?.let { pair ->
                 pendingStemMix = null
+                if (name == "SWAP_REFUSED") {
+                    active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
+                }
                 if (name == "SCRIPT_ARMED") {
                     anchor = pair.transitionPlanV1
                     dryVariant = false
@@ -1997,6 +2026,10 @@ internal class EnginePlayer(
                 if (incoming != null && !stopAfterTrack()) plan()
             } else {
                 log("USER_SEEK", "source=$frame keptArmed=$keptArmed plan=${anchor?.planId}")
+                // In-place seek with the script kept armed: generation is unchanged,
+                // so revive this attempt in the schedule gate (a prior closure must
+                // not keep the pair closed for prefetch forever).
+                active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptRevived(a.id, b.id, generation) } }
                 invalidateState()
                 // The seek cleared the native safety-net fade; give it back from the new position.
                 active?.let { armFallback(it, out) }
