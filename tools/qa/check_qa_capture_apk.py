@@ -8,7 +8,9 @@ and binary manifest strings, not source-set intent):
 
   positive: QaCaptureReceiver class present; manifest names the receiver,
             android.permission.DUMP, and the ARM_CAPTURE / PAIR_ONKISS /
-            PAIR / LIST_LIBRARY actions.
+            PAIR / QUEUE36 / LIST_LIBRARY actions. (check_release.py proves
+            the whole QA surface, QUEUE36 included, absent from prod/dev
+            release artifacts.)
   negative: no devctl class, manifest entry, or R8 mapping entry anywhere.
 
 Identity (package, versionCode 170, versionName, signer certificate,
@@ -73,6 +75,7 @@ def check(apk_path: Path, mapping_path: Path | None) -> dict:
         ('android.permission.DUMP', 'DUMP permission'),
         ('com.music.bitchord.qa.ARM_CAPTURE', 'ARM_CAPTURE action'),
         ('com.music.bitchord.qa.PAIR_ONKISS', 'PAIR_ONKISS action'),
+        ('com.music.bitchord.qa.QUEUE36', 'QUEUE36 action'),
         ('com.music.bitchord.qa.LIST_LIBRARY', 'LIST_LIBRARY action'),
     ]:
         if not contains(manifest, needle):

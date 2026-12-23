@@ -24,6 +24,7 @@ import com.music.bitchord.playback.PlaybackService
 import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.StableSessionPlayer
 import com.music.bitchord.playback.djmix.DevOverrides
+import com.music.bitchord.playback.playSongs
 import com.music.bitchord.playback.queueEntryId
 import com.music.bitchord.playback.toMediaItem
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +44,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.security.MessageDigest
 import java.util.Properties
 import java.util.UUID
 
@@ -119,6 +121,7 @@ class QaCaptureReceiver : BroadcastReceiver() {
             ACTION_STATUS -> status(context)
             ACTION_PAIR -> pairOneKiss(context, intent)
             ACTION_PAIR_GENERIC -> pairGeneric(context, intent)
+            ACTION_QUEUE36 -> queue36(context, intent)
             ACTION_LIST_LIBRARY -> listLibrary(context)
             else -> throw IllegalArgumentException("unknown QA action: $action")
         }
@@ -562,6 +565,70 @@ class QaCaptureReceiver : BroadcastReceiver() {
         )
     }
 
+    /**
+     * QUEUE36 (QA-only): queue an exact ordered list of 36 library mediaIds
+     * through the normal user queue path ([playSongs], the same entry a
+     * user Play tap uses), with shuffle and repeat off. All-or-nothing:
+     * every id is validated against the downloaded/local library BEFORE
+     * any controller/playback contact, and any refusal leaves the current
+     * queue untouched. Duplicate ids are legal (queue occurrences, not
+     * distinct tracks). Musical selection/AutoMix are not influenced:
+     * this only replaces the queue contents, like a user building a queue.
+     * The reply lands in the STATUS file (fresh wallMs via writeStatus)
+     * with queue36AcceptedCount, queue36RequestedCount, orderSha256
+     * (SHA-256 of the comma-joined requested id list) and, on refusal,
+     * queue36Refused=true plus the refusal reason (accepted count 0).
+     */
+    private suspend fun queue36(context: Context, intent: Intent): Map<String, String> {
+        require(intent.getStringExtra(EXTRA_CONFIRM) == CONFIRM_QUEUE36) {
+            "refused: QUEUE36 needs confirm=$CONFIRM_QUEUE36 extra"
+        }
+        val requested = QaQueue36Policy.parseIds(
+            intent.getStringArrayExtra(EXTRA_MEDIA_IDS),
+            intent.getStringExtra(EXTRA_MEDIA_IDS),
+        )
+        val library = library(context)
+        val byId = library.associateBy { it.videoId }
+        val validation = QaQueue36Policy.validate(requested, byId.keys)
+        val base = mapOf(
+            "queue36RequestedCount" to (requested?.size?.toString() ?: "0"),
+            "orderSha256" to (requested?.let { QaQueue36Policy.orderSha256(it) } ?: ""),
+        )
+        if (!validation.ok) {
+            return base + mapOf(
+                "queue36Refused" to "true",
+                "queue36AcceptedCount" to "0",
+                "refusal" to (validation.refusal ?: "unknown validation failure"),
+            )
+        }
+        // Fresh entry id per occurrence: the plan repeats tracks, and queue
+        // entry ids must be unique per occurrence (see QueueShuffle maps).
+        val orderedSongs = validation.ids.map { id ->
+            byId.getValue(id).copy(queueEntryId = UUID.randomUUID().toString())
+        }
+        withContext(Dispatchers.Main) {
+            val future = MediaController.Builder(
+                context, SessionToken(context, ComponentName(context, PlaybackService::class.java)),
+            ).buildAsync()
+            try {
+                val controller = future.await()
+                QueueShuffle.disableForNextQueue()
+                controller.repeatMode = Player.REPEAT_MODE_OFF
+                controller.shuffleModeEnabled = false
+                controller.playSongs(orderedSongs, 0)
+            } finally {
+                MediaController.releaseFuture(future)
+            }
+        }
+        return base + mapOf(
+            "queue36Refused" to "false",
+            "queue36AcceptedCount" to validation.ids.size.toString(),
+            "firstMediaId" to validation.ids.first(),
+            "lastMediaId" to validation.ids.last(),
+            "note" to "queued via normal player queue path (playSongs), shuffle+repeat off, playing",
+        )
+    }
+
     /** Read-only library index for host-side manifest -> device mediaId mapping. */
     private suspend fun listLibrary(context: Context): Map<String, String> {
         val library = library(context)
@@ -618,18 +685,21 @@ class QaCaptureReceiver : BroadcastReceiver() {
         const val ACTION_STATUS = "com.music.bitchord.qa.STATUS"
         const val ACTION_PAIR = "com.music.bitchord.qa.PAIR_ONKISS"
         const val ACTION_PAIR_GENERIC = "com.music.bitchord.qa.PAIR"
+        const val ACTION_QUEUE36 = "com.music.bitchord.qa.QUEUE36"
         const val ACTION_LIST_LIBRARY = "com.music.bitchord.qa.LIST_LIBRARY"
 
         const val EXTRA_CONFIRM = "confirm"
         const val CONFIRM_ARM = "ARM"
         const val CONFIRM_PAIR = "PAIR_ONKISS"
         const val CONFIRM_PAIR_GENERIC = "PAIR"
+        const val CONFIRM_QUEUE36 = "QUEUE36"
         const val EXTRA_DURATION_SEC = "duration_sec"
         const val EXTRA_OUT_ID = "outId"
         const val EXTRA_IN_ID = "inId"
         const val EXTRA_OUT_TITLE = "outTitle"
         const val EXTRA_IN_TITLE = "inTitle"
         const val EXTRA_TITLE = "title"
+        const val EXTRA_MEDIA_IDS = "mediaIds"
 
         private const val TAG = "QaCapture"
         private const val QA_DIR = "qa"
@@ -762,6 +832,59 @@ class QaCaptureReceiver : BroadcastReceiver() {
             if (futureToRelease != null) {
                 runCatching { MediaController.releaseFuture(futureToRelease) }
             }
+        }
+    }
+}
+
+/**
+ * Pure QUEUE36 validation (host-testable without a device or Android
+ * framework). All-or-nothing: [validate] collects every problem with the
+ * request before the receiver touches playback; any problem refuses the
+ * whole queue. Order hash is SHA-256 hex of the canonical requested list:
+ * ids joined by a single comma, no spaces, UTF-8 (the host runner computes
+ * the same value from the queue plan to verify order).
+ */
+internal object QaQueue36Policy {
+    const val EXPECTED_COUNT = 36
+
+    data class Result(
+        val ok: Boolean,
+        val ids: List<String>,
+        val refusal: String?,
+    )
+
+    fun parseIds(arrayExtra: Array<String>?, csvExtra: String?): List<String>? = when {
+        arrayExtra != null -> arrayExtra.toList()
+        csvExtra != null -> csvExtra.split(",")
+        else -> null
+    }
+
+    fun orderSha256(ids: List<String>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(ids.joinToString(",").toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    fun validate(requested: List<String>?, libraryIds: Set<String>): Result {
+        if (requested == null) {
+            return Result(false, emptyList(),
+                "missing mediaIds extra (send --esa mediaIds id1,id2,... or --es mediaIds id1,id2,...)")
+        }
+        val ids = requested.map { it.trim() }
+        val problems = mutableListOf<String>()
+        val blanks = ids.withIndex().filter { it.value.isEmpty() }.map { it.index + 1 }
+        if (blanks.isNotEmpty()) problems += "blank mediaId at position(s) $blanks"
+        if (ids.size != EXPECTED_COUNT) {
+            problems += "expected exactly $EXPECTED_COUNT mediaIds, got ${ids.size}"
+        }
+        val unknown = ids.filter { it.isNotEmpty() && it !in libraryIds }.distinct()
+        if (unknown.isNotEmpty()) {
+            problems += "mediaId(s) not in downloaded/local library: ${unknown.joinToString(",")}"
+        }
+        return if (problems.isEmpty()) {
+            Result(true, ids, null)
+        } else {
+            Result(false, emptyList(), problems.joinToString("; "))
         }
     }
 }
