@@ -427,9 +427,12 @@ class OrtStemEngine(
         }
 
         /**
-         * SCNet workers. A caller still passing the old hard cap of 2 is raised to the device
-         * ceiling (2..4) so an 8-core phone is not stuck on the outdated 2-thread limit.
-         * An explicit request above 2 is kept and clamped to 4.
+         * Stem session workers for an explicit request (the user's
+         * AutomixPerformanceMode thread count, 1/2/4): honored exactly, clamped to
+         * [1,4] and to the processor count. The previous raise-to-ceiling mapping
+         * turned every request ≤2 into 4 on an 8-core phone, so Efficient/Balanced
+         * silently ran Performance-speed stems. Labels and behaviour now match:
+         * Efficient trades stem latency for heat/battery as its subtitle promises.
          */
         internal const val ARENA_SHRINKAGE_KEY = "memory.enable_memory_arena_shrinkage"
         internal const val ARENA_SHRINKAGE_VALUE = "cpu:0"
@@ -448,9 +451,8 @@ class OrtStemEngine(
             requested: Int,
             processors: Int = Runtime.getRuntime().availableProcessors(),
         ): Int {
-            val ceiling = processors.coerceIn(2, 4)
-            val asked = if (requested <= 2) ceiling else requested
-            return asked.coerceIn(2, 4)
+            val ceiling = processors.coerceIn(1, 4)
+            return requested.coerceIn(1, 4).coerceAtMost(ceiling)
         }
     }
 }

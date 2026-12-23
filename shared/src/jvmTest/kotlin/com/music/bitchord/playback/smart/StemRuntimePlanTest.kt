@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.smart
 
+import com.music.bitchord.data.settings.AutomixPerformanceMode
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -11,11 +12,28 @@ import kotlin.test.assertTrue
 
 class StemRuntimePlanTest {
     @Test
-    fun legacyTwoThreadRequestUsesTheDeviceCeilingUpToFour() {
-        assertEquals(4, OrtStemEngine.stemWorkerThreads(requested = 2, processors = 8))
-        assertEquals(2, OrtStemEngine.stemWorkerThreads(requested = 2, processors = 2))
-        assertEquals(3, OrtStemEngine.stemWorkerThreads(requested = 3, processors = 8))
+    fun performanceModeThreadCountsAreHonoredExactly() {
+        // Settings subtitles promise verbatim 1/2/4 threads. The 4-stem engine
+        // (SCNet and the UMX 4-stem models alike, both resolved through
+        // StemEngines -> OrtStemEngine.stemWorkerThreads) must run exactly the
+        // mode's count, clamped only by the processor count and the 1..4 bound.
+        // The UMX 2-stem fallback (VocalTracker) passes the same mode value to
+        // NpuSession.open, whose clamp is the identical 1..4.
+        assertEquals(1, AutomixPerformanceMode.EFFICIENT.inferenceThreads)
+        assertEquals(2, AutomixPerformanceMode.BALANCED.inferenceThreads)
+        assertEquals(4, AutomixPerformanceMode.PERFORMANCE.inferenceThreads)
+        for (mode in AutomixPerformanceMode.entries) {
+            assertEquals(
+                mode.inferenceThreads,
+                OrtStemEngine.stemWorkerThreads(requested = mode.inferenceThreads, processors = 8),
+                "$mode on 8 processors",
+            )
+        }
+        // Processor clamp still applies; out-of-range requests clamp, never raise.
+        assertEquals(2, OrtStemEngine.stemWorkerThreads(requested = 4, processors = 2))
+        assertEquals(1, OrtStemEngine.stemWorkerThreads(requested = 4, processors = 1))
         assertEquals(4, OrtStemEngine.stemWorkerThreads(requested = 8, processors = 8))
+        assertEquals(1, OrtStemEngine.stemWorkerThreads(requested = 0, processors = 8))
     }
 
     @Test
