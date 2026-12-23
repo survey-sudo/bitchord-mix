@@ -14,10 +14,13 @@
 // dropFilePageCache: evict clean page-cache pages for a file via
 // posix_fadvise(POSIX_FADV_DONTNEED) on a fresh descriptor. File-backed
 // "Other mmap" PSS (tape files read through mmap) stays resident until
-// evicted. DONTNEED only drops clean, unreferenced pages; dirty pages
-// and pages still mapped-and-referenced are kept by the kernel, and any
-// evicted page faults back in transparently on the next read. Callers must
-// still only invoke this off the audio path while paused/idle, because a
+// evicted. DONTNEED only drops clean pages — tape pages written through
+// the shared writer mapping sit dirty in the page cache, so the file is
+// fsynced first (Wave 6: the previous read-only, unsynced fadvise left
+// them resident: Other mmap was still ~61 MiB at idle+135 s on device).
+// Evicted pages fault back in transparently on the next read, and the
+// tape reader re-prefetches ahead of the playhead. Callers must still
+// only invoke this off the audio path while paused/idle, because a
 // later fault-in costs a read.
 
 #include <jni.h>
@@ -53,10 +56,17 @@ jboolean DropFilePageCache(JNIEnv* env, jclass, jstring path) {
     if (chars == nullptr) {
         return JNI_FALSE;
     }
-    int fd = open(chars, O_RDONLY);
+    int fd = open(chars, O_RDWR);
+    if (fd < 0) fd = open(chars, O_RDONLY);
     env->ReleaseStringUTFChars(path, chars);
     if (fd < 0) {
         return JNI_FALSE;
+    }
+    // Clean the writer mapping's dirty pages first: DONTNEED cannot drop
+    // dirty pages, and fsync on a finished/paused tape is writeback the
+    // kernel would do anyway. Failure only means fewer pages qualify.
+    if (::fsync(fd) != 0) {
+        // Fall through: clean pages still drop below.
     }
 #if defined(POSIX_FADV_DONTNEED)
     int rc = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);

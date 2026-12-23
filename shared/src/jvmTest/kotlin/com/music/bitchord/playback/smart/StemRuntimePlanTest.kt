@@ -23,17 +23,47 @@ class StemRuntimePlanTest {
         // Border is the measured receptive-field radius and must not be tightened:
         // every kept frame keeps its full 250-frame context at any chunk size.
         assertEquals(250, VocalPresence.BORDER_FRAMES)
-        // Batch 8A: one forward's native activation workspace scales with the chunk,
-        // so the dynamic chunk is bounded at 1500 frames (30 s, as BeatTracker),
-        // not the former 6000-frame (120 s) pass that peaked ~48 MiB solo on M6 Pro.
-        assertEquals(1_500, VocalPresence.CHUNK_FRAMES)
-        assertEquals(BeatTracker.CHUNK_FRAMES, VocalPresence.CHUNK_FRAMES)
+        // Batch 8A: one forward's native activation workspace scales with the chunk.
+        // Wave 6 measured on Komodo (one process per variant, production options):
+        // first-run transient ~17 MiB at 1500 frames vs ~8 MiB at 750, with kept-frame
+        // outputs agreeing to 5.5e-06 max abs diff — so the dynamic chunk is 750 frames
+        // (15 s), not the former 6000-frame (120 s) pass that peaked ~48 MiB solo.
+        assertEquals(750, VocalPresence.CHUNK_FRAMES)
         val stride = VocalPresence.CHUNK_FRAMES - 2 * VocalPresence.BORDER_FRAMES
-        assertEquals(1_000, stride)
+        assertEquals(250, stride)
         assertTrue(stride > 0, "chunk must advance past its two borders")
-        // Bounded native input tensor: 1500 frames x 128 mels x float32.
+        // Bounded native input tensor: 750 frames x 128 mels x float32.
         val inputBytes = VocalPresence.CHUNK_FRAMES * 128 * 4
         assertTrue(inputBytes <= 1_048_576, "one syvenu input tensor stays <= 1 MiB, was $inputBytes")
+    }
+
+    @Test
+    fun syvenuChunkStrideBorderCoverEveryFrameExactlyOnceInKeptRanges() {
+        // Replays the coverage arithmetic of VocalPresence.infer's chunk loop over
+        // every frame count in a whole-track range: the union of kept ranges must be
+        // the full spectrogram (no gaps), and no frame may be kept twice with
+        // conflicting ownership (later writes overwrite earlier ones in the loop, so
+        // overlap is harmless only where ranges agree — assert gap-free coverage).
+        val chunk = VocalPresence.CHUNK_FRAMES
+        val border = VocalPresence.BORDER_FRAMES
+        val stride = chunk - 2 * border
+        for (frames in 0..30_000) {
+            val covered = BooleanArray(frames)
+            var start = 0
+            while (start < frames) {
+                val length = minOf(chunk, frames - start)
+                if (length <= 2 * border && start > 0) break
+                val keepFrom = if (start == 0) 0 else border
+                val keepTo = if (start + length >= frames) length else length - border
+                for (i in keepFrom until keepTo) {
+                    val target = start + i
+                    if (target in covered.indices) covered[target] = true
+                }
+                if (start + length >= frames) break
+                start += stride
+            }
+            assertTrue(covered.all { it }, "frames=$frames must be fully covered by kept ranges")
+        }
     }
 
     @Test

@@ -534,10 +534,27 @@ class TrackAnalyzer(
                 runCatching {
                     coil3.SingletonImageLoader.get(context).memoryCache?.clear()
                 }
+                // Wave 6 resting PSS: evict ALL tape files' page-cache pages, not
+                // just the active tape dropped at park (Wave 5). Other mmap held
+                // ~61 MiB of tape read pages at idle+135 s on M6. Pages fault back
+                // in on resume; no file is touched on disk.
+                runCatching {
+                    val tapes = com.music.bitchord.playback.engine.dropAllTapePageCaches(
+                        File(context.cacheDir, "automix/tapes"),
+                    )
+                    if (tapes > 0) Log.i(TAG, "idle reap: tape page-cache drop attempted for $tapes file(s)")
+                }
                 // Return freed allocator pages (Scudo free lists held ~50 MB
                 // of Native Heap PSS at Wave 4 idle) to the OS. Only freed
-                // pages move; live allocations are untouched.
-                runCatching { NativeMemoryTrim.purgeNativeHeap() }
+                // pages move; live allocations are untouched. GC first so
+                // tensor-session cleanups have landed before the purge, and
+                // log the result: at Wave 5 idle the heap Size never moved,
+                // and nothing recorded whether this call even issued.
+                runCatching { System.gc() }
+                runCatching {
+                    val issued = NativeMemoryTrim.purgeNativeHeap()
+                    Log.i(TAG, "idle reap: native purge issued=$issued")
+                }
                 // Playback has now been idle a full reap window — the same
                 // moment the device left ~184 MB of native alloc and ~600 MB
                 // of GL mtrack untouched. Let HWUI purge its freed layer
@@ -1966,13 +1983,19 @@ class TrackAnalyzer(
     ): BeatVerificationResult? {
         val verifier = beatGridVerifier ?: return null
         if (shouldAbort() || !runCatching { verifier.isAvailable() }.getOrDefault(false)) return null
-        return runCatching {
+        val result = runCatching {
             if (verifier is BeatThisGridVerifier) {
                 verifier.verify(request, spectrogram, shouldAbort)
             } else {
                 verifier.verify(request)
             }
         }.getOrNull()
+        // Wave 6 Batch 8A: free the verifier session now that this pass's verdict is
+        // in, so the sections stage that follows does not stack on its footprint.
+        // Release closes only the inner cached session and is lock-serialized inside
+        // BeatTracker; the next consultation reopens it. Result is unaffected.
+        runCatching { verifier.release() }
+        return result
     }
 
     private fun rememberAnalysisSource(trackId: String, uri: Uri, durationSeconds: Double) {

@@ -489,6 +489,8 @@ internal class WholeTrackPipeline(
             null
         }
         val sectionsMissed = sectionsEligible && heard == null
+        // Wave 6 Batch 8A: same eviction as the whole-track pass (see analyze()).
+        if (sectionsEligible) runCatching { sectionModel?.release() }
         audio.modelSamples = null
         if (shouldAbort()) return null
         val (map, _) = buildPhraseMap(trackId, samples, audio.structRate, analysis.bpm, analysis.duration,
@@ -1129,6 +1131,13 @@ internal class WholeTrackPipeline(
         playbackFirst()
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
+        // Wave 6 Batch 8A: perception (Beat This verifier, sections) opens its own
+        // sessions; the beat/vocal sessions' live footprint must not stack under
+        // their in-stage peak. The shared-infer path already released both; the
+        // windowed/mono paths reach here with theirs still open. Release is
+        // lock-serialized inside the trackers and reopening is lazy per track.
+        runCatching { tracker.release() }
+        runCatching { vocalPresence.release() }
         val perceptionStarted = elapsedNow()
         var pendingVerifierSpec = verifierSpectrogram
         verifierSpectrogram = null
@@ -1650,6 +1659,9 @@ internal class WholeTrackPipeline(
             null
         }
         val sectionsMissed = sectionsEligible && heard == null
+        // Wave 6 Batch 8A: sections heard; free its session before structure/craft so
+        // no later stage's peak stacks on it. Reopens lazily on the next track.
+        if (sectionsEligible) runCatching { sectionModel?.release() }
         // PCM is only held here, so the bar-level craft is measured now; head-and-tail grids have no whole song to read.
         fun craft(structure: TrackStructureResult?) = if (windowedSource == null) {
             CraftMeasure.measure(pcm, rate, features, beatsPerBar, vocals.toFloatArray(), heard, structure)

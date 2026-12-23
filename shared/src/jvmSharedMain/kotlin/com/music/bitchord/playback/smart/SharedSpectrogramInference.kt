@@ -15,6 +15,13 @@ package com.music.bitchord.playback.smart
  * Order, locks, and abort/yield semantics are unchanged from the concurrent version: beat
  * first under [beatLock], then vocals under [vocalLock], each gated on `!yield() &&
  * !shouldAbort()` before its first chunk, with per-chunk abort checks inside each tracker.
+ *
+ * Wave 6 Batch 8A: each session is released as soon as its pass completes (beat before
+ * vocals start, vocals at return). Retained session weights counted toward the next
+ * pass's in-stage native peak (Komodo live-bytes probe: closing the beat session freed
+ * ~9 MiB of live allocations before the vocal forward). Release is lock-serialized
+ * inside the trackers and sessions reopen lazily on the next track, so outputs are
+ * unchanged; the only cost is one session open per pass.
  */
 object SharedSpectrogramInference {
     data class Outcome(
@@ -60,6 +67,11 @@ object SharedSpectrogramInference {
             niroviMs = System.currentTimeMillis() - beatStarted
         }
 
+        // Wave 6 Batch 8A: free the beat session's live allocations before the vocal
+        // forward opens its own session, so the vocal stage's peak carries one
+        // session's footprint, not both. No-op when the beat pass never opened one.
+        if (runVocals) runCatching { tracker.release() }
+
         if (runVocals) {
             val vocalStarted = System.currentTimeMillis()
             try {
@@ -76,6 +88,9 @@ object SharedSpectrogramInference {
             } finally {
                 syvenuMs = System.currentTimeMillis() - vocalStarted
             }
+            // Wave 6 Batch 8A: the pass is done; perception (verifier/sections) must
+            // not inherit this session's live footprint. Reopens on the next track.
+            runCatching { vocalPresence.release() }
         }
         return Outcome(grid, presence, niroviMs, syvenuMs)
     }
