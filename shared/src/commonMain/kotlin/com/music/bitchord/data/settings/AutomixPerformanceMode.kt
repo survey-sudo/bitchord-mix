@@ -3,8 +3,8 @@ package com.music.bitchord.data.settings
 /**
  * CPU budget for Automix's background inference (stems and the UMX fallback),
  * not its audible mix algorithm. The thread counts are what the Settings
- * subtitles promise verbatim ("1 thread", "2 threads", "4 threads") and every
- * stem engine honors them via `OrtStemEngine.stemWorkerThreads`.
+ * subtitles promise; wiring them into the 4-stem engine is staged on
+ * test/stem-thread-modes pending a phone A/B (see STEM-SCHEDULE.md).
  */
 enum class AutomixPerformanceMode(val inferenceThreads: Int) {
     EFFICIENT(1),
