@@ -272,7 +272,11 @@ void TapeSource::prefetch(int64_t fromFrame, int64_t framesAhead) const {
   size_t length = static_cast<size_t>(toFrame - fromFrame) * 2 * sizeof(float) + pageDelta;
   if (alignedStart + length > mappedBytes_) length = mappedBytes_ - alignedStart;
   if (length == 0) return;
-  madvise(const_cast<uint8_t*>(base) + alignedStart, length, MADV_WILLNEED);
+  // In small pieces: Linux silently cuts one WILLNEED down to the device's limit (128 KiB to about 1 MiB,
+  // so at most 3 s of audio), and a single call for the whole window leaves most of it unread.
+  constexpr size_t kPiece = 128 * 1024;
+  for (size_t done = 0; done < length; done += kPiece)
+    madvise(const_cast<uint8_t*>(base) + alignedStart + done, std::min(kPiece, length - done), MADV_WILLNEED);
 }
 
 bool TapeSource::pageSpan(int64_t fromFrame, int64_t toFrame, size_t& offset, size_t& length) const {
@@ -1033,6 +1037,10 @@ void ContinuousEngine::collectRetired() {
   // the queued window's half-way point.
   const TapeSource* active = publishedActiveTape_.load(std::memory_order_acquire);
   const int64_t publishedSource = publishedSource_.load(std::memory_order_acquire);
+  // A script window is several prefetch() windows long, so the watermark does not hold it back: once a second.
+  const auto now = std::chrono::steady_clock::now();
+  const bool topUpScripts = now >= nextScriptTopUp_;
+  if (topUpScripts) nextScriptTopUp_ = now + std::chrono::seconds(1);
   for (const auto& item : resources_) {
     if (item->tape) {
       if (item->tape.get() == active)
@@ -1043,7 +1051,7 @@ void ContinuousEngine::collectRetired() {
     if (item->script) {
       if (item->script->inTape && item->script->inTape.get() == active) {
         item->script->inTape->prefetch(publishedSource, int64_t(sampleRate_) * 8);
-      } else {
+      } else if (topUpScripts) {
         prefetchWindow(item->script->outTape.get(), item->script->outStartSourceFrame,
                        item->script->outEndSourceFrame);
         prefetchWindow(item->script->inTape.get(), item->script->inStartSourceFrame,
@@ -1139,6 +1147,7 @@ int64_t ContinuousEngine::releaseIdleTapePages(bool restart) {
   idleReleaseFile_ = {0, 0};
   idleReleaseFrame_ = 0;
   // The read-ahead windows were forgotten above: ask for them again now, while still paused.
+  nextScriptTopUp_ = {};
   collectRetired();
   return -1;
 }

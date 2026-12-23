@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -585,6 +586,7 @@ class ContinuousEngine {
   // source frame is the old position until the render thread has run again.
   TapeSource::FileKey idleReleaseFile_{0, 0};
   int64_t idleReleaseFrame_ = 0;
+  std::chrono::steady_clock::time_point nextScriptTopUp_{};
   int64_t controlSeekFrame_ = -1;
   int64_t controlSeekEngineFrame_ = 0;
   bool starvedReported_ = false;

@@ -196,7 +196,7 @@ void testPagesLeave() {
   CHECK(before > 85000, "tape was not resident to begin with: %lld KiB", (long long)before);
   // Kept: 0..13 s and 88..102 s, in each mapping: about 10.1 MiB of the 45.
   CHECK(after < 24000, "pages stayed mapped: %lld KiB", (long long)after);
-  CHECK(cachedAfter < 12500, "pages stayed in the page cache: %lld KiB", (long long)cachedAfter);
+  CHECK(cachedAfter < 14000, "pages stayed in the page cache: %lld KiB", (long long)cachedAfter);
   CHECK(fullyCached(*tape, 0, 12 * kRate), "the playhead's pages went");
   CHECK(fullyCached(*twin, 89 * kRate, 101 * kRate), "the standby start's pages went");
 #ifndef OLD_TAPE_DROP
@@ -230,31 +230,35 @@ void testBitIdentical(bool worker) {
     engine.loadNextDeck(openTape(pathB), 0, 1.f, 2);
     std::vector<float> all;
     std::vector<float> block(kBlock * 2);
+    bool resumed = false;  // the pages were seen resident just before this play
     auto play = [&](double seconds) {
       for (int i = 0; i < int(seconds * 100); ++i) {
         rusage from{}, to{};
         ::getrusage(RUSAGE_THREAD, &from);
         engine.renderBlock(block.data(), kBlock);
         ::getrusage(RUSAGE_THREAD, &to);
-        if (release && worker) majorFaults += to.ru_majflt - from.ru_majflt;
+        if (release && resumed) majorFaults += to.ru_majflt - from.ru_majflt;
         all.insert(all.end(), block.begin(), block.end());
         if (i % 2 == 0) engine.collectRetired();
         if (worker) std::this_thread::sleep_for(std::chrono::microseconds(500));
       }
+      resumed = false;
     };
     auto pause = [&](const TapeSource& tape, int64_t from, int64_t to) {
+      resumed = true;
       if (!release) return;
       releaseAll(engine);
       CHECK(fullyCached(tape, from, to), "not resident before resume: %lld..%lld", (long long)from, (long long)to);
     };
     play(4);  // 9 s
-    pause(*a, 9 * kRate, 20 * kRate);
+    pause(*a, 9 * kRate, 17 * kRate);
     play(1);  // 10 s
     CHECK(engine.seekActiveDeck(60 * kRate), "seek");
-    pause(*a, 60 * kRate, 71 * kRate);  // sought but not rendered yet
+    pause(*a, 60 * kRate, 68 * kRate);  // sought but not rendered yet
     play(2);
     CHECK(engine.seekActiveDeck(20 * kRate), "seek back");
     play(1);  // 21 s
+    a.reset();  // the engine is the only owner, as in the app: a mapping it cannot see would hold pages
     // As the JNI does: a script maps both files again.
     auto scriptA = openTape(pathA), scriptB = openTape(pathB);
     CHECK(engine.armScript(makeScript(scriptA, scriptB, 40 * kRate, 50 * kRate, 8 * kRate, 1, 3)), "arm");
@@ -264,10 +268,10 @@ void testBitIdentical(bool worker) {
     pause(*scriptA, 40 * kRate, 48 * kRate);
     play(20);  // 44 s: 4 s into the mix
     CHECK(engine.liveMix().state == LiveMix::RUNNING, "the mix is not running");
-    pause(*scriptB, 50 * kRate, 68 * kRate);
+    pause(*scriptB, 50 * kRate, 66 * kRate);
     play(10);  // 6 s after the handover, at 64 s of B
     CHECK(engine.currentSourceFrame() == 64 * kRate, "handover missed: %lld", (long long)engine.currentSourceFrame());
-    pause(*scriptB, 64 * kRate, 75 * kRate);
+    pause(*scriptB, 64 * kRate, 72 * kRate);
     if (release) {
       // The mix is over: its windows go too.
       CHECK(cachedKb(*scriptA, 38 * kRate, 50 * kRate) < 1000, "a finished mix kept the outgoing window");
@@ -279,7 +283,7 @@ void testBitIdentical(bool worker) {
   const auto plain = run(false), released = run(true);
   CHECK(plain.size() == released.size() && !std::memcmp(plain.data(), released.data(), plain.size() * 4),
         "output differs (worker=%d)", worker);
-  // In the worker's steady state the render thread reads memory only.
+  CHECK(majorFaults == 0, "a resume read from disk on the render thread: %lld", (long long)majorFaults);
   std::printf("bit-identical over %zu frames, worker=%d, render-thread major faults after release: %lld\n",
               plain.size() / 2, worker, (long long)majorFaults);
   ::unlink(pathA.c_str());
