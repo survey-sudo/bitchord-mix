@@ -308,7 +308,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_RUNNING_LOW || level >= TRIM_MEMORY_UI_HIDDEN) {
+        if (com.music.bitchord.playback.smart.MemoryTrimPolicy.shouldTrimUiCaches(level)) {
             runCatching { SingletonImageLoader.get(this).memoryCache?.clear() }
             // Freed HWUI layer buffers sit in the gralloc/texture caches
             // (hundreds of MB of GL mtrack PSS after a long session); only
