@@ -19,6 +19,7 @@ namespace bitchord::loopmix {
 class OutputRing {
  public:
   static constexpr int kFrames = 24000, kBlock = 480, kSkip = 2880, kSeek = 1440;
+  static constexpr int kMinFadeIn = 480;  // shortest ramp the new audio gets after a seek or skip
   static_assert(kFrames % kBlock == 0, "the ring holds whole render blocks");
   static_assert(ContinuousEngine::kStoppedPrimeFrames >= kFrames, "a move primes the whole refill");
   // Lock-free callback-duration histogram (QA/G4 surface): 5 us buckets over 0..4000 us, last bucket
@@ -90,30 +91,13 @@ class OutputRing {
     // The new audio leaves the limiter's delay line [latency] frames after the move. Its fade-in starts
     // there, not at the move: started at the move it was already 16% up when the first sample arrived,
     // a faint tick on every seek and skip.
-    if (fadeInStart_ >= 0) {
-      // Short-ahead landing (see keepTail): the old side decays over its own frames and the new side
-      // ramps only after the real limiter latency, so neither side can step. Denominators are >= 1 by
-      // construction in keepTail (fadeOldLen_ >= 481, fadeInRamp_ >= 2).
-      for (int i = 0; i < kBlock && fadePos_ < fadeFrames_; ++i, ++fadePos_) {
-        constexpr float kHalfPi = 1.570796327f;
-        const float out = fadePos_ < fadeOldLen_
-            ? std::cos(kHalfPi * fadePos_ / (fadeOldLen_ - 1)) : 0.f;
-        const float in = fadePos_ <= fadeInStart_ ? 0.f
-            : fadePos_ < fadeInStart_ + fadeInRamp_
-                ? std::sin(kHalfPi * (fadePos_ - fadeInStart_) / (fadeInRamp_ - 1)) : 1.f;
-        for (int ch = 0; ch < 2; ++ch)
-          dst[2*i+ch] = tail_[2*fadePos_+ch] * out + dst[2*i+ch] * in;
-      }
-    } else {
-      const int latency = std::min(engine.limiterLatencyFrames(), fadeFrames_ / 2);
-      for (int i = 0; i < kBlock && fadePos_ < fadeFrames_; ++i, ++fadePos_) {
-        constexpr float kHalfPi = 1.570796327f;
-        const float out = std::cos(kHalfPi * fadePos_ / (fadeFrames_ - 1));
-        const float in = std::sin(kHalfPi * std::max(0, fadePos_ - latency) / (fadeFrames_ - 1 - latency));
-        for (int ch = 0; ch < 2; ++ch)
-          dst[2*i+ch] = tail_[2*fadePos_+ch] * out + dst[2*i+ch] * in;
-        // (fadeFrames_ == wanted here, so fadeFrames_ - 1 - latency >= 719: no div-by-zero.)
-      }
+    const int latency = std::min(engine.limiterLatencyFrames(), fadeFrames_ / 2);
+    for (int i = 0; i < kBlock && fadePos_ < fadeFrames_; ++i, ++fadePos_) {
+      constexpr float kHalfPi = 1.570796327f;
+      const float out = std::cos(kHalfPi * fadePos_ / (fadeFrames_ - 1));
+      const float in = std::sin(kHalfPi * std::max(0, fadePos_ - latency) / (fadeFrames_ - 1 - latency));
+      for (int ch = 0; ch < 2; ++ch)
+        dst[2*i+ch] = tail_[2*fadePos_+ch] * out + dst[2*i+ch] * in;
     }
     ready.store(first + kBlock, std::memory_order_release);
     const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -181,43 +165,19 @@ class OutputRing {
   // renderer has produced anything has nothing new to keep: what the listener last heard is still the
   // tail the first move kept, and dropping it cut the sound dead.
   void keepTail(int64_t head, int wanted) {
-    const int ahead = int(std::min<int64_t>(wanted, std::max<int64_t>(0, ready.load() - head)));
+    const int ahead = int(std::clamp<int64_t>(ready.load() - head, 0, wanted));
     if (ahead < 2 && fadePos_ == 0 && fadeFrames_ > 0) return;
-    if (ahead >= wanted) {
-      // Normal landing: the full wanted tail exists. Legacy single-ramp fade, bit-identical to before.
-      fadeInStart_ = -1;
-      fadeFrames_ = ahead;
-      for (int i = 0; i < fadeFrames_; ++i) std::copy_n(data(head + i), 2, tail_.data() + 2 * i);
-      fadePos_ = 0;
-      return;
-    }
-    // Short landing: fewer than `wanted` old frames exist. The old side gets its own cosine decay over
-    // max(ahead, latency + kFadeInRamp) frames — beyond the real frames the tail holds the last real
-    // frame's value (or, when ahead == 0, the last frame the listener heard at head-1, still in pcm_:
-    // producers are stopped here and its slot is not rewritten until frame head-1+kFrames, far past this
-    // fade) — so the held value reaches zero with per-sample step <= |v| * (pi/2) / (latency+480) instead
-    // of cutting off. The new side ramps from zero only after the real limiter latency (see produce()).
-    const int latency = std::max(0, engine.limiterLatencyFrames());
-    constexpr int kFadeInRamp = 480;
-    const int fadeInEnd = latency + kFadeInRamp;
-    const int oldLen = std::min(wanted, std::max(ahead, fadeInEnd));
-    const int ramp = std::max(2, std::min(kFadeInRamp, oldLen - latency));
-    float heldL = 0.f, heldR = 0.f;
-    if (ahead > 0) {
-      for (int i = 0; i < ahead; ++i) std::copy_n(data(head + i), 2, tail_.data() + 2 * i);
-      heldL = tail_[2 * (ahead - 1)]; heldR = tail_[2 * (ahead - 1) + 1];
-    } else if (head > 0) {
-      const float* last = data(head - 1);
-      heldL = last[0]; heldR = last[1];
-    }
-    for (int i = ahead; i < oldLen; ++i) {
-      tail_[2 * i] = heldL; tail_[2 * i + 1] = heldR;
-    }
-    fadeOldLen_ = oldLen;
-    fadeInStart_ = latency;
-    fadeInRamp_ = ramp;
-    fadeFrames_ = std::min(kSkip, std::max(oldLen, latency + ramp));  // tail_ holds kSkip frames
     fadePos_ = 0;
+    if (ahead < 2 && head == 0) { fadeFrames_ = 0; return; }  // nothing was ever heard: a first play starts as written
+    // The fade must outlast the limiter's delay line, or it is over before the new audio arrives and that
+    // audio steps in at full level. With fewer real frames than that, hold the last one (at none, the last
+    // frame the listener heard: the producers are stopped and its slot is not rewritten yet) while it fades.
+    fadeFrames_ = std::max(ahead, std::min(wanted, engine.limiterLatencyFrames() + kMinFadeIn));
+    for (int i = 0; i < ahead; ++i) std::copy_n(data(head + i), 2, tail_.data() + 2 * i);
+    if (ahead < fadeFrames_) {
+      const float* last = data(head + ahead - 1);
+      for (int i = ahead; i < fadeFrames_; ++i) std::copy_n(last, 2, tail_.data() + 2 * i);
+    }
   }
   std::array<float, kFrames * 2> pcm_{};
   std::array<float, kSkip * 2> tail_{};
@@ -226,8 +186,6 @@ class OutputRing {
   int64_t incomingPosition_ = -1;
   int64_t position_ = 0, target_ = 0;
   int fadeFrames_ = 0, fadePos_ = 0;
-  // Short-landing fade shape (fadeInStart_ < 0: legacy single ramp, bit-identical normal case).
-  int fadeInStart_ = -1, fadeOldLen_ = 0, fadeInRamp_ = 0;
   bool skip_ = false;
   float gain_ = 1.f;
   uint64_t token_ = 0;

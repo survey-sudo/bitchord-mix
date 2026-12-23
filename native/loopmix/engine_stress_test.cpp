@@ -448,7 +448,7 @@ void takeoverFollowsFiltersAndStems() {
 // heard stream goes from the last old frame into the new audio with no per-sample step over kClick
 // and no non-finite samples. Covers the short-ahead branch where the tail fade used to end before
 // the limiter-delayed new audio arrived (full-level onset from silence). Prints a landing hash per
-// case; for ahead >= wanted the hash must match the pre-fix build bit for bit.
+// case; for ahead >= latency + 480 the hash must match the pre-fix build bit for bit.
 void seekTailLandingIsSmooth() {
   auto sineTape = tone("song1", 92.0, 14.0);
   std::shared_ptr<TapeSource> flatTape;
@@ -461,7 +461,8 @@ void seekTailLandingIsSmooth() {
   const int64_t limit = 172800;  // 3600 ms: sine92 sample there is 0.1902, flat is 0.19
   for (const auto& tape : {sineTape, flatTape}) {
     const int latency = [&] { OutputRing r; return r.engine.limiterLatencyFrames(); }();
-    const int64_t aheads[] = {0, 1, 2, 3, 100, latency - 1, latency, latency + 1, 480, 1439, 1440, 2879, 2880};
+    const int64_t aheads[] = {0, 1, 2, 3, 100, latency - 1, latency, latency + 1, 480,
+                              latency + 479, latency + 480, 1000, 1439, 1440, 2879, 2880};
     for (int k = 0; k < 4; ++k) {
       const int wanted = k == 1 ? OutputRing::kSkip : OutputRing::kSeek;
       for (int64_t ahead : aheads) {
@@ -489,22 +490,32 @@ void seekTailLandingIsSmooth() {
         CHECK(ok);
         if (!ok) continue;
         for (int b = 0; b < 20; ++b) ring.produce();
-        float worst = 0.f;
+        float worst = 0.f, peak = 0.f;
         uint64_t hash = 1469598103934665603ull;
         for (int64_t i = 0; i < 2880; ++i) {
           const float x = ring.data(readyOld + i)[0];
           CHECK(std::isfinite(x));
+          peak = std::max(peak, std::abs(x));
           worst = std::max(worst, std::abs(x - prev));
           prev = x;
           uint32_t bits; std::memcpy(&bits, &x, 4);
           hash = (hash ^ bits) * 1099511628211ull;
         }
-        std::printf("SEEKLAND kind=%s tape=%s ahead=%lld maxStep=%.7f hash=%016llx\n",
-                    kindNames[k], tape->id().c_str(), (long long)ahead, worst, (unsigned long long)hash);
+        std::printf("SEEKLAND kind=%s tape=%s ahead=%lld maxStep=%.7f peak=%.4f hash=%016llx\n",
+                    kindNames[k], tape->id().c_str(), (long long)ahead, worst, peak, (unsigned long long)hash);
         CHECK(worst <= kClick);
+        // Old and new overlap after the limiter: never louder than the equal-power crossfade allows.
+        CHECK(peak <= 0.2f * 1.4143f);
       }
     }
   }
+  // A first play has no old sound to fade from: its opening must not be softened.
+  OutputRing first;
+  first.requestMove(flatTape, 0, false, 1.f, 1);
+  CHECK(first.flushMove());
+  CHECK(first.produce());
+  std::printf("FIRSTPLAY %.7f\n", first.data(first.engine.limiterLatencyFrames() + 8)[0]);
+  CHECK(std::abs(first.data(first.engine.limiterLatencyFrames() + 8)[0] - 0.19f) < 1e-4f);
 }
 
 int main(int argc, char** argv) {
