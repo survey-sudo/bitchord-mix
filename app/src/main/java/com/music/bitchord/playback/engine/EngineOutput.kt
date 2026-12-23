@@ -24,7 +24,6 @@ import com.music.bitchord.playback.audio.DspChain
 import com.music.bitchord.playback.audio.OutputMeter
 import com.music.bitchord.playback.audio.OutputMeters
 import com.music.bitchord.playback.audio.PreSinkTruePeakMeter
-import com.music.bitchord.playback.smart.NativeMemoryTrim
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.RandomAccessFile
@@ -230,9 +229,6 @@ internal class EngineOutput(
      */
     @Volatile private var captureRing: FloatArray? = null
 
-    /** Path of the tape most recently handed to [move]/[seekActive], for page-cache eviction. */
-    @Volatile private var lastTapePath: String? = null
-
     private fun captureRingForWriter(): FloatArray =
         captureRing ?: FloatArray(30 * 48000 * 2).also { captureRing = it }
 
@@ -251,7 +247,6 @@ internal class EngineOutput(
     /** [gain] is the track's loudness-normalization gain, the one the ExoPlayer path applies. */
     fun move(tape: Tape, frame: Long, skip: Boolean, gain: Float, token: Long): Long {
         halt()
-        lastTapePath = tape.path
         val start = NativeEngine.move(handle, tape.path, frame, skip, gain, token)
         check(start >= 0) { "Tape move rejected" }
         return startOutput(start, frame)
@@ -260,14 +255,27 @@ internal class EngineOutput(
     /** Same-track seek preserving the standby deck and any armed script still ahead of the new playhead. */
     fun seekActive(tape: Tape, frame: Long, gain: Float, token: Long): Pair<Long, Boolean> {
         halt()
-        lastTapePath = tape.path
         val kept = BooleanArray(1)
         val start = NativeEngine.seekActive(handle, tape.path, frame, gain, kept, token)
         if (start < 0) return -1L to false
         return startOutput(start, frame) to kept[0]
     }
 
+    private val idleTapes = IdleTapeRelease()
+
+    /**
+     * Control worker only, on every poll: once a pause has lasted, gives back the tape pages playback will
+     * not need soon, a small step at a time. Everything within reach of a resume stays resident, so a play
+     * arriving at any point needs no preparation.
+     */
+    fun releaseIdleTapes(nowMs: Long = SystemClock.elapsedRealtime()) {
+        idleTapes.poll(paused = !playing && writerParked && !stopping, nowMs) { restart ->
+            NativeEngine.releaseIdleTapes(handle, restart)
+        }?.let { android.util.Log.i("BitChordEngine", "idle tape release: ${it / 1024} KiB of tape ranges") }
+    }
+
     private fun startOutput(start: Long, frame: Long): Long {
+        idleTapes.reset()
         head = start
         source = frame
         presentation = AudioPresentation(start, frame, -1L, SystemClock.elapsedRealtimeNanos(), 0L)
@@ -386,8 +394,8 @@ internal class EngineOutput(
         // rebuilt one is filled to its start threshold while stopped, then started, so it never
         // begins playback with only the first block queued.
         var primed = false
-        // Wave 5 PSS: set once the parked-writer release (capture ring +
-        // tape page cache) has run for this pause; cleared on resume.
+        // Wave 5 PSS: set once the parked-writer release (capture ring) has
+        // run for this pause; cleared on resume.
         var pauseReaped = false
         var primeFrames = OutputBuffering.startThresholdFrames(ringFrames, device.bufferSizeInFrames)
         var primeStartNs = 0L
@@ -495,13 +503,10 @@ internal class EngineOutput(
                     primeStartNs = 0L
                     if (!pauseReaped) {
                         pauseReaped = true
-                        // Wave 5 PSS (writer parked, off the audio path):
-                        // free the QA capture ring and evict the active
-                        // tape's clean page-cache pages while idle. Both
-                        // are transparent on resume — the ring reallocates,
-                        // evicted pages fault back in.
+                        // Wave 5 PSS (writer parked, off the audio path): free
+                        // the QA capture ring; it reallocates on resume. The
+                        // tapes are released later, by [releaseIdleTapes].
                         releaseCaptureRing()
-                        lastTapePath?.let { runCatching { NativeMemoryTrim.dropFilePageCache(it) } }
                     }
                     writerParked = true
                     LockSupport.park()
@@ -552,7 +557,6 @@ internal class EngineOutput(
                     if (!pauseReaped) {
                         pauseReaped = true
                         releaseCaptureRing()
-                        lastTapePath?.let { runCatching { NativeMemoryTrim.dropFilePageCache(it) } }
                     }
                     writerParked = true
                     LockSupport.park()
@@ -697,11 +701,8 @@ internal class EngineOutput(
         writer = null
         stopQaPreSinkCapture()
         // Wave 5 PSS: writer and renderer are joined and the native engine
-        // is stopped, so releasing the capture ring cannot race a writer,
-        // and the outgoing tape's clean pages can leave the page cache
-        // (they fault back in if this same tape is moved to again).
+        // is stopped, so releasing the capture ring cannot race a writer.
         releaseCaptureRing()
-        lastTapePath?.let { runCatching { NativeMemoryTrim.dropFilePageCache(it) } }
     }
     fun close() {
         halt()

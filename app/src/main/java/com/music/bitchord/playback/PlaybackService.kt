@@ -3287,9 +3287,9 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
-        ) {
+        // Not on UI_HIDDEN: that is Home or screen off, and trimMemory() cancels the stems being prepared
+        // for the next mix. The analyzer's own idle reap frees the same memory once nothing needs it.
+        if (com.music.bitchord.playback.smart.MemoryTrimPolicy.isMemoryPressure(level)) {
             runCatching { trackAnalyzer.trimMemory() }
         }
     }

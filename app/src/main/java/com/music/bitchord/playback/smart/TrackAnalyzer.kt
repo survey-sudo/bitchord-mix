@@ -534,10 +534,9 @@ class TrackAnalyzer(
                 runCatching {
                     coil3.SingletonImageLoader.get(context).memoryCache?.clear()
                 }
-                // Wave 6 resting PSS: evict ALL tape files' page-cache pages, not
-                // just the active tape dropped at park (Wave 5). Other mmap held
-                // ~61 MiB of tape read pages at idle+135 s on M6. Pages fault back
-                // in on resume; no file is touched on disk.
+                // Evict the tape files no engine maps from the page cache. That
+                // is system memory, not our PSS: the mapped tapes in Other mmap
+                // are released by the engine during a pause, not here.
                 runCatching {
                     val tapes = com.music.bitchord.playback.engine.dropAllTapePageCaches(
                         File(context.cacheDir, "automix/tapes"),
