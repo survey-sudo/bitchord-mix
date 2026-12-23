@@ -976,6 +976,7 @@ class PairPreparerTest {
         val releaseStems = CountDownLatch(1)
         val positionSec = if (scenario == "near_exit") 140.0 else 10.0
         val preparer = PairPreparer(
+            freshStemPeakBytes = { 0L }, // fake separator: sub-budget model peak
             scope = scope,
             analysisFor = { analyses.getValue(it) },
             analysisUpdates = MutableSharedFlow(),
@@ -1256,6 +1257,7 @@ class PairPreparerTest {
         val preparedLatch = AtomicReferenceLatch()
 
         val preparer = PairPreparer(
+            freshStemPeakBytes = { 0L }, // fake separator: sub-budget model peak
             scope = scope,
             analysisFor = { analyses[it] ?: TrackAnalysis(trackId = it) },
             analysisUpdates = updates,
@@ -1466,6 +1468,7 @@ class PairPreparerTest {
         val staleRunAborted = CountDownLatch(1)
 
         val preparer = PairPreparer(
+            freshStemPeakBytes = { 0L }, // fake separator: sub-budget model peak
             scope = scope,
             analysisFor = { analyses[it] ?: TrackAnalysis(trackId = it) },
             analysisUpdates = updates,
@@ -1727,6 +1730,7 @@ class PairPreparerTest {
         val decodedSizes = ConcurrentHashMap<String, Int>()
 
         val preparer = PairPreparer(
+            freshStemPeakBytes = { 0L }, // fake separator: sub-budget model peak
             scope = scope,
             analysisFor = { analyses.getValue(it) },
             analysisUpdates = MutableSharedFlow(),
@@ -1862,6 +1866,7 @@ class PairPreparerTest {
         var oldSession: LoopMixSession? = null
         var shadowSession: LoopMixSession? = null
         val preparer = PairPreparer(
+            freshStemPeakBytes = { 0L }, // fake separator: sub-budget model peak
             scope = scope,
             analysisFor = { analyses.getValue(it) },
             analysisUpdates = MutableSharedFlow(),
@@ -2046,6 +2051,7 @@ class PairPreparerTest {
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val separatedIds = CopyOnWriteArrayList<String>()
         val preparer = PairPreparer(
+            freshStemPeakBytes = { 0L }, // fake separator: sub-budget model peak
             scope = scope,
             analysisFor = { if (it == "A") outA else inA },
             analysisUpdates = MutableSharedFlow(),
@@ -2094,6 +2100,7 @@ class PairPreparerTest {
         holder.start()
         assertTrue(lockAcquired.await(2, TimeUnit.SECONDS))
         val preparer = PairPreparer(
+            freshStemPeakBytes = { 0L }, // fake separator: sub-budget model peak
             scope = scope,
             analysisFor = { analyses.getValue(it) },
             analysisUpdates = MutableSharedFlow(),

@@ -11,6 +11,8 @@ import kotlin.math.roundToLong
  * Craft 7 windowed-stem eligibility (Craft spec Harmonic Fit / Ordered Build Step 7).
  *
  * Fresh SCNet/UMX work for the windowed stem hook is admitted only while:
+ *  - the fresh model's measured peak native-memory increment fits the stem budget
+ *    ([MAX_FRESH_STEM_PEAK_INCREMENT_BYTES]; see [SCNET_CPU_PEAK_INCREMENT_BYTES]),
  *  - thermal status is NOMINAL ([PowerManager.THERMAL_STATUS_NONE]); unknown is not NOMINAL,
  *  - battery capacity is strictly greater than 20%, and
  *  - PairPreparer's ORT lane has at least 45 s of lead before the transition starts.
@@ -26,12 +28,46 @@ internal object StemBudgetGate {
     const val MIN_LEAD_TIME_MS = 45_000L
     const val NOMINAL_THERMAL_STATUS = PowerManager.THERMAL_STATUS_NONE
 
-    /** Null when fresh windowed-stem work is admitted; otherwise the exact deferring resource. */
+    /** Telemetry/defer reason when the fresh model's measured peak exceeds the stem budget. */
+    const val STEM_MEMORY_BUDGET_REASON = "stem_memory_budget"
+
+    /**
+     * Largest permitted peak native-memory increment for one fresh stem chunk in the
+     * AutoMix lanes. The PSS gate for the whole process is 300 MB and the M6 baseline
+     * already sits near it, so a single chunk may add at most 150 MB.
+     */
+    const val MAX_FRESH_STEM_PEAK_INCREMENT_BYTES = 150L * 1024L * 1024L
+
+    /**
+     * Measured peak increment of one CPU SCNet chunk (`scnet.int8.onnx`, one
+     * `[1, 4, 2049, 476]` chunk through ORT 1.31 CPU, VmHWM delta in a fresh process):
+     * 1,343,808 KB with the current session options (all graph optimizations, arena and
+     * memory pattern off, 4 intra-op threads). Every measured variant (arena/memory
+     * pattern on or off, BASIC/EXTENDED/LAYOUT/no optimisation, sequential or parallel
+     * execution, 1 vs 4 threads) peaked between 1,186,204 KB and 1,472,832 KB, so no
+     * session option brings CPU SCNet within [MAX_FRESH_STEM_PEAK_INCREMENT_BYTES].
+     * The live tensors inside `session.run` dominate; the surrounding DSP job is ~41-74 MB.
+     */
+    const val SCNET_CPU_PEAK_INCREMENT_BYTES = 1_343_808L * 1024L
+
+    /**
+     * Null when fresh windowed-stem work is admitted; otherwise the exact deferring resource.
+     * [peakIncrementBytes] is the measured peak native increment of the fresh model this
+     * lane would open (CPU SCNet by default). [acceleratorCertified] skips the memory
+     * check only when a certified accelerator will actually run the graph — no caller
+     * passes true today (QNN execution is disabled and every session opened through
+     * NpuSession runs on CPU), so CPU SCNet always defers with [STEM_MEMORY_BUDGET_REASON]
+     * before any session opens. Cached stems never consult this gate.
+     */
     fun deferReason(
         thermalStatus: Int?,
         batteryPercent: Int?,
         leadTimeMs: Long?,
+        peakIncrementBytes: Long = SCNET_CPU_PEAK_INCREMENT_BYTES,
+        acceleratorCertified: Boolean = false,
     ): String? = when {
+        !acceleratorCertified && peakIncrementBytes > MAX_FRESH_STEM_PEAK_INCREMENT_BYTES ->
+            STEM_MEMORY_BUDGET_REASON
         thermalStatus != NOMINAL_THERMAL_STATUS -> "thermal"
         batteryPercent == null || batteryPercent <= MIN_BATTERY_PERCENT_EXCLUSIVE -> "battery"
         leadTimeMs == null || leadTimeMs < MIN_LEAD_TIME_MS -> "lead"
@@ -42,7 +78,11 @@ internal object StemBudgetGate {
         thermalStatus: Int?,
         batteryPercent: Int?,
         leadTimeMs: Long?,
-    ): Boolean = deferReason(thermalStatus, batteryPercent, leadTimeMs) == null
+        peakIncrementBytes: Long = SCNET_CPU_PEAK_INCREMENT_BYTES,
+        acceleratorCertified: Boolean = false,
+    ): Boolean = deferReason(
+        thermalStatus, batteryPercent, leadTimeMs, peakIncrementBytes, acceleratorCertified,
+    ) == null
 
     /**
      * Lead before the transition starts, matching PairPreparer's prepared lead

@@ -316,21 +316,15 @@ class PhraseBlendTest {
     }
 
     @Test
-    fun dryAndReadyDrumLeadAreDifferentExecutableCandidatesAtSameCue() {
+    fun keyClashPhraseBlendStaysDryEvenWithReadyStems() {
         val request = PlannerRequest(1, track("a", 120.0), track("b", 120.0).copy(keyCamelot = "2B"),
             djLevel = DjLevel.CLUB, positionMs = 20_000, stemsExpected = true, stemReadiness = StemReadiness { true })
-        val pool = ClubEnginePlanner.candidatePool(request, listOf(BuiltInRecipeCatalog.S2))
-        val pair = pool.candidates.filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND && it.choreography?.craft == null }
-            .groupBy { listOf(it.frozenExitMs, it.frozenEntryMs, it.overlapDurationMs) }.values
-            .first { rows -> rows.any { it.requiredStems.isEmpty() } && rows.any { it.requiredStems.isNotEmpty() } }
-        val dry = pair.first { it.requiredStems.isEmpty() }
-        val wet = pair.first { it.requiredStems.isNotEmpty() }
-        assertEquals(dry.choreography, wet.choreography)
-        assertEquals(StemKind.entries.map { DeckStemRequirement(DeckTarget.IN, it) }.toSet(), wet.requiredStems)
-        for (order in listOf(listOf(dry, wet), listOf(wet, dry))) {
-            assertEquals(setOf(dry.planId, wet.planId),
-                MaestroJointRanker.scored(pool.request, order).map { it.first.planId }.toSet())
-        }
+        val blends = ClubEnginePlanner.candidatePool(request, listOf(BuiltInRecipeCatalog.S2)).candidates
+            .filter { it.choreography?.technique == DjTechnique.PHRASE_BLEND && it.choreography?.craft == null }
+        val clashing = blends.filter { it.recipeParams["phraseKeyClash"] == 1.0 }
+        assertTrue(clashing.isNotEmpty(), "no key-clash phrase blend generated")
+        assertTrue(clashing.all { it.requiredStems.isEmpty() && it.recipeParams["phraseDrumLead"] == 0.0 })
+        assertTrue(blends.none { it.planId.endsWith("-drumlead") })
         val unavailable = ClubEnginePlanner.candidatePool(request.copy(stemReadiness = StemReadiness { false }),
             listOf(BuiltInRecipeCatalog.S2))
         assertTrue(unavailable.candidates.any { it.choreography?.technique == DjTechnique.PHRASE_BLEND })

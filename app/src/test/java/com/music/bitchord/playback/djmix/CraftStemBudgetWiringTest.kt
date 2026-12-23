@@ -55,6 +55,7 @@ class CraftStemBudgetWiringTest {
         thermalStatus: Int? = PowerManager.THERMAL_STATUS_NONE,
         batteryPercent: Int? = 100,
         positionSec: Double = 40.0,
+        freshStemPeakBytes: Long = 0L,
     ): Result {
         val scheduler = TestCoroutineScheduler()
         val dispatcher = StandardTestDispatcher(scheduler)
@@ -91,6 +92,7 @@ class CraftStemBudgetWiringTest {
             positionSecProvider = { positionSec },
             thermalStatus = { thermalStatus },
             batteryPercent = { batteryPercent },
+            freshStemPeakBytes = { freshStemPeakBytes },
             mainDispatcher = dispatcher,
             fullPreferredWaitMs = 0L,
             telemetryEvent = { name, fields -> if (name == "mix.stems.deferred") deferred += fields },
@@ -152,6 +154,35 @@ class CraftStemBudgetWiringTest {
             assertEquals("status=$status", 0, result.stemCalls)
             assertEquals("status=$status", listOf("thermal"), result.deferredEvents.map { it["reason"] })
         }
+    }
+
+    @Test
+    fun cpuScnetMeasuredPeakRefusesBeforeSessionOpensAndStillPreparesDryTransition() {
+        // Default fresh peak is CPU SCNet's measured ~1.34 GB chunk increment: even with
+        // NOMINAL thermal, full battery and ample lead, no separation is attempted and
+        // the same-recipe dry variant is prepared (no empty plan, no retry loop).
+        val result = run(
+            thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+            batteryPercent = 100,
+            positionSec = 40.0,
+            freshStemPeakBytes = StemBudgetGate.SCNET_CPU_PEAK_INCREMENT_BYTES,
+        )
+        assertEquals(PrepState.PREPARED, result.state)
+        assertEquals(0, result.stemCalls)
+        assertEquals(true, result.useNoStemVariant)
+        assertTrue(result.fallbackReason.orEmpty().contains("stems_unavailable"))
+        assertEquals(
+            listOf(StemBudgetGate.STEM_MEMORY_BUDGET_REASON),
+            result.deferredEvents.map { it["reason"] },
+        )
+        assertEquals(
+            StemBudgetGate.SCNET_CPU_PEAK_INCREMENT_BYTES,
+            result.deferredEvents.single()["peakIncrementBytes"],
+        )
+        assertEquals(
+            StemBudgetGate.MAX_FRESH_STEM_PEAK_INCREMENT_BYTES,
+            result.deferredEvents.single()["budgetBytes"],
+        )
     }
 
     @Test

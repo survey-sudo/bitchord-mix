@@ -91,7 +91,7 @@ class CraftStemsHookTest {
     }
 
     @Test
-    fun craftKeyClashWithPreparedStemsLeadsWithIncomingDrumsAndPassesGuard() {
+    fun craftKeyClashWithPreparedStemsStaysOnDryMasksWhileDrumLeadScriptStillPassesGuard() {
         val outChroma = List(beatCount) { if (it % 2 == 0) noteA else noteB }
         val inChroma = List(beatCount) { if (it % 2 == 0) noteB else noteA }
         val out = track("a", "8A", chroma = outChroma)
@@ -106,9 +106,10 @@ class CraftStemsHookTest {
         assertTrue(craftPlans.isNotEmpty(), "no key-clashing married craft plan generated")
         val expectedStems = StemKind.entries.map { DeckStemRequirement(DeckTarget.IN, it) }.toSet()
         for (plan in craftPlans) {
-            assertEquals(expectedStems, plan.requiredStems, plan.planId)
-            assertEquals(1.0, plan.recipeParams["phraseDrumLead"], plan.planId)
-            assertTrue(plan.planId.endsWith("-drumlead"), plan.planId)
+            assertTrue(plan.requiredStems.isEmpty(), "${plan.planId}: ${plan.requiredStems}")
+            assertTrue(plan.recipeParams["phraseDrumLead"] != 1.0, plan.planId)
+            assertTrue(plan.recipeParams["craftVocalDuck"] != 1.0, plan.planId)
+            assertFalse(plan.planId.endsWith("-drumlead"), plan.planId)
             assertFalse(plan.planId.endsWith("-vocduck"), plan.planId)
         }
 

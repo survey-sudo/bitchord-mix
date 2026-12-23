@@ -477,6 +477,10 @@ class PairPreparer(
     private val plannerTasteShapeProvider: () -> List<Double>? = { null },
     private val thermalStatus: () -> Int? = { PowerManager.THERMAL_STATUS_NONE },
     private val batteryPercent: () -> Int? = { 100 },
+    /** Measured peak native increment of the fresh stem model this lane would open. */
+    private val freshStemPeakBytes: () -> Long = { StemBudgetGate.SCNET_CPU_PEAK_INCREMENT_BYTES },
+    /** True only when a certified accelerator will actually run the fresh stem graph. */
+    private val freshStemAcceleratorCertified: () -> Boolean = { false },
     private val requestLookaheadAnalysis: (PrepTrack) -> Boolean = { false },
     private val fullStructureWaitMs: Long = 12_000L,
     private val planlessPrepDeadlineMs: Long = MixMachineConfig.DEFAULT.planlessPrepDeadlineMs,
@@ -1765,12 +1769,19 @@ class PairPreparer(
     }
 
     /**
-     * Craft 7 fresh windowed-stem budget: NOMINAL thermal, battery > 20%, and >= 45 s lead
-     * before the transition starts. Cached stems bypass this; only fresh SCNet/UMX is deferred.
+     * Craft 7 fresh windowed-stem budget: measured model peak within the stem memory
+     * budget, NOMINAL thermal, battery > 20%, and >= 45 s lead before the transition
+     * starts. Cached stems bypass this; only fresh SCNet/UMX is deferred. CPU SCNet's
+     * measured ~1.34 GB peak exceeds the budget, so fresh work defers with
+     * `stem_memory_budget` before any session opens and the planner plays the dry variant.
      */
     private fun freshStemDeferReason(plan: TransitionPlanV1?, positionSec: Double): String? {
         val leadMs = StemBudgetGate.leadTimeMs(plan, positionSec) ?: return "plan"
-        return StemBudgetGate.deferReason(thermalStatus(), batteryPercent(), leadMs)
+        return StemBudgetGate.deferReason(
+            thermalStatus(), batteryPercent(), leadMs,
+            peakIncrementBytes = freshStemPeakBytes(),
+            acceleratorCertified = freshStemAcceleratorCertified(),
+        )
     }
 
     /** Non-executing feasibility/inspector probes may use retained versioned PCM, but never decode on the UI thread. */
