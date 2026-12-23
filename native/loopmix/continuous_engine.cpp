@@ -251,7 +251,8 @@ void TapeSource::prefetch(int64_t fromFrame, int64_t framesAhead) const {
   // loop wrap) — a plain "from < watermark" test would disable prefetch
   // forever after the first backward seek.
   const bool extend = toReq > winTo && fromFrame >= winTo - framesAhead / 2;
-  const bool backward = toReq < winFrom - framesAhead / 2;
+  // Any distance back: what lies before the window may have been released since it was played.
+  const bool backward = fromFrame < winFrom;
   const bool jump = fromFrame >= winTo;
   if (!extend && !backward && !jump) return;
   prefetchFrom_.store(fromFrame, std::memory_order_relaxed);
@@ -314,7 +315,9 @@ void TapeSource::unmapPages(int64_t fromFrame, int64_t toFrame) const {
   // Linux semantics: on a shared file mapping this only drops the page table entries. The bytes stay in the
   // page cache or on disk.
   ::madvise(static_cast<uint8_t*>(mapped_) + offset, length, MADV_DONTNEED);
-  // The read-ahead window may cover what just went: forget it so prefetch() asks for it again.
+  // The read-ahead window may cover what just went: forget it so prefetch() asks for it again. Pages before
+  // it, as playback leaves behind, were never part of it.
+  if (toFrame <= prefetchFrom_.load(std::memory_order_relaxed)) return;
   prefetchFrom_.store(0, std::memory_order_relaxed);
   prefetchUpTo_.store(0, std::memory_order_relaxed);
 #endif
@@ -1116,14 +1119,8 @@ std::vector<ContinuousEngine::FrameRange> ContinuousEngine::tapeKeepWindows(Tape
   return keep;
 }
 
-int64_t ContinuousEngine::releaseIdleTapePages(bool restart) {
-  if (restart) {
-    idleReleaseFile_ = {0, 0};
-    idleReleaseFrame_ = 0;
-  }
-  collectRetired();
-  // Every live mapping, grouped by file. resources_ owns them all and only this thread erases from it, so
-  // none can be unmapped during the step.
+std::map<TapeSource::FileKey, std::vector<const TapeSource*>> ContinuousEngine::liveTapes() const {
+  // resources_ owns them all and only the control thread erases from it, so none can be unmapped during a step.
   std::map<TapeSource::FileKey, std::vector<const TapeSource*>> files;
   const auto addTape = [&files](const std::shared_ptr<TapeSource>& tape) {
     if (tape && tape->fileKey() != TapeSource::FileKey{0, 0}) files[tape->fileKey()].push_back(tape.get());
@@ -1132,6 +1129,62 @@ int64_t ContinuousEngine::releaseIdleTapePages(bool restart) {
     addTape(item->tape);
     if (item->script) { addTape(item->script->outTape); addTape(item->script->inTape); }
   }
+  return files;
+}
+
+bool ContinuousEngine::releaseTapeRange(TapeSource::FileKey file, const std::vector<const TapeSource*>& mappings,
+                                        int64_t from, int64_t to) const {
+  const auto* tape = mappings.front();
+  tape->syncPages(from, to);
+  // The write-back can take long enough for playback to have resumed and moved: ask again.
+  for (const auto& window : tapeKeepWindows(file))
+    if (window.first < to && window.second > from) return false;
+  // All mappings first. A page still mapped by the other deck of the same song would survive the eviction.
+  for (const auto* mapping : mappings) mapping->unmapPages(from, to);
+  tape->evictPages(from, to);
+  return true;
+}
+
+int64_t ContinuousEngine::releasePlayedTapePages() {
+  // By pointer against resources_ only: the render thread may have moved on since it published this.
+  const TapeSource* active = publishedActiveTape_.load(std::memory_order_acquire);
+  const int64_t source = publishedSource_.load(std::memory_order_acquire);
+  TapeSource::FileKey file{0, 0};
+  for (const auto& item : resources_) {
+    if (item->tape && item->tape.get() == active) { file = active->fileKey(); break; }
+    if (item->script && item->script->inTape && item->script->inTape.get() == active) {
+      file = active->fileKey();
+      break;
+    }
+  }
+  if (file == TapeSource::FileKey{0, 0}) return 0;
+  if (file != playedReleaseFile_) { playedReleaseFile_ = file; playedReleaseFrame_ = 0; }
+  // Sought back: what plays again from here is resident again.
+  playedReleaseFrame_ = std::min(playedReleaseFrame_, std::max<int64_t>(0, source));
+  const int64_t end = source - int64_t(kPlayedBehindSec) * sampleRate_;
+  if (end - playedReleaseFrame_ < kIdleReleaseFrames) return 0;
+  int64_t from = playedReleaseFrame_, to = std::min(end, from + kIdleReleaseFrames);
+  for (const auto& window : tapeKeepWindows(file)) {
+    if (window.second <= from) continue;
+    if (window.first > from) { to = std::min(to, window.first); break; }
+    from = window.second;
+  }
+  // A mix still needs this part. Look at it again on a later call, when the mix may be over.
+  if (from >= to) return 0;
+  const auto files = liveTapes();
+  const auto mappings = files.find(file);
+  if (mappings == files.end() || !releaseTapeRange(file, mappings->second, from, to)) return 0;
+  playedReleaseFrame_ = to;
+  return (to - from) * 8;
+}
+
+int64_t ContinuousEngine::releaseIdleTapePages(bool restart) {
+  if (restart) {
+    idleReleaseFile_ = {0, 0};
+    idleReleaseFrame_ = 0;
+  }
+  collectRetired();
+  const auto files = liveTapes();
   for (auto file = files.lower_bound(idleReleaseFile_); file != files.end(); ++file) {
     if (file->first != idleReleaseFile_) { idleReleaseFile_ = file->first; idleReleaseFrame_ = 0; }
     const auto* tape = file->second.front();
@@ -1144,13 +1197,7 @@ int64_t ContinuousEngine::releaseIdleTapePages(bool restart) {
     }
     if (from >= end) continue;
     to = std::min(to, from + kIdleReleaseFrames);
-    tape->syncPages(from, to);
-    // The write-back can take long enough for playback to have resumed and moved: ask again.
-    for (const auto& window : tapeKeepWindows(file->first))
-      if (window.first < to && window.second > from) return 0;
-    // All mappings first. A page still mapped by the other deck of the same song would survive the eviction.
-    for (const auto* mapping : file->second) mapping->unmapPages(from, to);
-    tape->evictPages(from, to);
+    if (!releaseTapeRange(file->first, file->second, from, to)) return 0;
     idleReleaseFrame_ = to;
     return (to - from) * 8;
   }

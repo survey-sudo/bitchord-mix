@@ -1,4 +1,4 @@
-// Releasing a paused engine's tape pages: they leave the mapping and the page cache, and playback cannot tell.
+// Releasing a paused engine's tape pages, and a playing one's played ones: they leave the mapping and the page cache, and playback cannot tell.
 // Linux only, on a disk file system (tmpfs has no page cache to evict from): pass a directory, default ".".
 // Build: g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -pthread -I native -I native/third_party
 //        native/loopmix/{loop_mix_renderer,continuous_engine,tape_idle_release_test}.cpp
@@ -240,6 +240,7 @@ void testBitIdentical(bool worker) {
         if (release && resumed) majorFaults += to.ru_majflt - from.ru_majflt;
         all.insert(all.end(), block.begin(), block.end());
         if (i % 2 == 0) engine.collectRetired();
+        if (i % 2 == 0 && release) engine.releasePlayedTapePages();
         if (worker) std::this_thread::sleep_for(std::chrono::microseconds(500));
       }
       resumed = false;
@@ -317,6 +318,72 @@ void testReleaseWhilePlaying(int seconds) {
   ::unlink(path.c_str());
 }
 
+// While a song plays, what it has already played leaves memory; what is next, and a seek back, stay ready.
+void testPlayedPagesLeave() {
+  const auto path = writeTape(9, 100);
+  int64_t majorFaults = 0;
+  auto run = [&](bool release) {
+    ContinuousEngine engine;
+    engine.setPreRenderEnabled(true);
+    auto tape = openTape(path);
+    engine.loadActiveDeck(tape, 0, 1.f, 1);
+    std::vector<float> all, block(kBlock * 2);
+    int64_t largest = 0;
+    int steps = 0;
+    auto play = [&](int seconds) {
+      for (int i = 0; i < seconds * 100; ++i) {
+        rusage from{}, to{};
+        ::getrusage(RUSAGE_THREAD, &from);
+        engine.renderBlock(block.data(), kBlock);
+        ::getrusage(RUSAGE_THREAD, &to);
+        if (release) majorFaults += to.ru_majflt - from.ru_majflt;
+        all.insert(all.end(), block.begin(), block.end());
+        if (i % 2 == 0) {
+          engine.collectRetired();
+          if (release) {
+            const int64_t bytes = engine.releasePlayedTapePages();
+            largest = std::max(largest, bytes);
+            steps += bytes > 0;
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+      }
+    };
+    // Behind the playhead: 10 s, and up to one step not due yet.
+    const int64_t kept = ContinuousEngine::kPlayedBehindSec * kRate + ContinuousEngine::kIdleReleaseFrames;
+    auto check = [&](const char* when, int64_t at) {
+      CHECK(engine.currentSourceFrame() == at, "%s: playhead at %lld", when, (long long)engine.currentSourceFrame());
+      const int64_t behind = cachedKb(*tape, 0, at - kept), mapped = mappedRssKb(*tape);
+      std::printf("%s, release=%d: played audio still cached %lld KiB, tape mapped %lld KiB\n", when, release,
+                  (long long)behind, (long long)mapped);
+      if (release) {
+        CHECK(behind < 200, "%s: played pages stayed: %lld KiB", when, (long long)behind);
+        CHECK(mapped < 12000, "%s: mapped %lld KiB", when, (long long)mapped);
+      } else CHECK(mapped > at * 8 / 1024 * 9 / 10, "%s: control run was not resident", when);
+      CHECK(fullyCached(*tape, at - 9 * kRate, std::min(at + 8 * kRate, 100 * kRate)), "%s: near pages went", when);
+    };
+    play(80);
+    check("80 s", 80 * kRate);
+    const int firstSteps = steps;
+    // A little back, to just before the read-ahead window: read ahead again, though it was released.
+    CHECK(engine.seekActiveDeck(64 * kRate), "seek");
+    CHECK(fullyCached(*tape, 64 * kRate, 80 * kRate), "a short seek back was not read ahead");
+    play(1);
+    CHECK(engine.seekActiveDeck(5 * kRate), "seek");
+    CHECK(fullyCached(*tape, 5 * kRate, 50 * kRate), "a long seek back was not read ahead");
+    play(60);
+    if (release) {
+      check("replayed", 65 * kRate);
+      CHECK(firstSteps == 12 && largest <= ContinuousEngine::kIdleReleaseFrames * 8, "%d steps, largest %lld",
+            firstSteps, (long long)largest);
+    }
+    return all;
+  };
+  CHECK(run(false) == run(true), "releasing played pages changed the output");
+  CHECK(majorFaults == 0, "the render thread read from disk: %lld", (long long)majorFaults);
+  ::unlink(path.c_str());
+}
+
 // The JNI's threading: one control thread stops and joins the renderer for a move or seek, and does
 // everything else, release steps and teardown included, while the renderer and the worker run.
 void testConcurrent(int rounds, unsigned seed) {
@@ -374,7 +441,8 @@ void testConcurrent(int rounds, unsigned seed) {
       bool restart = rng() % 4 == 0;
       for (int i = 0; i < 5; ++i) {
         ring->engine.collectRetired();
-        ring->engine.releaseIdleTapePages(restart);
+        ring->engine.releasePlayedTapePages();
+        if (round % 2) ring->engine.releaseIdleTapePages(restart);
         restart = false;
         std::this_thread::sleep_for(std::chrono::microseconds(rng() % 1000));
       }
@@ -438,6 +506,7 @@ int main(int argc, char** argv) {
   if (wants("pages")) { testUnmappedEviction(); testGrowingTape(); }
   if (wants("identical")) { testBitIdentical(true); testBitIdentical(false); }
   if (wants("playing")) testReleaseWhilePlaying(30);
+  if (wants("played")) testPlayedPagesLeave();
   if (wants("concurrent")) testConcurrent(argc > 3 ? std::atoi(argv[3]) : 8, 20261223);
 #endif
   std::printf("%s %s (%d failures)\n", failures ? "FAIL" : "PASS", part.c_str(), failures);
