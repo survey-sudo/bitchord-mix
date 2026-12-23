@@ -216,7 +216,12 @@ internal class EnginePlayer(
         presented = null
         presentedHeardFrame = null
         shownScriptMs = -1L
-        return maxOf(nextGeneration?.invoke() ?: 0L, generation + 1).also { generation = it }
+        val next = maxOf(nextGeneration?.invoke() ?: 0L, generation + 1)
+        generation = next
+        // Wave 6: every generation move (seek/stop/replan/new pair) expires any
+        // commit→handover hold from an older generation in the schedule gate.
+        analyzer.onStemGeneration(next)
+        return next
     }
     @Volatile private var output: EngineOutput? = null
     private var active: Tape? = null
@@ -1403,9 +1408,9 @@ internal class EnginePlayer(
         frozen: PreparedPair?, a: Tape, b: Tape, out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
         val gen = dry.generation
         fun missed(reason: String, detail: String = "") {
-            // Wave 6: a miss closes this pair's stem purpose in the schedule gate,
-            // so neither lane keeps separating for it after this point.
-            analyzer.onStemPairClosed(a.id, b.id)
+            // Wave 6: a miss closes THIS attempt (pair+generation) in the schedule
+            // gate. A stale miss can never close a newer attempt for the same pair.
+            analyzer.onStemAttemptClosed(a.id, b.id, gen)
             if (generation == gen) log("STEM_UPGRADE_MISSED",
                 "reason=$reason $detail recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs}")
         }
@@ -1431,7 +1436,8 @@ internal class EnginePlayer(
         // Wave 6: issuing the target supersedes generic prefetch for this pair in
         // the schedule gate (its tiles no longer serve any purpose the exact
         // windows do not), and arms the pair's cutoff for measured estimates.
-        analyzer.onStemTargetIssued(a.id, b.id)
+        // The token keys every later gate decision to THIS attempt.
+        val stemToken = analyzer.onStemTargetIssued(a.id, b.id, gen)
         log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs} samePlan=${hint.samePlan} " +
             "decks=${hint.requiredStemDecks.joinToString(",")} purpose=target cutoffMs=$cutoff")
         scope.launch {
@@ -1442,7 +1448,10 @@ internal class EnginePlayer(
                             frozen.outRegion?.assetVersion != a.asset || frozen.inRegion?.assetVersion != b.asset) return@withContext false
                         StemWindowPlanner.frozenStemWindows(frozen) ?: return@withContext false
                     } else hint.estimatedWindows(a.seconds, b.seconds)
-                    analyzer.prepareEngineStems(a, b, outgoing, incoming, { !expired() }, cutoffMs = cutoff)
+                    analyzer.onStemTargetWindows(stemToken, mapOf(
+                        a.id to outgoing, b.id to incoming,
+                    ).filterValues { it != null }.mapValues { it.value!! })
+                    analyzer.prepareEngineStems(a, b, outgoing, incoming, { !expired() }, cutoffMs = cutoff, token = stemToken)
                     true
                 }
                 if (!targeted) {
@@ -1463,6 +1472,9 @@ internal class EnginePlayer(
                     missed("request_changed", "livePos=${live.positionSec} reqPos=${request.positionSec}")
                     return@launch
                 }
+                // Wave 6: measure stems-ready → pair-built (the replan/build the
+                // schedule gate counts against the cutoff on later attempts).
+                val replanBeganMs = android.os.SystemClock.elapsedRealtime()
                 withContext(Dispatchers.Default) {
                     var built: PreparedPair? = null
                     val session = if (frozen != null) prep.engineStemSession(frozen, ::expired) { built = it }
@@ -1477,6 +1489,7 @@ internal class EnginePlayer(
                             missed(expiryReason() ?: "no_built_pair", "posMs=${out.source / 48} cutoffMs=$cutoff")
                             return@withContext
                         }
+                        analyzer.recordStemReplanMs(android.os.SystemClock.elapsedRealtime() - replanBeganMs)
                         val plan = pair.transitionPlanV1 ?: run {
                             missed(expiryReason() ?: "no_transition_plan", "posMs=${out.source / 48} cutoffMs=$cutoff")
                             return@withContext
@@ -1598,13 +1611,13 @@ internal class EnginePlayer(
             }
             "SCRIPT_COMMITTED" -> if (v[2] == generation) {
                 committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null
-                // Wave 6 schedule gate: this pair's stem purpose ends at commit, and
-                // later-pair prefetch stays off the cores until handover.
-                analyzer.onStemCommitHandoverStart()
-                active?.let { a -> incoming?.let { b -> analyzer.onStemPairClosed(a.id, b.id) } }
+                // Wave 6 schedule gate: this attempt's stem purpose ends at commit,
+                // and later-pair prefetch stays off the cores until handover —
+                // tied to this generation, so any newer generation expires it.
+                active?.let { a -> incoming?.let { b -> analyzer.onStemCommit(a.id, b.id, v[2]) } }
             }
             "SCRIPT_STARTED" -> if (v[2] == generation) {
-                active?.let { a -> incoming?.let { b -> analyzer.onStemPairClosed(a.id, b.id) } }
+                active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
             }
             "FALLBACK_ARMED" -> if (v[2] == generation) crossfadeArmedGeneration = v[2]
             "FALLBACK_STARTED" -> if (v[2] == generation) { fading = true; attempt = EngineStep.CROSSFADE }
@@ -1628,10 +1641,9 @@ internal class EnginePlayer(
                 boundaryTimeline = timeline
                 boundaryWasFallbackFade = name == "GAPLESS_BOUNDARY" && info.endsWith("|fallback_fade")
                 // Wave 6 schedule gate: the commit→handover interval ends here;
-                // prefetch for the next pair may resume. The handed-over pair is
-                // closed (roles swap in cross(), after this event is recorded).
-                analyzer.onStemHandover()
-                active?.let { a -> incoming?.let { b -> analyzer.onStemPairClosed(a.id, b.id) } }
+                // prefetch for the next pair may resume. The handed-over attempt
+                // closes (roles swap in cross(), after this event is recorded).
+                active?.let { a -> incoming?.let { b -> analyzer.onStemHandover(a.id, b.id, v[2]) } }
             }
         }
     }

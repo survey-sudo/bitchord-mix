@@ -2,21 +2,31 @@ package com.music.bitchord.playback.smart
 
 /**
  * Why a separation job exists, and the gate that stops it the moment it can no
- * longer serve that purpose (Wave 6 stem scheduling).
+ * longer serve that purpose (stem scheduling).
  *
  * [TARGET] is the live upgrade path: EnginePlayer named the exact windows the
  * likely plan needs (`engine.stem_target`) and gave them a deadline on the
- * outgoing track's timeline.
+ * outgoing track's timeline. [PREFETCH] is speculative warming of generic
+ * tiles for a pair whose plan is not yet known.
  *
- * [PREFETCH] is speculative warming of generic tiles for a pair whose plan is
- * not yet known. It is useful only until a target is issued for that pair, the
- * pair closes (miss / commit / script start / handover), or the player enters
- * the commit-to-handover interval — after which every core belongs to the
- * sound already committed.
+ * Identity is attempt-scoped, never just the song pair: a target token carries
+ * (pair, generation). A late miss from an old generation closes only its own
+ * attempt; a stale token can never stop a newer target for the same pair, and
+ * closing for "superseded" never blocks the next attempt or its prefetch.
+ * The commit→handover interval is likewise tied to the committed generation
+ * and expires on any newer generation, so seek/stop/queue-edit/new-pair exits
+ * can never leave later prefetch permanently off.
  *
- * Musical selection is untouched: the gate never chooses recipes or windows,
- * it only refuses work that cannot be used. Cached stems never consult the
- * gate (callers check coverage first, as before).
+ * Estimates are measured (completed windows + measured replan/build time).
+ * Admission counts ALL remaining required windows plus the replan estimate;
+ * mid-window, only estimated *remaining* work is compared with the time left,
+ * so an admitted job running at estimate speed is never killed by its own
+ * full-window estimate, and an overrunning job is stopped only by the hard
+ * cutoff (the caller's deadline), never by estimate alone. Unknown estimates
+ * never refuse.
+ *
+ * Musical selection is untouched: the gate never chooses recipes or windows.
+ * Cached stems never consult the gate (callers check coverage first).
  */
 internal enum class StemPurpose { TARGET, PREFETCH }
 
@@ -26,21 +36,27 @@ internal enum class StemGateDecision {
     /** Prefetch for a pair whose exact target windows are now the job. */
     STOP_PURPOSE_SUPERSEDED,
 
-    /** The pair missed, committed, started, or handed over: no purpose remains. */
+    /** This attempt missed, committed, started, or handed over: purpose ended. */
     STOP_PAIR_CLOSED,
 
-    /** Between script commit and handover: later-pair prefetch must stay off the cores. */
+    /** A newer target for the same pair superseded this token. */
+    STOP_STALE_TOKEN,
+
+    /** Between script commit and handover of the committed generation. */
     STOP_COMMIT_HANDOVER,
 
-    /** Measured estimate says this window cannot finish before its cutoff. */
+    /** Measured remaining work cannot beat the cutoff. */
     STOP_ESTIMATED_LATE,
 }
 
-/**
- * Measured separation speed, in wall-clock milliseconds per second of audio,
- * from windows that actually completed. Unknown until the first completion —
- * callers must not refuse on an unknown estimate.
- */
+/** Attempt identity: song pair + player generation + issue sequence. */
+internal data class StemToken(
+    val pair: Pair<String, String>,
+    val generation: Long,
+    val seq: Long,
+)
+
+/** Measured ms-per-audio-second from completed windows (EMA). Null until measured. */
 internal class StemTimingTracker {
     private var msPerSecond: Double? = null
 
@@ -52,7 +68,6 @@ internal class StemTimingTracker {
         msPerSecond = if (previous == null) sample else previous * 0.5 + sample * 0.5
     }
 
-    /** Estimated wall time for [audioSeconds], or null when nothing measured yet. */
     @Synchronized
     fun estimateMs(audioSeconds: Double): Long? {
         val rate = msPerSecond ?: return null
@@ -61,63 +76,192 @@ internal class StemTimingTracker {
     }
 }
 
-/** Thread-safe purpose/cutoff state for both stem lanes. Pure logic, JVM-testable. */
-internal class StemScheduleGate {
-    private var targetPair: Pair<String, String>? = null
-    private val closedPairs = LinkedHashSet<Pair<String, String>>()
-    private var commitToHandoverActive = false
+/** Measured replan+build time after stems are ready (EMA). Null until measured. */
+internal class StemReplanTracker {
+    private var emaMs: Double? = null
+
+    @Synchronized
+    fun record(elapsedMs: Long) {
+        if (elapsedMs <= 0L) return
+        val previous = emaMs
+        emaMs = if (previous == null) elapsedMs.toDouble() else previous * 0.5 + elapsedMs * 0.5
+    }
+
+    @Synchronized
+    fun estimateMs(): Long? = emaMs?.toLong()
+}
+
+/**
+ * Purpose/cutoff state for both lanes plus the measured estimators. Thread-safe;
+ * all decisions are pure functions of the supplied clocks so unit tests can
+ * simulate elapsed/remaining time without sleeping.
+ */
+internal class StemSchedule {
+    val timings = StemTimingTracker()
+    val replan = StemReplanTracker()
+
+    private var seqCounter = 0L
+    private var activeTarget: StemToken? = null
+    private val closedAttempts = LinkedHashSet<Pair<Pair<String, String>, Long>>()
+    private var commitGeneration: Long? = null
+    private var latestGeneration = Long.MIN_VALUE
+
+    private class InFlight(val token: StemToken, val startSec: Double, val endSec: Double, val startedMs: Long)
+
+    private var inFlight: InFlight? = null
+
+    /** Target window bounds per track, set once EnginePlayer computes them. */
+    private var targetWindows: Map<String, Pair<Double, Double>> = emptyMap()
+
+    @Synchronized
+    fun onTargetWindows(token: StemToken, windows: Map<String, Pair<Double, Double>>) {
+        if (activeTarget == token) targetWindows = windows
+    }
+
+    @Synchronized
+    fun targetWindowFor(trackId: String): Pair<Double, Double>? = targetWindows[trackId]
+
+    /** A target was issued for (pair, generation). Reopens that attempt. */
+    @Synchronized
+    fun onTargetIssued(pair: Pair<String, String>, generation: Long): StemToken {
+        latestGeneration = maxOf(latestGeneration, generation)
+        expireCommitIfSuperseded(generation)
+        closedAttempts.remove(pair to generation)
+        val token = StemToken(pair, generation, ++seqCounter)
+        activeTarget = token
+        targetWindows = emptyMap()
+        return token
+    }
+
+    /** Prefetch identity: snapshots the latest generation seen for the pair. */
+    @Synchronized
+    fun beginPrefetch(pair: Pair<String, String>): StemToken =
+        StemToken(pair, latestGeneration, ++seqCounter)
+
+    /** This attempt missed (any reason, incl. superseded): closes only itself. */
+    @Synchronized
+    fun onAttemptClosed(token: StemToken) = onAttemptClosed(token.pair, token.generation)
+
+    @Synchronized
+    fun onAttemptClosed(pair: Pair<String, String>, generation: Long) {
+        latestGeneration = maxOf(latestGeneration, generation)
+        closedAttempts.add(pair to generation)
+        if (closedAttempts.size > 32) closedAttempts.remove(closedAttempts.first())
+        if (activeTarget?.pair == pair && activeTarget?.generation == generation) {
+            activeTarget = null
+            targetWindows = emptyMap()
+        }
+    }
+
+    /** SCRIPT_COMMITTED for [generation]: pair purpose ends, prefetch waits for handover. */
+    @Synchronized
+    fun onCommit(pair: Pair<String, String>, generation: Long) {
+        onAttemptClosed(pair, generation)
+        commitGeneration = generation
+    }
+
+    /** HANDOVER (or gapless/queue-end) for [generation]: the interval ends. */
+    @Synchronized
+    fun onHandover(pair: Pair<String, String>, generation: Long) {
+        onAttemptClosed(pair, generation)
+        val committed = commitGeneration
+        if (committed != null && generation >= committed) commitGeneration = null
+    }
+
+    /** Any newer generation (seek, stop, replan, new pair) expires the commit hold. */
+    @Synchronized
+    fun onGeneration(generation: Long) {
+        latestGeneration = maxOf(latestGeneration, generation)
+        expireCommitIfSuperseded(generation)
+    }
+
+    private fun expireCommitIfSuperseded(generation: Long) {
+        val committed = commitGeneration
+        if (committed != null && generation > committed) commitGeneration = null
+    }
+
+    @Synchronized
+    fun onPrefetchWindowStarted(token: StemToken, startSec: Double, endSec: Double, nowMs: Long) {
+        inFlight = InFlight(token, startSec, endSec, nowMs)
+    }
+
+    @Synchronized
+    fun onPrefetchWindowFinished(token: StemToken) {
+        if (inFlight?.token == token) inFlight = null
+    }
 
     /**
-     * A target was issued for [pair]: prefetch for that pair is superseded from
-     * here on, and a previously closed pair (seek back to the same songs) is
-     * explicitly reopened by the newer intent.
+     * Estimated remaining work for a target: the current window's remaining
+     * estimate (full estimate minus elapsed, floored at 0) plus every later
+     * required window plus the measured replan — or null when any component is
+     * unmeasured (unknown estimates never refuse).
+     *
+     * @param remainingWindowSecs seconds of audio per remaining required window,
+     *   current window first.
      */
-    @Synchronized
-    fun onTargetIssued(pair: Pair<String, String>) {
-        targetPair = pair
-        closedPairs.remove(pair)
-    }
-
-    /** Miss, commit, script start, or handover for [pair]: no purpose remains. */
-    @Synchronized
-    fun onPairClosed(pair: Pair<String, String>) {
-        closedPairs.add(pair)
-        if (closedPairs.size > 16) closedPairs.remove(closedPairs.first())
-        if (targetPair == pair) targetPair = null
-    }
-
-    @Synchronized
-    fun onCommitHandoverStart() {
-        commitToHandoverActive = true
-    }
-
-    @Synchronized
-    fun onHandover() {
-        commitToHandoverActive = false
+    fun estimatedRemainingMs(remainingWindowSecs: List<Double>, elapsedInWindowMs: Long): Long? {
+        if (remainingWindowSecs.isEmpty()) return null
+        val replanMs = replan.estimateMs() ?: return null
+        var total = replanMs
+        for ((index, sec) in remainingWindowSecs.withIndex()) {
+            val est = timings.estimateMs(sec) ?: return null
+            total += if (index == 0) maxOf(0L, est - elapsedInWindowMs) else est
+        }
+        return total
     }
 
     /**
-     * @param estimatedMs predicted wall time for the window, null when unknown
-     *   (unknown estimates never refuse).
-     * @param remainingMs time left before the cutoff in the caller's timeline
-     *   (target lane only), null when unknown.
+     * @param estimatedMs total estimated remaining work (see [estimatedRemainingMs]),
+     *   null when unmeasured.
+     * @param remainingMs time left before the cutoff in the caller's timeline,
+     *   null when unknown (target lane only).
+     * @param windowStartSec/windowEndSec this job's window (prefetch containment).
+     * @param targetWindowSec the target window bounds, when a target is active.
+     * @param nowMs caller clock matching [onPrefetchWindowStarted]'s.
      */
     @Synchronized
     fun decide(
         purpose: StemPurpose,
-        pair: Pair<String, String>,
+        token: StemToken,
         estimatedMs: Long?,
         remainingMs: Long?,
+        windowStartSec: Double = 0.0,
+        windowEndSec: Double = 0.0,
+        targetWindowSec: Pair<Double, Double>? = null,
+        nowMs: Long = 0L,
     ): StemGateDecision {
-        if (pair in closedPairs) return StemGateDecision.STOP_PAIR_CLOSED
-        if (purpose == StemPurpose.PREFETCH) {
-            if (pair == targetPair) return StemGateDecision.STOP_PURPOSE_SUPERSEDED
-            if (commitToHandoverActive) return StemGateDecision.STOP_COMMIT_HANDOVER
+        expireCommitIfSuperseded(token.generation)
+        val attempt = token.pair to token.generation
+        if (purpose == StemPurpose.TARGET) {
+            if (attempt in closedAttempts) return StemGateDecision.STOP_PAIR_CLOSED
+            if (activeTarget != token) return StemGateDecision.STOP_STALE_TOKEN
+            if (estimatedMs != null && remainingMs != null && estimatedMs > remainingMs) {
+                return StemGateDecision.STOP_ESTIMATED_LATE
+            }
+            return StemGateDecision.RUN
         }
-        if (purpose == StemPurpose.TARGET && estimatedMs != null && remainingMs != null &&
-            estimatedMs > remainingMs
-        ) {
-            return StemGateDecision.STOP_ESTIMATED_LATE
+        // PREFETCH
+        if (attempt in closedAttempts) return StemGateDecision.STOP_PAIR_CLOSED
+        val committed = commitGeneration
+        if (committed != null && token.generation >= committed) return StemGateDecision.STOP_COMMIT_HANDOVER
+        val target = activeTarget
+        if (target != null && target.pair == token.pair) {
+            // Superseded — unless this very window is in flight, contains the
+            // target window, and is estimated ready first (throwing away a
+            // nearly-done containing tile to restart would waste the work).
+            val flight = inFlight
+            if (flight != null && flight.token == token && targetWindowSec != null &&
+                flight.startSec <= targetWindowSec.first && flight.endSec >= targetWindowSec.second &&
+                windowStartSec == flight.startSec && windowEndSec == flight.endSec
+            ) {
+                val flightRemaining = timings.estimateMs(flight.endSec - flight.startSec)
+                    ?.let { maxOf(0L, it - (nowMs - flight.startedMs)) }
+                val targetEstimate = timings.estimateMs(targetWindowSec.second - targetWindowSec.first)
+                if (flightRemaining != null && targetEstimate != null && flightRemaining < targetEstimate) {
+                    return StemGateDecision.RUN
+                }
+            }
+            return StemGateDecision.STOP_PURPOSE_SUPERSEDED
         }
         return StemGateDecision.RUN
     }
