@@ -709,6 +709,55 @@ fun Modifier.hangIntoGutter(outset: Dp): Modifier = layout { measurable, constra
 const val MOTION_FRAME_GAP_MS = 25L
 
 /**
+ * Puts every decorative loop on the same frames.
+ *
+ * Two cards each keeping their own [MOTION_FRAME_GAP_MS] drew on different
+ * frames, and every one of those is a frame of the whole page and its glass:
+ * a still Home with two of them moving drew twice as often as either asked
+ * for, and kept a phone hot with the music paused. So the gap is counted from
+ * the last frame *any* of them drew. One that falls out of step waits for the
+ * others once, and from then on they share theirs.
+ *
+ * [clock] is in nanoseconds. Called on the UI thread only.
+ */
+internal class MotionPacer(private val clock: () -> Long) {
+    private var lastFrame = Long.MIN_VALUE
+
+    /** A loop has just drawn. */
+    fun drew() {
+        lastFrame = clock()
+    }
+
+    /**
+     * How much longer to wait before drawing again, or 0 for now. The loops of
+     * one frame report a moment apart; [SAME_FRAME_MS] keeps that from
+     * counting as someone else's frame to wait out.
+     */
+    fun remainingMs(): Long {
+        if (lastFrame == Long.MIN_VALUE) return 0
+        val left = MOTION_FRAME_GAP_MS - (clock() - lastFrame) / 1_000_000
+        return if (left <= SAME_FRAME_MS) 0 else left
+    }
+
+    private companion object {
+        const val SAME_FRAME_MS = 2L
+    }
+}
+
+private val motionPacer = MotionPacer(System::nanoTime)
+
+/** Call after a decorative loop's frame: returns when the next one is due. See [MotionPacer]. */
+internal suspend fun awaitNextMotionFrame() {
+    motionPacer.drew()
+    delay(MOTION_FRAME_GAP_MS)
+    while (true) {
+        val left = motionPacer.remainingMs()
+        if (left == 0L) return
+        delay(left)
+    }
+}
+
+/**
  * Whether the playing bars may move. Off while the row they sit in isn't
  * really being looked at — Now Playing pulled up over the page, the app in
  * the background, or the page on its way out — when they would go on
@@ -752,7 +801,7 @@ fun SearchPlayingBars(modifier: Modifier = Modifier) {
                 if (last != Long.MIN_VALUE) elapsedNanos.longValue += now - last
                 last = now
             }
-            delay(MOTION_FRAME_GAP_MS)
+            awaitNextMotionFrame()
         }
     }
     // The plate is a fixed square so only the bars move, never the box around them.
