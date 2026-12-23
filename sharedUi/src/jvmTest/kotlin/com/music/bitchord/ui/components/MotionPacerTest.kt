@@ -1,9 +1,17 @@
 package com.music.bitchord.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.MonotonicFrameClock
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 
 /** Loops started at any moment end up drawing on the same frames, at the old pace. */
 class MotionPacerTest {
@@ -83,5 +91,34 @@ class MotionPacerTest {
             val frames = run(hz, List(loops) { it * 9L }, lateMs = 4.0, busyMs = 6.0, seed = seed)
             assertTrue(frames.longestGapMs() < 50.0, "$hz Hz, $loops loops, seed $seed: ${frames.longestGapMs()} ms")
         }
+    }
+
+    /** The sign-in card's drift and colour fades ran on every vsync, and kept all of Home redrawing with them. */
+    @Test
+    fun animationsOnMotionFramesDrawTogetherAndStillFinish() = runBlocking {
+        val start = System.nanoTime()
+        val vsync = 1_000_000_000L / 120
+        val drawn = mutableSetOf<Long>()
+        val display = object : MonotonicFrameClock {
+            override suspend fun <R> withFrameNanos(onFrame: (Long) -> R): R {
+                val frame = (System.nanoTime() - start) / vsync + 1
+                delay((start + frame * vsync - System.nanoTime()) / ms + 1)
+                drawn += frame
+                return onFrame(start + frame * vsync)
+            }
+        }
+        val clock = MotionFrameClock(display, MotionPacer(System::nanoTime))
+        val values = List(6) { Animatable(0f) }
+        withContext(clock) {
+            values.forEachIndexed { i, value ->
+                launch {
+                    delay(i * 7L)
+                    value.animateTo(1f, tween(900, easing = LinearEasing))
+                }
+            }
+        }
+        assertTrue(values.all { it.value == 1f })
+        // 120 frames in this time at the display's rate, about 30 at the shared one.
+        assertTrue(drawn.size in 5..50, "${drawn.size} frames")
     }
 }
