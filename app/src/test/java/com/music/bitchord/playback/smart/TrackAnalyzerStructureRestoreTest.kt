@@ -3,6 +3,8 @@ package com.music.bitchord.playback.smart
 import android.content.Context
 import android.net.Uri
 import com.music.bitchord.djmix.core.contracts.*
+import com.music.bitchord.data.listentogether.ListenTogether
+import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.playback.AudioCache
 import com.music.bitchord.playback.djmix.store.*
 import io.mockk.*
@@ -34,11 +36,28 @@ class TrackAnalyzerStructureRestoreTest {
     private lateinit var executor: ExecutorService
     private lateinit var bridge: TrackStoreBridge
     private lateinit var cache: AudioCache
+    // Process statics behind TrackAnalyzer's `stopped` gate. Another class in this JVM may have
+    // left them set; save/clear/restore them so this class measures the worker, not suite order.
+    // (`leaveParty()` needs Android prefs/IO, so the party state is swapped via its backing flow.)
+    private val listenTogetherState = ListenTogether::class.java.getDeclaredField("_state")
+        .apply { isAccessible = true }.get(ListenTogether) as kotlinx.coroutines.flow.MutableStateFlow<ListenTogether.State>
+    private var savedKaraoke = false
+    private var savedPartyState: ListenTogether.State = ListenTogether.State()
+    private var entryKaraoke = false
+    private var entryInParty = false
+    private var entryModelsReady = false
 
     @Before fun setUp() {
+        entryKaraoke = AppSettings.karaokeEnabled.value
+        entryInParty = ListenTogether.state.value.inParty
+        savedKaraoke = entryKaraoke
+        AppSettings.karaokeEnabled.value = false
+        savedPartyState = listenTogetherState.value
+        listenTogetherState.value = ListenTogether.State()
         directory = Files.createTempDirectory("structure-restore").toFile()
         mockkObject(AutomixModels)
         every { AutomixModels.isReady() } returns true
+        entryModelsReady = AutomixModels.isReady()
         val context = mockk<Context>(relaxed = true)
         every { context.filesDir } returns directory
         every { context.cacheDir } returns directory
@@ -78,6 +97,8 @@ class TrackAnalyzerStructureRestoreTest {
             drain()
             analyzer.release()
         }
+        AppSettings.karaokeEnabled.value = savedKaraoke
+        listenTogetherState.value = savedPartyState
         unmockkAll()
         directory.deleteRecursively()
     }
@@ -86,7 +107,10 @@ class TrackAnalyzerStructureRestoreTest {
         val head = row(AnalysisLevel.HEAD_TAIL)
         results[id] = TrackAnalysisV3Mapper.fromV3(head)
         PhraseMaps.put(id, requireNotNull(TrackAnalysisV3Mapper.toPhraseMap(head)))
-        assertTrue(withTimeout(5_000) { analyzer.ensureFullAnalysis(id) })
+        assertTrue(
+            "ensureFullAnalysis refused (entry karaoke=$entryKaraoke inParty=$entryInParty modelsReady=$entryModelsReady)",
+            withTimeout(5_000) { analyzer.ensureFullAnalysis(id) }
+        )
         drain()
         assertFullPromotion()
     }

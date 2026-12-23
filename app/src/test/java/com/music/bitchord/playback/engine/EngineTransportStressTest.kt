@@ -100,6 +100,35 @@ class EngineTransportStressTest {
         assertTrue("nothing was ever mixed", mixes > 0 && fades > 0)
     }
 
+    /**
+     * The terminal window is the same 60 ticks, counted on the real clock while buffering: a decode held
+     * 400 ms real (far longer than the ~64 ms those ticks used to take while buffering) still lands READY
+     * and playing inside it. Without [paceWhileBuffering] this ends still buffering.
+     */
+    @Test fun aSlowDecodeLandingInsideTheTerminalWindowIsNotStuckBuffering() {
+        val listener = Listener(1)
+        val (state, playing, readyAtTick) = try {
+            listener.heldDecodeTerminal(400, release = true)
+        } finally { listener.close() }
+        assertTrue(
+            "state=$state playing=$playing readyAtTick=$readyAtTick failures=${listener.failures}",
+            state == Player.STATE_READY && playing && readyAtTick in 1..60 && listener.failures.isEmpty()
+        )
+    }
+
+    /** The same window still reports a decode that never lands as stuck buffering. */
+    @Test fun aDecodeThatNeverLandsIsStillStuckBuffering() {
+        val listener = Listener(1)
+        val (state, _, readyAtTick) = try {
+            listener.heldDecodeTerminal(0, release = false)
+        } finally { listener.close() }
+        assertTrue(
+            "state=$state readyAtTick=$readyAtTick failures=${listener.failures}",
+            state == Player.STATE_BUFFERING && readyAtTick == -1 &&
+                listener.failures.any { it.contains("stuck buffering") }
+        )
+    }
+
     /** The planner never blends an album played in order, and neither may the safety-net fade. */
     @Test fun anAlbumPlayedInOrderJoinsWithoutAnyFade() {
         val listener = Listener(1, albumOrder = true)
@@ -199,6 +228,8 @@ class EngineTransportStressTest {
         private var blendMs = 0
         /** Real ms the next decodes take on top; 0 is a finished tape. */
         @Volatile private var decodeMs = 0L
+        /** While held, decodes wait here instead of returning their tape. */
+        @Volatile private var decodeGate: java.util.concurrent.CountDownLatch? = null
 
         init {
             Speaker.reset()
@@ -218,6 +249,7 @@ class EngineTransportStressTest {
             every { analyzer.stemsEnabled() } returns false
             mockkConstructor(TapeStore::class)
             every { anyConstructed<TapeStore>().get(any(), any(), any(), any(), any(), any(), any(), any()) } answers {
+                decodeGate?.await()
                 if (random(6) == 0) Thread.sleep(2)  // a decode is not always instant
                 if (decodeMs > 0) Thread.sleep(decodeMs)
                 songs.getValue(firstArg()).tape
@@ -482,6 +514,44 @@ class EngineTransportStressTest {
                 fail("song0 was sought back to 0:00 and ${player.currentMediaItem?.mediaId} was shown")
         }
 
+        /** Terminal ticks only: the same count as [listen], paced on the real clock while buffering. */
+        private fun listenTerminal(n: Int) {
+            repeat(n) { player.paceWhileBuffering(TICK_MS); tick() }
+        }
+
+        /**
+         * Starts playback, holds every decode on a latch (released after [holdMs] real ms, or never when
+         * [release] is false), skips to the next song, then runs the terminal 60 ticks exactly as [run]
+         * ends. Returns (playbackState, isPlaying, tick at which READY was first observed, -1 if never).
+         * The latch is always released here so no decode thread is left held.
+         */
+        fun heldDecodeTerminal(holdMs: Long, release: Boolean): Triple<Int, Boolean, Int> {
+            op("start") { player.setMediaItems(List(4) { item() }); player.prepare(); player.play() }
+            listen(30)
+            val gate = java.util.concurrent.CountDownLatch(1)
+            decodeGate = gate
+            if (release) {
+                Thread {
+                    try { Thread.sleep(holdMs) } catch (_: InterruptedException) {}
+                    gate.countDown()
+                }.apply { isDaemon = true }.start()
+            }
+            try {
+                op("next") { player.seekToNextMediaItem() }
+                var readyAtTick = -1
+                repeat(60) {
+                    player.paceWhileBuffering(TICK_MS)
+                    tick()
+                    if (readyAtTick < 0 && player.playbackState == Player.STATE_READY) readyAtTick = it + 1
+                }
+                if (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING) fail("stuck buffering")
+                return Triple(player.playbackState, player.isPlaying, readyAtTick)
+            } finally {
+                gate.countDown()
+                decodeGate = null
+            }
+        }
+
         fun sleepDuringMix() {
             playIntoTakeover(lead = 8_500)
             var guard = 0
@@ -543,7 +613,7 @@ class EngineTransportStressTest {
                 } else if (!player.playWhenReady) op("resume") { player.play() }
             }
             if (stopAfter) { stopAfter = false; op("sleepOff") { player.onStopAfterTrackChanged(false) } }
-            if (player.playbackState != Player.STATE_ENDED) listen(60)
+            if (player.playbackState != Player.STATE_ENDED) listenTerminal(60)
             if (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING) fail("stuck buffering")
         }
 

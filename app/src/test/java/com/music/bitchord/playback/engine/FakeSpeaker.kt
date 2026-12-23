@@ -5,6 +5,7 @@ import android.media.AudioRouting
 import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
+import androidx.media3.common.Player
 import com.music.bitchord.playback.djmix.PrepState
 import java.nio.ByteBuffer
 import java.util.concurrent.locks.LockSupport
@@ -128,6 +129,22 @@ internal fun EnginePlayer.paceWhileLoadingNext(tickMs: Long, stopAfter: Boolean)
     val until = System.nanoTime() + tickMs * 1_000_000L
     while (!stopAfter && isPlaying && nextMediaItemIndex >= 0 && prepState() == PrepState.ANALYZING &&
         System.nanoTime() < until) {
+        Thread.sleep(0, 200_000)
+        looper.idle()
+    }
+}
+
+/**
+ * Called before each tick of a terminal window (the fixed tick budget after the last operation).
+ * Same tick count as before, but counted on the real clock while buffering: a tick taken while a
+ * load is still in flight stands for [tickMs] of real time, so the budget cannot expire (in a few
+ * real ms) while a decode that is merely slow is still legitimately running. A load that never
+ * lands still ends buffering when the budget runs out.
+ */
+internal fun EnginePlayer.paceWhileBuffering(tickMs: Long) {
+    val looper = shadowOf(Looper.getMainLooper())
+    val until = System.nanoTime() + tickMs * 1_000_000L
+    while (playWhenReady && playbackState == Player.STATE_BUFFERING && System.nanoTime() < until) {
         Thread.sleep(0, 200_000)
         looper.idle()
     }
