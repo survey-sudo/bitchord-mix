@@ -4,8 +4,11 @@ import android.media.AudioDeviceInfo
 import android.media.AudioRouting
 import android.media.AudioTrack
 import android.os.Handler
+import android.os.Looper
+import com.music.bitchord.playback.djmix.PrepState
 import java.nio.ByteBuffer
 import java.util.concurrent.locks.LockSupport
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 
@@ -111,6 +114,22 @@ internal class FakeSpeakerTrack {
 
     companion object {
         @JvmStatic @Implementation fun getMinBufferSize(rate: Int, channels: Int, format: Int): Int = 7_680
+    }
+}
+
+/**
+ * Called before each virtual tick of [tickMs]. The next song loads on real threads, and a tick takes far less real
+ * time than it stands for: left alone, a few real ms of loading become hundreds of ms on the test's clock and the
+ * song's end arrives before a song that was in time. While one is loading, time passes no faster than it really
+ * does. With the sleep timer on ([stopAfter]) the player loads nothing, and nothing is waited for.
+ */
+internal fun EnginePlayer.paceWhileLoadingNext(tickMs: Long, stopAfter: Boolean) {
+    val looper = shadowOf(Looper.getMainLooper())
+    val until = System.nanoTime() + tickMs * 1_000_000L
+    while (!stopAfter && isPlaying && nextMediaItemIndex >= 0 && prepState() == PrepState.ANALYZING &&
+        System.nanoTime() < until) {
+        Thread.sleep(0, 200_000)
+        looper.idle()
     }
 }
 
