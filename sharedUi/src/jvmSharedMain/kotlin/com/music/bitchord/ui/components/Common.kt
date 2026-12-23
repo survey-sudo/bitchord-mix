@@ -109,7 +109,6 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.foundation.border
 import androidx.compose.runtime.MonotonicFrameClock
-import androidx.compose.runtime.monotonicFrameClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
@@ -754,7 +753,7 @@ internal suspend fun awaitNextMotionFrame() = delay(motionPacer.gapMs())
  * own. Its timing is unchanged; it is only drawn less often.
  */
 internal suspend fun <T> onMotionFrames(block: suspend CoroutineScope.() -> T): T =
-    withContext(MotionFrameClock(currentCoroutineContext().monotonicFrameClock, motionPacer), block)
+    withContext(MotionFrameClock(checkNotNull(currentCoroutineContext()[MonotonicFrameClock]), motionPacer), block)
 
 internal class MotionFrameClock(
     private val display: MonotonicFrameClock,
