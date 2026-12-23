@@ -154,6 +154,18 @@ target_link_options(bitchord_exclusive PRIVATE
 set_property(TARGET bitchord_exclusive APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/bitperfect/exports.map")
 
+# QA-only RT probe (qa flavor only, BITCHORD_RT_PROBE=ON from app/build.gradle.kts):
+# compiled into this existing library following the memory_trim_jni precedent
+# above (no new .so, so the seven-libbitchord_*.so audit count is unchanged).
+# Prod/dev builds never compile qa/rt_probe_jni.cpp, so no probe symbol,
+# class, or RT_PROBE_* action can reach them; tools/devctl/check_release.py
+# and tools/qa/check_qa_capture_apk.py prove that at the artifact level.
+option(BITCHORD_RT_PROBE "Compile the QA-only RT probe JNI into bitchord_exclusive" OFF)
+if(BITCHORD_RT_PROBE)
+    target_sources(bitchord_exclusive PRIVATE qa/rt_probe_jni.cpp)
+    target_compile_definitions(bitchord_exclusive PRIVATE BITCHORD_RT_PROBE=1)
+endif()
+
 # Direct USB output: a userspace USB Audio Class driver on libusb, so a DAC
 # can be streamed to without Android's mixer on any Android version. libusb
 # (LGPL-2.1) is built from its pinned release using the source list and

@@ -123,6 +123,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
             ACTION_LIST_LIBRARY -> listLibrary(context)
             ACTION_HEART_FREEZE -> heartFreeze(context, intent, freeze = true)
             ACTION_HEART_RESTORE -> heartFreeze(context, intent, freeze = false)
+            ACTION_RT_PROBE_START -> RtProbeQa.start(context, intent)
+            ACTION_RT_PROBE_STOP -> RtProbeQa.stop(context, intent)
             else -> throw IllegalArgumentException("unknown QA action: $action")
         }
 
@@ -656,6 +658,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
         const val ACTION_LIST_LIBRARY = "com.music.bitchord.qa.LIST_LIBRARY"
         const val ACTION_HEART_FREEZE = "com.music.bitchord.qa.HEART_FREEZE"
         const val ACTION_HEART_RESTORE = "com.music.bitchord.qa.HEART_RESTORE"
+        const val ACTION_RT_PROBE_START = "com.music.bitchord.qa.RT_PROBE_START"
+        const val ACTION_RT_PROBE_STOP = "com.music.bitchord.qa.RT_PROBE_STOP"
 
         const val EXTRA_CONFIRM = "confirm"
         const val CONFIRM_ARM = "ARM"
@@ -663,6 +667,9 @@ class QaCaptureReceiver : BroadcastReceiver() {
         const val CONFIRM_PAIR_GENERIC = "PAIR"
         const val CONFIRM_HEART_FREEZE = "HEART_FREEZE"
         const val CONFIRM_HEART_RESTORE = "HEART_RESTORE"
+        const val CONFIRM_RT_PROBE_START = "RT_PROBE_START"
+        const val CONFIRM_RT_PROBE_STOP = "RT_PROBE_STOP"
+        const val EXTRA_LEG = "leg"
         const val EXTRA_DURATION_SEC = "duration_sec"
         const val EXTRA_OUT_ID = "outId"
         const val EXTRA_IN_ID = "inId"
