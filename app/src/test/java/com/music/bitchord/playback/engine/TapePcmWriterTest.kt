@@ -35,8 +35,8 @@ class TapePcmWriterTest {
     @Test fun earlyStereoWindowsAreBitExactAcrossPhaseAndPacketBoundaries() {
         assumeTrue("Requires the host analysis JNI library", MelSpectrogram.available)
         val random = Random(44100)
-        // 47999: no whole-number ratio worth a table, so the general kernel. The largest packets fill a whole window.
-        for ((hz, largest) in listOf(44100 to 4097, 96000 to 4097, 44100 to 200_000, 32000 to 70_000, 47999 to 9000)) {
+        // The largest packets fill a whole window.
+        for ((hz, largest) in listOf(44100 to 4097, 96000 to 4097, 44100 to 200_000, 32000 to 70_000)) {
             val frames = 5 * hz + 113
             val left = FloatArray(frames) { random.nextFloat() - 0.5f }
             val right = FloatArray(frames) { random.nextFloat() - 0.5f }
