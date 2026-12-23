@@ -49,6 +49,8 @@ internal object NativeEngine {
      * preRenderFallbackBlocks and preRenderWaitEvents. No callback histogram is reset.
      */
     external fun callbackStats(handle: Long, out: LongArray)
+    /** QA flavor only: slow render block evidence, layout in render_probe.h. 0 when compiled out (prod). */
+    external fun renderProbe(handle: Long, out: LongArray): Int
     external fun poll(handle: Long, data: LongArray): String?
     /**
      * The mix the native engine holds right now, into [data] (9 values): state (0 none, 1 armed,

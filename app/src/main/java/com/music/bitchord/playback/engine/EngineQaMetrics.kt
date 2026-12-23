@@ -120,6 +120,36 @@ internal object EngineQaMetrics {
             "preSinkTruePeakDbtp" to preSinkTruePeakDbtp,
             "routeType" to routeType,
             "routeCeilingDbtp" to routeCeilingDbtp,
+        ) + (out?.let { output ->
+            val values = LongArray(RENDER_PROBE_VALUES)
+            renderProbeFields(values, output.fillRenderProbe(values))
+        } ?: emptyMap())
+    }
+
+    /** Native RenderProbe::kExport: a 6-value header, then up to 16 slow blocks of 15 values. */
+    private const val RENDER_PROBE_VALUES = 6 + 16 * 15
+    private val RENDER_PROBE_COLUMNS = listOf(
+        "wallNs", "cpuNs", "engineFrame", "block", "bootNs", "minorFaults", "majorFaults", "voluntary",
+        "involuntary", "cpuBefore", "cpuAfter", "nice", "mixState", "directFrames", "preRenderWaits",
+    )
+
+    /** [renderSlowest] lists the slowest blocks first, `name=value` pairs joined by commas, blocks by `;`. */
+    internal fun renderProbeFields(values: LongArray, count: Int): Map<String, Any?> {
+        if (count < 6) return emptyMap()
+        fun known(value: Long): Long? = value.takeIf { it != Long.MIN_VALUE }
+        val width = RENDER_PROBE_COLUMNS.size
+        val slowest = (0 until values[5].toInt())
+            .map { entry -> values.copyOfRange(6 + entry * width, 6 + (entry + 1) * width) }
+            .sortedByDescending { it[0] }
+        return mapOf(
+            "renderProbeBlocks" to values[0],
+            "renderBlocksOver1500us" to values[1],
+            "renderBlocksOver3000us" to values[2],
+            "renderNiceGranted" to known(values[3]),
+            "renderSchedPolicy" to known(values[4]),
+            "renderSlowest" to slowest.joinToString(";") { row ->
+                RENDER_PROBE_COLUMNS.indices.joinToString(",") { "${RENDER_PROBE_COLUMNS[it]}=${row[it]}" }
+            },
         )
     }
 

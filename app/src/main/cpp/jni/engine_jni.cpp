@@ -192,6 +192,7 @@ JNIEXPORT void JNICALL ENGINE(stop)(JNIEnv*, jobject, jlong h) {
 JNIEXPORT void JNICALL ENGINE(run)(JNIEnv*, jobject, jlong h) {
   using namespace std::chrono;
   auto& s = stream(h);
+  s.probe.threadStarted();
   while (!s.stop.load()) {
     const auto start = steady_clock::now();
     const int64_t lead = s.ready.load(std::memory_order_acquire) - s.played.load(std::memory_order_acquire);
@@ -251,6 +252,17 @@ JNIEXPORT void JNICALL ENGINE(callbackStats)(JNIEnv* env, jobject, jlong h, jlon
   };
   // Legacy callers passing len < 14 (including 11..13) receive the unchanged 10-value contract.
   env->SetLongArrayRegion(out, 0, len >= 14 ? 14 : 10, data);
+}
+// QA flavor only: the slowest render blocks with CPU time, faults, switches and granted priority (layout in
+// render_probe.h). Returns the number of values written; 0 when the probe is compiled out or [out] is short.
+JNIEXPORT jint JNICALL ENGINE(renderProbe)(JNIEnv* env, jobject, jlong h, jlongArray out) {
+  if (h == 0 || !out || env->GetArrayLength(out) < RenderProbe::kExport) return 0;
+  int64_t values[RenderProbe::kExport] = {};
+  const int n = stream(h).probe.snapshot(values);
+  jlong copy[RenderProbe::kExport];
+  for (int i = 0; i < n; ++i) copy[i] = values[i];
+  if (n > 0) env->SetLongArrayRegion(out, 0, n, copy);
+  return n;
 }
 // Milliseconds of audio the producer had in hand ahead of the device at its tightest block since the
 // last call, or -1 when no block was produced. Reading it resets it.

@@ -1,5 +1,6 @@
 #pragma once
 #include "loopmix/continuous_engine.h"
+#include "loopmix/render_probe.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -37,6 +38,7 @@ class OutputRing {
   std::array<std::atomic<uint32_t>, kCallbackHistBuckets> callbackHist_{};
   std::atomic<uint64_t> callbackCount_{0};
   std::atomic<uint64_t> callbackMaxNs_{0};
+  [[no_unique_address]] RenderProbe probe;  // empty outside qa builds
 
   void recordCallbackNs(uint64_t ns) {
     const uint64_t us = ns / 1000;
@@ -79,6 +81,7 @@ class OutputRing {
   bool produce() {
     const auto first = ready.load(std::memory_order_relaxed);
     if (first + kBlock > played.load(std::memory_order_acquire) + kFrames) return false;
+    probe.begin(engine);
     const auto callbackStarted = std::chrono::steady_clock::now();
     const auto slot = first % kFrames;
     auto* dst = pcm_.data() + 2 * slot;
@@ -98,6 +101,7 @@ class OutputRing {
     const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - callbackStarted).count();
     if (elapsedNs > 0) recordCallbackNs(uint64_t(elapsedNs));
+    probe.end(engine, elapsedNs);
     return true;
   }
 

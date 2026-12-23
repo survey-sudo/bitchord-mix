@@ -94,6 +94,11 @@ target_include_directories(bitchord_loopmix PRIVATE
 )
 target_compile_options(bitchord_loopmix PRIVATE -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra -fvisibility=hidden)
 target_compile_definitions(bitchord_loopmix PRIVATE SIGNALSMITH_USE_PFFFT)
+# QA flavor only (app/build.gradle.kts): slow render block evidence, see native/loopmix/render_probe.h.
+option(BITCHORD_RENDER_PROBE "Record why render blocks are slow" OFF)
+if(BITCHORD_RENDER_PROBE)
+    target_compile_definitions(bitchord_loopmix PRIVATE BITCHORD_RENDER_PROBE=1)
+endif()
 target_link_libraries(bitchord_loopmix PRIVATE bitchord_pffft)
 target_link_options(bitchord_loopmix PRIVATE "-Wl,-z,max-page-size=16384")
 

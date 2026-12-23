@@ -203,6 +203,7 @@ android {
             versionCode = 170
             versionNameSuffix = "-qa"
             resValue("string", "app_name", "BitChord QA Capture")
+            externalNativeBuild { cmake { arguments("-DBITCHORD_RENDER_PROBE=ON") } }
         }
     }
 
