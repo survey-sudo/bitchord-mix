@@ -42,6 +42,7 @@ import com.music.bitchord.playback.djmix.StemWindowPlanner
 import com.music.bitchord.playback.djmix.automixExecutionProvider
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
 import com.music.bitchord.playback.smart.automixDspAssistFor
+import com.music.bitchord.playback.smart.StemPrepOutcome
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
@@ -216,7 +217,12 @@ internal class EnginePlayer(
         presented = null
         presentedHeardFrame = null
         shownScriptMs = -1L
-        return maxOf(nextGeneration?.invoke() ?: 0L, generation + 1).also { generation = it }
+        val next = maxOf(nextGeneration?.invoke() ?: 0L, generation + 1)
+        generation = next
+        // Wave 6: every generation move (seek/stop/replan/new pair) expires any
+        // commit→handover hold from an older generation in the schedule gate.
+        analyzer.onStemGeneration(next)
+        return next
     }
     @Volatile private var output: EngineOutput? = null
     private var active: Tape? = null
@@ -1423,6 +1429,9 @@ internal class EnginePlayer(
         frozen: PreparedPair?, a: Tape, b: Tape, out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
         val gen = dry.generation
         fun missed(reason: String, detail: String = "") {
+            // Wave 6: a miss closes THIS attempt (pair+generation) in the schedule
+            // gate. A stale miss can never close a newer attempt for the same pair.
+            analyzer.onStemAttemptClosed(a.id, b.id, gen)
             if (generation == gen) log("STEM_UPGRADE_MISSED",
                 "reason=$reason $detail recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs}")
         }
@@ -1445,18 +1454,37 @@ internal class EnginePlayer(
             missed(expiryReason() ?: "expired", "posMs=${out.source / 48} cutoffMs=$cutoff")
             return
         }
+        // Wave 6: issuing the target supersedes generic prefetch for this pair in
+        // the schedule gate (its tiles no longer serve any purpose the exact
+        // windows do not), and arms the pair's cutoff for measured estimates.
+        // The token keys every later gate decision to THIS attempt.
+        val stemToken = analyzer.onStemTargetIssued(a.id, b.id, gen)
         log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs} samePlan=${hint.samePlan} " +
-            "decks=${hint.requiredStemDecks.joinToString(",")}")
+            "decks=${hint.requiredStemDecks.joinToString(",")} purpose=target cutoffMs=$cutoff")
         scope.launch {
             try {
+                var scheduleRefused = false
                 val targeted = withContext(Dispatchers.Default) {
                     val (outgoing, incoming) = if (frozen != null) {
                         if (frozen.outPcmVersion != a.asset || frozen.inPcmVersion != b.asset ||
                             frozen.outRegion?.assetVersion != a.asset || frozen.inRegion?.assetVersion != b.asset) return@withContext false
                         StemWindowPlanner.frozenStemWindows(frozen) ?: return@withContext false
                     } else hint.estimatedWindows(a.seconds, b.seconds)
-                    analyzer.prepareEngineStems(a, b, outgoing, incoming) { !expired() }
+                    val prepOutcome = analyzer.prepareEngineStems(
+                        a, b, outgoing, incoming, { !expired() },
+                        cutoffMs = cutoff, token = stemToken, frozenPlan = frozen != null,
+                    )
+                    if (prepOutcome == StemPrepOutcome.SCHEDULE_REFUSED) {
+                        scheduleRefused = true
+                    }
                     true
+                }
+                if (scheduleRefused) {
+                    // The gate refused/stopped the windows (purpose gone or measured
+                    // estimate cannot beat the cutoff): the replan below could only
+                    // miss without its stems, so skip it and report the true reason.
+                    missed("schedule_refused", "posMs=${out.source / 48} cutoffMs=$cutoff")
+                    return@launch
                 }
                 if (!targeted) {
                     missed("targeted_windows_unavailable", "samePlan=${hint.samePlan}")
@@ -1476,6 +1504,9 @@ internal class EnginePlayer(
                     missed("request_changed", "livePos=${live.positionSec} reqPos=${request.positionSec}")
                     return@launch
                 }
+                // Wave 6: measure stems-ready → pair-built (the replan/build the
+                // schedule gate counts against the cutoff on later attempts).
+                val replanBeganMs = android.os.SystemClock.elapsedRealtime()
                 withContext(Dispatchers.Default) {
                     var built: PreparedPair? = null
                     val session = if (frozen != null) prep.engineStemSession(frozen, ::expired) { built = it }
@@ -1490,6 +1521,10 @@ internal class EnginePlayer(
                             missed(expiryReason() ?: "no_built_pair", "posMs=${out.source / 48} cutoffMs=$cutoff")
                             return@withContext
                         }
+                        analyzer.recordStemReplanMs(
+                            android.os.SystemClock.elapsedRealtime() - replanBeganMs,
+                            frozenPlan = frozen != null,
+                        )
                         val plan = pair.transitionPlanV1 ?: run {
                             missed(expiryReason() ?: "no_transition_plan", "posMs=${out.source / 48} cutoffMs=$cutoff")
                             return@withContext
@@ -1553,6 +1588,9 @@ internal class EnginePlayer(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // Close this attempt in the schedule gate even on the exception path,
+                // or same-pair prefetch stays superseded until commit/new generation.
+                analyzer.onStemAttemptClosed(a.id, b.id, gen)
                 if (generation == gen) log("STEM_UPGRADE_MISSED", e.javaClass.simpleName)
             }
         }
@@ -1573,10 +1611,21 @@ internal class EnginePlayer(
                     seekAssets = null
                     controller.enginePreparer()?.retainEngineMix(pair)
                     log("ANALYSIS_REPLAN_ARMED", "plan=${anchor?.planId} technique=${anchor?.choreography?.technique}")
+                    // H3: the anchor this stem target was computed for is replaced;
+                    // close the attempt so separation stops instead of running to
+                    // a pointless anchor_changed miss.
+                    active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
+                } else {
+                    // SWAP_REFUSED for the replan script: the old target's plan is
+                    // being replaced by the follow-up plan() — close it too.
+                    active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
                 }
             }
             pendingStemMix?.takeIf { it.transitionPlanV1?.planId == info.substringBefore('|') }?.let { pair ->
                 pendingStemMix = null
+                if (name == "SWAP_REFUSED") {
+                    active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
+                }
                 if (name == "SCRIPT_ARMED") {
                     anchor = pair.transitionPlanV1
                     dryVariant = false
@@ -1609,7 +1658,16 @@ internal class EnginePlayer(
                 attempt = MixMachine.engineStep(true, null, attempt)
                 plan()
             }
-            "SCRIPT_COMMITTED" -> if (v[2] == generation) { committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null }
+            "SCRIPT_COMMITTED" -> if (v[2] == generation) {
+                committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null
+                // Wave 6 schedule gate: this attempt's stem purpose ends at commit,
+                // and later-pair prefetch stays off the cores until handover —
+                // tied to this generation, so any newer generation expires it.
+                active?.let { a -> incoming?.let { b -> analyzer.onStemCommit(a.id, b.id, v[2]) } }
+            }
+            "SCRIPT_STARTED" -> if (v[2] == generation) {
+                active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
+            }
             "FALLBACK_ARMED" -> if (v[2] == generation) crossfadeArmedGeneration = v[2]
             "FALLBACK_STARTED" -> if (v[2] == generation) { fading = true; attempt = EngineStep.CROSSFADE }
             "FALLBACK_REFUSED" -> if (v[2] == generation) {
@@ -1631,6 +1689,14 @@ internal class EnginePlayer(
                 boundaryIn = heardIn
                 boundaryTimeline = timeline
                 boundaryWasFallbackFade = name == "GAPLESS_BOUNDARY" && info.endsWith("|fallback_fade")
+                // Wave 6 schedule gate: the commit→handover interval ends here;
+                // prefetch for the next pair may resume. The handed-over attempt
+                // closes (roles swap in cross(), after this event is recorded).
+                // Generation-guarded like the commit/start calls: a stale boundary
+                // must never close or revive the current attempt.
+                if (v[2] == generation) {
+                    active?.let { a -> incoming?.let { b -> analyzer.onStemHandover(a.id, b.id, v[2]) } }
+                }
             }
         }
     }
@@ -1984,6 +2050,10 @@ internal class EnginePlayer(
                 if (incoming != null && !stopAfterTrack()) plan()
             } else {
                 log("USER_SEEK", "source=$frame keptArmed=$keptArmed plan=${anchor?.planId}")
+                // In-place seek with the script kept armed: generation is unchanged,
+                // so revive this attempt in the schedule gate (a prior closure must
+                // not keep the pair closed for prefetch forever).
+                active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptRevived(a.id, b.id, generation) } }
                 invalidateState()
                 // The seek cleared the native safety-net fade; give it back from the new position.
                 active?.let { armFallback(it, out) }

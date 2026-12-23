@@ -1087,7 +1087,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             val cancelled = AtomicBoolean(false)
             val resumed = AtomicBoolean(false)
             val computeDeadlineNs = AtomicLong(Long.MAX_VALUE)
-            val stemToken = DjmixHeavyJobLock.openStemWork()
+            val stemToken = DjmixHeavyJobLock.openStemWork(gen)
             val preLockAbort = {
                 cancelled.get() || stemToken.isCancelled || host.isAborted(gen) ||
                     !host.canUseStems() || !host.awaitPrepThermalBudget(gen) || !freshBudgetOk()
@@ -1130,6 +1130,8 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
                         }.getOrNull()
                     } finally {
                         timeoutJob.getAndSet(null)?.cancel()
+                        // Identity retire: never clears a newer job's active token.
+                        DjmixHeavyJobLock.retireStemToken(stemToken)
                     }
                     resumeOnce(stems.takeUnless { shouldAbort() })
                 }

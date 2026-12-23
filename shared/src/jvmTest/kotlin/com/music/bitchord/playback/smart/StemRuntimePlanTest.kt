@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.smart
 
+import com.music.bitchord.data.settings.AutomixPerformanceMode
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -12,6 +13,13 @@ import kotlin.test.assertTrue
 class StemRuntimePlanTest {
     @Test
     fun legacyTwoThreadRequestUsesTheDeviceCeilingUpToFour() {
+        // Unchanged behavior on this branch: honoring AutomixPerformanceMode
+        // exactly (Balanced 2 would drop stems from an effective 4) is staged
+        // on test/stem-thread-modes pending a phone A/B. The mode's declared
+        // counts themselves stay pinned here.
+        assertEquals(1, AutomixPerformanceMode.EFFICIENT.inferenceThreads)
+        assertEquals(2, AutomixPerformanceMode.BALANCED.inferenceThreads)
+        assertEquals(4, AutomixPerformanceMode.PERFORMANCE.inferenceThreads)
         assertEquals(4, OrtStemEngine.stemWorkerThreads(requested = 2, processors = 8))
         assertEquals(2, OrtStemEngine.stemWorkerThreads(requested = 2, processors = 2))
         assertEquals(3, OrtStemEngine.stemWorkerThreads(requested = 3, processors = 8))
