@@ -360,21 +360,23 @@ void testPlayedPagesLeave() {
         CHECK(behind < 200, "%s: played pages stayed: %lld KiB", when, (long long)behind);
         CHECK(mapped < 12000, "%s: mapped %lld KiB", when, (long long)mapped);
       } else CHECK(mapped > at * 8 / 1024 * 9 / 10, "%s: control run was not resident", when);
-      CHECK(fullyCached(*tape, at - 9 * kRate, std::min(at + 8 * kRate, 100 * kRate)), "%s: near pages went", when);
+      // The read-ahead is 8 s long and moves on every 4.
+      CHECK(fullyCached(*tape, at - 9 * kRate, at + 4 * kRate), "%s: near pages went", when);
     };
-    play(80);
-    check("80 s", 80 * kRate);
+    play(82);  // just after a step: pages up to 71 s are out
+    check("82 s", 82 * kRate);
     const int firstSteps = steps;
-    // A little back, to just before the read-ahead window: read ahead again, though it was released.
-    CHECK(engine.seekActiveDeck(64 * kRate), "seek");
-    CHECK(fullyCached(*tape, 64 * kRate, 80 * kRate), "a short seek back was not read ahead");
+    // A little back, to released pages just before the read-ahead window: they are read ahead again.
+    if (release) CHECK(cachedKb(*tape, 69 * kRate, 71 * kRate) < 200, "nothing to read back at 70 s");
+    CHECK(engine.seekActiveDeck(70 * kRate), "seek");
+    CHECK(fullyCached(*tape, 70 * kRate, 82 * kRate), "a short seek back was not read ahead");
     play(1);
     CHECK(engine.seekActiveDeck(5 * kRate), "seek");
     CHECK(fullyCached(*tape, 5 * kRate, 50 * kRate), "a long seek back was not read ahead");
     play(60);
     if (release) {
       check("replayed", 65 * kRate);
-      CHECK(firstSteps == 12 && largest <= ContinuousEngine::kIdleReleaseFrames * 8, "%d steps, largest %lld",
+      CHECK(firstSteps == 13 && largest <= ContinuousEngine::kIdleReleaseFrames * 8, "%d steps, largest %lld",
             firstSteps, (long long)largest);
     }
     return all;
@@ -382,6 +384,65 @@ void testPlayedPagesLeave() {
   CHECK(run(false) == run(true), "releasing played pages changed the output");
   CHECK(majorFaults == 0, "the render thread read from disk: %lld", (long long)majorFaults);
   ::unlink(path.c_str());
+}
+
+// A seek into a part that has left memory, played at once as the app does, then a mix from there: every sample
+// from the first one after the seek is what an engine that never released anything plays.
+void testReplayReleasedIntoMix() {
+  const auto pathA = writeTape(10, 100), pathB = writeTape(11, 60);
+  int64_t majorFaults = 0;
+  auto run = [&](bool release) {
+    ContinuousEngine engine;
+    engine.setPreRenderEnabled(true);
+    auto a = openTape(pathA);
+    engine.loadActiveDeck(a, 0, 1.f, 1);
+    engine.loadNextDeck(openTape(pathB), 0, 1.f, 2);
+    std::vector<float> all, block(kBlock * 2);
+    bool measure = false;
+    auto play = [&](int seconds) {
+      for (int i = 0; i < seconds * 100; ++i) {
+        rusage from{}, to{};
+        ::getrusage(RUSAGE_THREAD, &from);
+        engine.renderBlock(block.data(), kBlock);
+        ::getrusage(RUSAGE_THREAD, &to);
+        if (measure) majorFaults += to.ru_majflt - from.ru_majflt;
+        all.insert(all.end(), block.begin(), block.end());
+        if (i % 2 == 0) {
+          engine.collectRetired();
+          if (release) engine.releasePlayedTapePages();
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+      }
+    };
+    play(80);
+    const int64_t target = 20 * kRate;
+    const int64_t before = cachedKb(*a, target, target + 40 * kRate);
+    CHECK(release ? before == 0 : before >= 40 * kRate * 8 / 1024, "release=%d: %lld KiB cached before the seek",
+          release, (long long)before);
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(engine.seekActiveDeck(target), "seek");
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("replay, release=%d: %lld KiB cached before the seek, seek call %.2f ms\n", release, (long long)before, ms);
+    measure = release;
+    const size_t first = all.size();
+    play(5);  // 25 s
+    a.reset();
+    CHECK(engine.armScript(makeScript(openTape(pathA), openTape(pathB), 35 * kRate, 20 * kRate, 8 * kRate, 1, 3)), "arm");
+    play(12);
+    CHECK(engine.liveMix().state == LiveMix::RUNNING, "the mix is not running");
+    play(14);
+    CHECK(engine.currentSourceFrame() == 36 * kRate, "handover missed: %lld", (long long)engine.currentSourceFrame());
+    float peak = 0.f;
+    for (int i = 0; i < 2 * kRate; ++i) peak = std::max(peak, std::abs(all[first + size_t(i)]));
+    CHECK(peak > 0.1f, "the replayed part is silent");
+    return all;
+  };
+  const auto plain = run(false), released = run(true);
+  CHECK(plain.size() == released.size() && !std::memcmp(plain.data(), released.data(), plain.size() * 4),
+        "a replay of released audio differs");
+  CHECK(majorFaults == 0, "the render thread read from disk after the seek: %lld", (long long)majorFaults);
+  ::unlink(pathA.c_str());
+  ::unlink(pathB.c_str());
 }
 
 // The JNI's threading: one control thread stops and joins the renderer for a move or seek, and does
@@ -507,6 +568,7 @@ int main(int argc, char** argv) {
   if (wants("identical")) { testBitIdentical(true); testBitIdentical(false); }
   if (wants("playing")) testReleaseWhilePlaying(30);
   if (wants("played")) testPlayedPagesLeave();
+  if (wants("replay")) testReplayReleasedIntoMix();
   if (wants("concurrent")) testConcurrent(argc > 3 ? std::atoi(argv[3]) : 8, 20261223);
 #endif
   std::printf("%s %s (%d failures)\n", failures ? "FAIL" : "PASS", part.c_str(), failures);
