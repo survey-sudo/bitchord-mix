@@ -66,6 +66,12 @@ jobs:
               native/analyzer/vocal_spectrogram.cpp \
               -o /tmp/vocal_spectrogram_test
           /tmp/vocal_spectrogram_test
+          echo "--- resampler range against the frozen original ---"
+          g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native/analyzer \
+              native/analyzer/resampler_range_test.cpp \
+              native/analyzer/resampler.cpp \
+              -o /tmp/resampler_range_test
+          /tmp/resampler_range_test
           echo "--- section features test ---"
           g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native/analyzer \
               native/analyzer/section_features_test.cpp \
