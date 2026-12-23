@@ -1076,6 +1076,28 @@ private class EmblemCache {
     }
 }
 
+/**
+ * Beat-override slot for the LOVE emblem, consulted only by [drawEmblem]'s LOVE
+ * branch. Null in every production build: [LoveHeartBeatSlot.beat] is then the
+ * identity and drawing is exactly as before. A QA-only provider in the app's
+ * qaRelease source set may install itself here for the heart A/B/A gate
+ * (HEART-QA-BUILD.md); no QA state, actions or freeze logic live in this common
+ * source set, and the provider class never ships in prodRelease.
+ */
+interface LoveHeartBeatProvider {
+    fun beat(current: Float): Float
+    fun isRequested(): Boolean
+    fun capturedBeat(): Float?
+}
+
+object LoveHeartBeatSlot {
+    @Volatile var provider: LoveHeartBeatProvider? = null
+
+    fun beat(current: Float): Float = provider?.beat(current) ?: current
+    fun isRequested(): Boolean = provider?.isRequested() ?: false
+    fun capturedBeat(): Float? = provider?.capturedBeat()
+}
+
 private fun DrawScope.drawEmblem(
     mood: TopPickMood,
     f: Frame,
@@ -1174,7 +1196,8 @@ private fun DrawScope.drawEmblem(
                 return exp(-d * d)
             }
             val beat = 1f + 0.07f * (bump(0.15f) + 0.7f * bump(0.38f))
-            scale(beat, beat, f.center) { drawPath(path, color, style = stroke) }
+            val shownBeat = LoveHeartBeatSlot.beat(beat)
+            scale(shownBeat, shownBeat, f.center) { drawPath(path, color, style = stroke) }
         }
         TopPickMood.AFTER_HOURS -> {
             drawPath(cache.outline(size) { crescent(it, f, 0.42f, 0.52f, 0.34f) }, color, style = stroke)

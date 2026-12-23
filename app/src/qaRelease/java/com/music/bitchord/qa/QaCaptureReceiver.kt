@@ -24,6 +24,7 @@ import com.music.bitchord.playback.PlaybackService
 import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.StableSessionPlayer
 import com.music.bitchord.playback.djmix.DevOverrides
+import com.music.bitchord.ui.screens.LoveHeartBeatSlot
 import com.music.bitchord.playback.queueEntryId
 import com.music.bitchord.playback.toMediaItem
 import kotlinx.coroutines.CoroutineScope
@@ -120,6 +121,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
             ACTION_PAIR -> pairOneKiss(context, intent)
             ACTION_PAIR_GENERIC -> pairGeneric(context, intent)
             ACTION_LIST_LIBRARY -> listLibrary(context)
+            ACTION_HEART_FREEZE -> heartFreeze(context, intent, freeze = true)
+            ACTION_HEART_RESTORE -> heartFreeze(context, intent, freeze = false)
             else -> throw IllegalArgumentException("unknown QA action: $action")
         }
 
@@ -424,6 +427,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
             put("heardClockMsRaw", snap?.heardFrame?.let(QaCapturePolicy::framesToMsRaw)?.let(::JsonPrimitive) ?: JsonNull)
             put("captureArmed", JsonPrimitive(synchronized(stateLock) { armed }))
             put("captureDeadlineWallMs", JsonPrimitive(synchronized(stateLock) { deadlineMs }))
+            put("heartFreezeRequested", JsonPrimitive(LoveHeartBeatSlot.isRequested()))
+            put("heartFrozenBeat", LoveHeartBeatSlot.capturedBeat()?.let(::JsonPrimitive) ?: JsonNull)
             for ((key, value) in diagnostics) putAny(key, value)
         }
         synchronized(traceLock) {
@@ -440,6 +445,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
             put("planId", snap?.planId ?: "null")
             put("mediaId", mediaId ?: "null")
             put("captureArmed", synchronized(stateLock) { armed }.toString())
+            put("heartFreezeRequested", LoveHeartBeatSlot.isRequested().toString())
+            put("heartFrozenBeat", LoveHeartBeatSlot.capturedBeat()?.toString() ?: "null")
             // Separately labeled live/controller clocks (see the trace line).
             put("livePresent", (live != null).toString())
             put("livePositionMs", live?.positionMs?.toString() ?: "null")
@@ -562,6 +569,34 @@ class QaCaptureReceiver : BroadcastReceiver() {
         )
     }
 
+    /**
+     * QA-only LOVE-heart freeze/restore for the M6 heart A/B/A gate (HEART-ABA-GATE.md).
+     * Requires an explicit confirm extra like ARM/PAIR. Freeze installs the qaRelease-only
+     * provider and captures on the next LOVE draw at its current scale; restore returns to
+     * the live beat. Nothing else changes: no navigation, no global motion switch, no pause,
+     * no cache flush, same process/PID. LOVE only: this fixture cannot freeze Heartbreak or
+     * any other emblem, and the gate accepts only a visible LOVE card.
+     */
+    private suspend fun heartFreeze(context: Context, intent: Intent, freeze: Boolean): Map<String, String> {
+        val actionName = if (freeze) ACTION_HEART_FREEZE else ACTION_HEART_RESTORE
+        val confirm = if (freeze) CONFIRM_HEART_FREEZE else CONFIRM_HEART_RESTORE
+        require(intent.getStringExtra(EXTRA_CONFIRM) == confirm) {
+            "refused: $actionName needs confirm=$confirm extra"
+        }
+        if (freeze) {
+            LoveHeartBeatSlot.provider = LoveHeartFreezeQa
+            LoveHeartFreezeQa.freeze()
+        } else {
+            LoveHeartFreezeQa.restore()
+        }
+        return mapOf(
+            "heartFreezeRequested" to LoveHeartFreezeQa.isRequested().toString(),
+            "heartFrozenBeat" to (LoveHeartFreezeQa.capturedBeat()?.toString() ?: "null"),
+            "elapsedRealtimeNs" to SystemClock.elapsedRealtimeNanos().toString(),
+            "pid" to Process.myPid().toString(),
+        )
+    }
+
     /** Read-only library index for host-side manifest -> device mediaId mapping. */
     private suspend fun listLibrary(context: Context): Map<String, String> {
         val library = library(context)
@@ -619,11 +654,15 @@ class QaCaptureReceiver : BroadcastReceiver() {
         const val ACTION_PAIR = "com.music.bitchord.qa.PAIR_ONKISS"
         const val ACTION_PAIR_GENERIC = "com.music.bitchord.qa.PAIR"
         const val ACTION_LIST_LIBRARY = "com.music.bitchord.qa.LIST_LIBRARY"
+        const val ACTION_HEART_FREEZE = "com.music.bitchord.qa.HEART_FREEZE"
+        const val ACTION_HEART_RESTORE = "com.music.bitchord.qa.HEART_RESTORE"
 
         const val EXTRA_CONFIRM = "confirm"
         const val CONFIRM_ARM = "ARM"
         const val CONFIRM_PAIR = "PAIR_ONKISS"
         const val CONFIRM_PAIR_GENERIC = "PAIR"
+        const val CONFIRM_HEART_FREEZE = "HEART_FREEZE"
+        const val CONFIRM_HEART_RESTORE = "HEART_RESTORE"
         const val EXTRA_DURATION_SEC = "duration_sec"
         const val EXTRA_OUT_ID = "outId"
         const val EXTRA_IN_ID = "inId"
