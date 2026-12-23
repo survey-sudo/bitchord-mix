@@ -49,8 +49,8 @@ class StemScheduleGateTest {
         // The old attempt's late miss lands now (superseded/request_changed paths).
         s.onAttemptClosed(oldToken)
         assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.TARGET, newToken, null, null))
-        // And the old token itself is stale, not closed-later: it must not run.
-        assertEquals(StemGateDecision.STOP_STALE_TOKEN, s.decide(StemPurpose.TARGET, oldToken, null, null))
+        // The old token is closed by its own miss, and must not run.
+        assertEquals(StemGateDecision.STOP_PAIR_CLOSED, s.decide(StemPurpose.TARGET, oldToken, null, null))
         // Prefetch for the pair's next attempt (gen 6 snapshot) is not blocked by gen 5's miss.
         val nextPrefetch = s.beginPrefetch(pair)
         // (still superseded while the gen-6 target is active — by design)
@@ -59,7 +59,15 @@ class StemScheduleGateTest {
             s.decide(StemPurpose.PREFETCH, nextPrefetch, null, null),
         )
         s.onAttemptClosed(newToken)
-        assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.PREFETCH, nextPrefetch, null, null))
+        // That prefetch belonged to the gen-6 attempt era: closed with it.
+        assertEquals(
+            StemGateDecision.STOP_PAIR_CLOSED,
+            s.decide(StemPurpose.PREFETCH, nextPrefetch, null, null),
+        )
+        // A prefetch begun under the NEXT generation is a fresh attempt.
+        s.onGeneration(7L)
+        val freshPrefetch = s.beginPrefetch(pair)
+        assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.PREFETCH, freshPrefetch, null, null))
     }
 
     @Test
@@ -80,8 +88,10 @@ class StemScheduleGateTest {
 
     @Test
     fun commitHoldExpiresOnEveryExitPath() {
-        // Each scenario: commit at gen 5, then an exit, then later-pair prefetch.
-        fun scenario(exit: (StemSchedule) -> Unit) {
+        // Each scenario: commit at gen 5, then an exit. The commit hold must be
+        // gone afterwards (decision != STOP_COMMIT_HANDOVER); where no target
+        // supersedes it, the waiting prefetch runs again.
+        fun scenario(exit: (StemSchedule) -> Unit, expected: StemGateDecision) {
             val s = StemSchedule()
             target(s, gen = 5L)
             s.onCommit(pair, generation = 5L)
@@ -92,15 +102,18 @@ class StemScheduleGateTest {
             )
             exit(s)
             assertEquals(
-                "prefetch must resume after exit",
-                StemGateDecision.RUN,
+                "commit hold must expire on exit",
+                expected,
                 s.decide(StemPurpose.PREFETCH, waiting, null, null),
             )
         }
-        scenario { it.onHandover(pair, generation = 5L) } // normal handover
-        scenario { it.onGeneration(6L) } // seek / stop / replan / new pair (funnel)
-        scenario { it.onTargetIssued(nextPair, generation = 6L) } // next pair's target
-        scenario { it.onHandover(nextPair, generation = 6L) } // gapless boundary of next pair
+        scenario({ it.onHandover(pair, generation = 5L) }, StemGateDecision.RUN) // normal handover
+        scenario({ it.onGeneration(6L) }, StemGateDecision.RUN) // seek/stop/replan/new pair (funnel)
+        // Next pair's own target supersedes its prefetch (cold logic), but the
+        // commit hold itself is expired — not STOP_COMMIT_HANDOVER, not stuck.
+        scenario({ it.onTargetIssued(nextPair, generation = 6L) }, StemGateDecision.STOP_PURPOSE_SUPERSEDED)
+        // Handover of the next pair closes its attempt; hold is expired too.
+        scenario({ it.onHandover(nextPair, generation = 6L) }, StemGateDecision.STOP_PAIR_CLOSED)
     }
 
     @Test

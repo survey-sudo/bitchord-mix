@@ -240,8 +240,13 @@ internal class StemSchedule {
             }
             return StemGateDecision.RUN
         }
-        // PREFETCH
-        if (attempt in closedAttempts) return StemGateDecision.STOP_PAIR_CLOSED
+        // PREFETCH: closed when an attempt for this pair at or after this
+        // token's generation closed (a prefetch begun before that generation
+        // was known still belongs to the closed era; one begun under a newer
+        // generation is a fresh attempt and is not blocked by older closures).
+        if (closedAttempts.any { (closedPair, closedGen) -> closedPair == token.pair && closedGen >= token.generation }) {
+            return StemGateDecision.STOP_PAIR_CLOSED
+        }
         val committed = commitGeneration
         if (committed != null && token.generation >= committed) return StemGateDecision.STOP_COMMIT_HANDOVER
         val target = activeTarget
