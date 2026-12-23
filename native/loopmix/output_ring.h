@@ -19,6 +19,7 @@ namespace bitchord::loopmix {
 class OutputRing {
  public:
   static constexpr int kFrames = 24000, kBlock = 480, kSkip = 2880, kSeek = 1440;
+  static constexpr int kMinFadeIn = 480;  // shortest ramp the new audio gets after a seek or skip
   static_assert(kFrames % kBlock == 0, "the ring holds whole render blocks");
   static_assert(ContinuousEngine::kStoppedPrimeFrames >= kFrames, "a move primes the whole refill");
   // Lock-free callback-duration histogram (QA/G4 surface): 5 us buckets over 0..4000 us, last bucket
@@ -164,11 +165,19 @@ class OutputRing {
   // renderer has produced anything has nothing new to keep: what the listener last heard is still the
   // tail the first move kept, and dropping it cut the sound dead.
   void keepTail(int64_t head, int wanted) {
-    const int ahead = int(std::min<int64_t>(wanted, ready.load() - head));
+    const int ahead = int(std::clamp<int64_t>(ready.load() - head, 0, wanted));
     if (ahead < 2 && fadePos_ == 0 && fadeFrames_ > 0) return;
-    fadeFrames_ = ahead < 2 ? 0 : ahead;
-    for (int i = 0; i < fadeFrames_; ++i) std::copy_n(data(head + i), 2, tail_.data() + 2 * i);
     fadePos_ = 0;
+    if (ahead < 2 && head == 0) { fadeFrames_ = 0; return; }  // nothing was ever heard: a first play starts as written
+    // The fade must outlast the limiter's delay line, or it is over before the new audio arrives and that
+    // audio steps in at full level. With fewer real frames than that, hold the last one (at none, the last
+    // frame the listener heard: the producers are stopped and its slot is not rewritten yet) while it fades.
+    fadeFrames_ = std::max(ahead, std::min(wanted, engine.limiterLatencyFrames() + kMinFadeIn));
+    for (int i = 0; i < ahead; ++i) std::copy_n(data(head + i), 2, tail_.data() + 2 * i);
+    if (ahead < fadeFrames_) {
+      const float* last = data(head + ahead - 1);
+      for (int i = ahead; i < fadeFrames_; ++i) std::copy_n(last, 2, tail_.data() + 2 * i);
+    }
   }
   std::array<float, kFrames * 2> pcm_{};
   std::array<float, kSkip * 2> tail_{};
