@@ -5,6 +5,7 @@ import androidx.media3.common.MediaItem
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.playback.smart.AudioDecoder
 import com.music.bitchord.playback.smart.MelSpectrogram
+import com.music.bitchord.playback.smart.NativeMemoryTrim
 import com.music.bitchord.playback.smart.TapeReadStatus
 import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
@@ -422,6 +423,23 @@ internal fun finalizeLiveTape(
     }
     completedPaths[stableKeyHex] = ephemeralFile.path
     return FinalizedLiveTape(ephemeralFile.path, stableIdentity.asset, written, stableIdentity.sourceHash)
+}
+
+/**
+ * Wave 6 resting PSS: evict every tape file's clean page-cache pages. Wave 5 dropped
+ * only the active tape at park, leaving the outgoing/standby tapes' read pages
+ * resident in Other mmap (~61 MiB at idle+135 s on M6). Files are never unlinked or
+ * truncated — mappings stay valid and pages fault back in (the reader's prefetch
+ * re-warms ahead of the playhead), so resume is a page-in cost, not a re-decode.
+ * Off-audio-path callers only (idle reap / pause). Returns files attempted.
+ */
+internal fun dropAllTapePageCaches(
+    dir: File,
+    drop: (String) -> Boolean = NativeMemoryTrim::dropFilePageCache,
+): Int {
+    val files = dir.listFiles { file -> file.extension == "pcm" } ?: return 0
+    for (file in files) runCatching { drop(file.path) }
+    return files.size
 }
 
 internal fun reapEphemeralTapes(
