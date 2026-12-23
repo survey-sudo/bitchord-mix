@@ -49,6 +49,12 @@ internal object ClubEnginePlanner {
     const val NORMAL_PLACEMENTS_PER_MODE = 12
     private const val SECTION_ATTEMPTS = 4
     const val COMPACT_PLACEMENTS_PER_MODE = 6
+    /**
+     * Craft 7 separated-drum lead on key clashes. Off: on three real pairs the stem never beat the
+     * dry band masks by the required 10 dB, and the gain-matched check failed too. The interpreter
+     * keeps its drum-lead support. Turn on only after a real render passes acceptance.
+     */
+    const val KEY_CLASH_DRUM_LEAD_ENABLED = false
     const val MAX_TECHNIQUES = 20
     const val MAX_EVALUATED_PLACEMENTS = 720
     private const val RADIO_EDIT_DURATION_MS = 195_000L
@@ -2267,10 +2273,13 @@ internal object ClubEnginePlanner {
         val craft = move.craft
         val craftKeyClash = craft != null && craft.move == CraftMove.MARRIED && craft.mask.keyClash
         val keyClashBlend = globalKeyClash || craftKeyClash
-        val drumsOnlyLead = keyClashBlend && request.stemsExpected && !request.preferNoStemVariant
+        // Craft 7: the separated drum lead failed its bleed acceptance on every real key-clash pair,
+        // so key clashes always take the dry band masks. See KEY_CLASH_DRUM_LEAD_ENABLED.
+        val drumsOnlyLead = KEY_CLASH_DRUM_LEAD_ENABLED && keyClashBlend &&
+            request.stemsExpected && !request.preferNoStemVariant
         // With both vocal splits prepared, a vocal-clashing craft tease keeps B's voice out of A's way
         // through its own vocal stem. Dry renders keep the existing craft curves untouched.
-        val craftVocalDuck = !drumsOnlyLead && craft?.mask?.vocalClash == true &&
+        val craftVocalDuck = !keyClashBlend && craft?.mask?.vocalClash == true &&
             request.stemsExpected && !request.preferNoStemVariant
         val stemTargets = if (request.preferNoStemVariant) emptySet() else buildSet {
             when (move.technique) {
