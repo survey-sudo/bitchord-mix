@@ -714,48 +714,34 @@ const val MOTION_FRAME_GAP_MS = 25L
  * Two cards each keeping their own [MOTION_FRAME_GAP_MS] drew on different
  * frames, and every one of those is a frame of the whole page and its glass:
  * a still Home with two of them moving drew twice as often as either asked
- * for, and kept a phone hot with the music paused. So the gap is counted from
- * the last frame *any* of them drew. One that falls out of step waits for the
- * others once, and from then on they share theirs.
+ * for, and kept a phone hot with the music paused. So they share one time for
+ * the next frame. The first loop to draw after it passes sets the next, and
+ * the rest take the one already set. A loop out of step waits less than a full
+ * gap to join the others and is never held for longer than one, however late
+ * its timer runs.
  *
  * [clock] is in nanoseconds. Called on the UI thread only.
  */
 internal class MotionPacer(private val clock: () -> Long) {
-    private var lastFrame = Long.MIN_VALUE
+    private var due = Long.MIN_VALUE
 
-    /** A loop has just drawn. */
-    fun drew() {
-        lastFrame = clock()
-    }
-
-    /**
-     * How much longer to wait before drawing again, or 0 for now. The loops of
-     * one frame report a moment apart; [SAME_FRAME_MS] keeps that from
-     * counting as someone else's frame to wait out.
-     */
-    fun remainingMs(): Long {
-        if (lastFrame == Long.MIN_VALUE) return 0
-        val left = MOTION_FRAME_GAP_MS - (clock() - lastFrame) / 1_000_000
-        return if (left <= SAME_FRAME_MS) 0 else left
+    /** A loop has just drawn: how many milliseconds until it should draw again. */
+    fun gapMs(): Long {
+        val now = clock()
+        if (due <= now) due = now + MOTION_FRAME_GAP_MS * NANOS_PER_MS
+        // Rounded up: waking before the shared time would catch a frame early.
+        return (due - now + NANOS_PER_MS - 1) / NANOS_PER_MS
     }
 
     private companion object {
-        const val SAME_FRAME_MS = 2L
+        const val NANOS_PER_MS = 1_000_000L
     }
 }
 
 private val motionPacer = MotionPacer(System::nanoTime)
 
 /** Call after a decorative loop's frame: returns when the next one is due. See [MotionPacer]. */
-internal suspend fun awaitNextMotionFrame() {
-    motionPacer.drew()
-    delay(MOTION_FRAME_GAP_MS)
-    while (true) {
-        val left = motionPacer.remainingMs()
-        if (left == 0L) return
-        delay(left)
-    }
-}
+internal suspend fun awaitNextMotionFrame() = delay(motionPacer.gapMs())
 
 /**
  * Whether the playing bars may move. Off while the row they sit in isn't

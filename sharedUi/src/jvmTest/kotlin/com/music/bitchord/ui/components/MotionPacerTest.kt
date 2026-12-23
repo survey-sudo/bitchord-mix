@@ -1,5 +1,6 @@
 package com.music.bitchord.ui.components
 
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -7,63 +8,80 @@ import kotlin.test.assertTrue
 /** Loops started at any moment end up drawing on the same frames, at the old pace. */
 class MotionPacerTest {
     private val ms = 1_000_000L
+    private val rates = listOf(60, 90, 120, 144)
 
-    /** Frame times (ns) of each loop over [seconds], each as [awaitNextMotionFrame] runs it. */
-    private fun run(hz: Int, startsMs: List<Long>, shared: Boolean, seconds: Int = 4): List<List<Long>> {
+    /**
+     * Frame times (ns) of each loop over four seconds, waiting between frames
+     * as [awaitNextMotionFrame] does. Timers fire up to [lateMs] late, and each
+     * frame keeps the thread for about [busyMs].
+     */
+    private fun run(
+        hz: Int,
+        startsMs: List<Long>,
+        shared: Boolean = true,
+        lateMs: Double = 0.0,
+        busyMs: Double = 0.0,
+        seed: Int = 0,
+    ): List<List<Long>> {
+        val random = Random(seed)
         var now = 0L
+        var threadFree = 0L
         val vsync = 1_000_000_000L / hz
         val one = MotionPacer { now }
         val pacers = startsMs.map { if (shared) one else MotionPacer { now } }
-        // When each loop next wakes, and whether it wakes for a vsync or from a delay.
         val wake = startsMs.map { it * ms }.toMutableList()
         val drawing = MutableList(startsMs.size) { false }
         val frames = startsMs.map { mutableListOf<Long>() }
         while (true) {
             val i = wake.indices.minBy { wake[it] }
-            if (wake[i] >= seconds * 1_000_000_000L) return frames
+            if (wake[i] >= 4_000_000_000L) return frames
             now = wake[i]
             if (drawing[i]) {
                 frames[i] += now
-                now += i * 100_000L // the loops of one frame run one after another
-                pacers[i].drew()
+                threadFree = maxOf(threadFree, now + (busyMs * (0.6 + 0.8 * random.nextDouble()) * ms).toLong())
+                now += (i + 1) * 100_000L // the loops of one frame run one after another
                 drawing[i] = false
-                wake[i] = now + MOTION_FRAME_GAP_MS * ms
+                wake[i] = now + pacers[i].gapMs() * ms + (random.nextDouble() * lateMs * ms).toLong()
+            } else if (now < threadFree) {
+                wake[i] = threadFree
             } else {
-                val left = if (frames[i].isEmpty()) 0 else pacers[i].remainingMs()
-                if (left > 0) {
-                    wake[i] = now + left * ms
-                } else {
-                    drawing[i] = true
-                    wake[i] = (now / vsync + 1) * vsync
-                }
+                drawing[i] = true
+                wake[i] = (now / vsync + 1) * vsync
             }
         }
     }
 
-    private fun List<List<Long>>.pageFrames(fromSecond: Int) =
-        flatten().filter { it >= fromSecond * 1_000_000_000L }.toSet().size
+    private fun List<Long>.settled() = filter { it >= 1_000_000_000L }
+    private fun List<List<Long>>.pageFrames() = flatten().settled().toSet().size
+    private fun List<List<Long>>.longestGapMs() = maxOf { loop -> loop.zipWithNext { a, b -> b - a }.max() } / 1e6
 
     @Test
     fun loopsOutOfStepComeToShareTheirFrames() {
-        for (hz in listOf(60, 90, 120, 144)) {
-            for (b in 0L..40L step 3) for (c in 0L..40L step 7) {
-                val frames = run(hz, listOf(0, b, c), shared = true)
-                val late = frames.map { loop -> loop.filter { it >= 1_000_000_000L } }
-                assertEquals(late[0], late[1], "$hz Hz, started at $b and $c ms")
-                assertEquals(late[0], late[2], "$hz Hz, started at $b and $c ms")
-            }
+        for (hz in rates) for (b in 0L..40L step 3) for (c in 0L..40L step 7) {
+            val late = run(hz, listOf(0, b, c)).map { it.settled() }
+            assertEquals(late[0], late[1], "$hz Hz, started at $b and $c ms")
+            assertEquals(late[0], late[2], "$hz Hz, started at $b and $c ms")
         }
     }
 
     @Test
-    fun aLoneLoopKeepsItsPace() {
-        for (hz in listOf(60, 90, 120, 144)) {
-            val alone = run(hz, listOf(0), shared = true).pageFrames(1)
-            val together = run(hz, listOf(0, 11, 19), shared = true).pageFrames(1)
-            val apart = run(hz, listOf(0, 11, 19), shared = false).pageFrames(1)
-            assertTrue(alone in 85..108, "$hz Hz drew $alone frames in 3 s")
+    fun togetherTheyDrawNoMoreThanOneAlone() {
+        for (hz in rates) {
+            val alone = run(hz, listOf(0)).pageFrames()
+            val together = run(hz, listOf(0, 11, 19)).pageFrames()
+            val apart = run(hz, listOf(0, 11, 19), shared = false).pageFrames()
+            assertTrue(alone in 85..109, "$hz Hz drew $alone frames in 3 s")
             assertTrue(together in alone - 2..alone + 2, "$hz Hz: $together together, $alone alone")
             assertTrue(apart > together * 3 / 2, "$hz Hz: $apart apart, $together together")
+        }
+    }
+
+    /** Waiting out whoever drew last could hold one card for a third of a second here. */
+    @Test
+    fun lateTimersNeverHoldALoopBack() {
+        for (hz in rates) for (loops in 1..4) for (seed in 0..20) {
+            val frames = run(hz, List(loops) { it * 9L }, lateMs = 4.0, busyMs = 6.0, seed = seed)
+            assertTrue(frames.longestGapMs() < 50.0, "$hz Hz, $loops loops, seed $seed: ${frames.longestGapMs()} ms")
         }
     }
 }
