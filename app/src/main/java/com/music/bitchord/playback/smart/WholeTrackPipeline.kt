@@ -3,6 +3,7 @@ package com.music.bitchord.playback.smart
 import android.content.Context
 import android.media.MediaDataSource
 import android.net.Uri
+import android.os.Debug
 import android.os.PowerManager
 import android.util.Log
 import androidx.media3.common.util.UnstableApi
@@ -203,11 +204,30 @@ internal class AnalysisStageTimings(val trackId: String? = null) {
     var syvenuMs = 0L
     var perceptionMs = 0L
 
-    fun log(trackId: String, level: String, structureMs: Long = 0L, totalMs: Long) {
+    // QA-only native-heap snapshots (KiB, heap-only); -1 = stage not on this route.
+    var nativeStartKb = -1L
+    var nativeBeforeDecodeKb = -1L
+    var nativeAfterDecodeKb = -1L
+    var nativeAfterMelKb = -1L
+    var nativeAfterInferKb = -1L
+    var nativeAfterPerceptionKb = -1L
+    var nativeAfterStructureKb = -1L
+
+    private fun nativeDeltaKb(fromKb: Long, toKb: Long): Long =
+        if (fromKb < 0L || toKb < 0L) -1L else toKb - fromKb
+
+    fun log(trackId: String, level: String, structureMs: Long = 0L, totalMs: Long, durationMs: Long = -1L) {
         Log.i(
             "BitChordTrackAnalyzer",
             "analysis.stage track=$trackId level=$level decode=$decodeMs mel=$melMs " +
-                "nirovi=$niroviMs syvenu=$syvenuMs structure=$structureMs total=$totalMs perception=$perceptionMs",
+                "nirovi=$niroviMs syvenu=$syvenuMs structure=$structureMs total=$totalMs perception=$perceptionMs " +
+                "t=${System.currentTimeMillis()} durMs=$durationMs " +
+                "nativeStartKb=$nativeStartKb nativeDecodeKb=${nativeDeltaKb(nativeBeforeDecodeKb, nativeAfterDecodeKb)} " +
+                "nativeMelKb=${nativeDeltaKb(nativeAfterDecodeKb, nativeAfterMelKb)} " +
+                "nativeInferKb=${nativeDeltaKb(nativeAfterMelKb, nativeAfterInferKb)} " +
+                "nativePercepKb=${nativeDeltaKb(nativeAfterInferKb, nativeAfterPerceptionKb)} " +
+                "nativeStructKb=${nativeDeltaKb(nativeAfterPerceptionKb, nativeAfterStructureKb)} " +
+                "nativeEndKb=$nativeAfterStructureKb",
         )
     }
 }
@@ -421,6 +441,10 @@ internal class WholeTrackPipeline(
         ) -> AnalysisRegion?
     )? = null,
 ) {
+    /** QA-only heap-only native snapshot (KiB); deliberately no /proc RSS read. */
+    private fun qaNativeHeapKb(): Long =
+        runCatching { Debug.getNativeHeapAllocatedSize() / 1024L }.getOrDefault(-1L)
+
     data class StructureEnrichment(
         val map: SongMap,
         val provenance: TrackAnalysisProvenance,
@@ -761,6 +785,7 @@ internal class WholeTrackPipeline(
     ): WholeTrack {
         val started = elapsedNow()
         val timings = AnalysisStageTimings(trackId)
+        timings.nativeStartKb = qaNativeHeapKb()
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (!modelsReady()) return WholeTrack(null, aborted = true)
         val copy = copyToRead(trackId, uri, durationSeconds) ?: throw java.io.IOException("Analysis copy unavailable: $trackId")
@@ -825,11 +850,13 @@ internal class WholeTrackPipeline(
         if (isStopped()) return WholeTrack(null)
         if (shouldAbort()) return WholeTrack(null, aborted = true)
 
+        timings.nativeBeforeDecodeKb = qaNativeHeapKb()
         playbackFirst()
         val audio = decodeWholeTrack(trackId, uri, copy, effectiveDuration, shouldAbort,
             compactPcm16 = true,
             beforeLegacyDecode = { if (tryWholeFirst) publishOpeningWindow() })
         timings.decodeMs += audio.decodeMs
+        timings.nativeAfterDecodeKb = qaNativeHeapKb()
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
         if (audio.decodedShort) return WholeTrack(null, decodedShort = true)
@@ -874,6 +901,7 @@ internal class WholeTrackPipeline(
                 MelSpectrogram.computeFromPcm16(compactPcm, audio.pcm16Rate, audio.pcm16Count)
             melMs = elapsedNow() - specStarted
             timings.melMs += melMs
+            timings.nativeAfterMelKb = qaNativeHeapKb()
             if (isStopped()) return WholeTrack(null)
             if (shouldAbort()) return WholeTrack(null, aborted = true)
 
@@ -900,6 +928,7 @@ internal class WholeTrackPipeline(
             }
             timings.niroviMs += parallel?.niroviMs ?: 0L
             timings.syvenuMs += parallel?.syvenuMs ?: 0L
+            timings.nativeAfterInferKb = qaNativeHeapKb()
             fullGrid = parallel?.grid?.let { AudioMath.snapGrid(it, audio.onsets) }
             val durationMs = (effectiveDuration * 1000.0).roundToLong()
             val verifierWillConsult = spec != null && durationMs in 1L..600_000L &&
@@ -976,6 +1005,7 @@ internal class WholeTrackPipeline(
             val spec = MelSpectrogram.compute(pcmForModel)
             melMs = elapsedNow() - specStarted
             timings.melMs += melMs
+            timings.nativeAfterMelKb = qaNativeHeapKb()
             audio.modelSamples = null
             perceptionPcm = pcmForModel
             perceptionRate = MelSpectrogram.sampleRate.toInt()
@@ -1001,6 +1031,7 @@ internal class WholeTrackPipeline(
             }
             timings.niroviMs += parallel?.niroviMs ?: 0L
             timings.syvenuMs += parallel?.syvenuMs ?: 0L
+            timings.nativeAfterInferKb = qaNativeHeapKb()
             fullGrid = parallel?.grid?.let { AudioMath.snapGrid(it, audio.onsets) }
             // Keep the already-computed spectrogram only when the Beat This! verifier will actually run.
             val durationMs = (effectiveDuration * 1000.0).roundToLong()
@@ -1123,6 +1154,7 @@ internal class WholeTrackPipeline(
         perceptionPcm = null
         pcm16 = null
         timings.perceptionMs += elapsedNow() - perceptionStarted
+        timings.nativeAfterPerceptionKb = qaNativeHeapKb()
         if (shouldAbort()) return WholeTrack(null, aborted = true)
         if (isStopped()) return WholeTrack(null)
 
@@ -1150,6 +1182,7 @@ internal class WholeTrackPipeline(
             heard = perception?.heard,
             beatsPerBar = leading?.beatsPerBar ?: 4,
         )
+        timings.nativeAfterStructureKb = qaNativeHeapKb()
         phrasePcm = null
 
         if (shouldAbort()) return WholeTrack(null, aborted = true)
@@ -1243,7 +1276,10 @@ internal class WholeTrackPipeline(
                 Log.d(TAG, "SongMap enrichment skipped for $trackId: bpm mismatch base=${structureMap.bpm} analysis=${analysis.bpm}")
             }
         }
-        timings.log(trackId, "FULL", structureMs = structWallMs, totalMs = elapsedNow() - started)
+        timings.log(
+            trackId, "FULL", structureMs = structWallMs, totalMs = elapsedNow() - started,
+            durationMs = (effectiveDuration * 1000.0).roundToLong(),
+        )
         return WholeTrack(analysis)
     }
 
@@ -1483,7 +1519,11 @@ internal class WholeTrackPipeline(
         )
         // As in the full pass: the map of this result replaces whatever an earlier opening left behind.
         SongMaps.fromAnalysis(trackId, analysis)?.let { PhraseMaps.put(trackId, it) }
-        timings.log(trackId, "HEAD_TAIL", structureMs = 0L, totalMs = elapsedNow() - started)
+        timings.nativeAfterStructureKb = qaNativeHeapKb()
+        timings.log(
+            trackId, "HEAD_TAIL", structureMs = 0L, totalMs = elapsedNow() - started,
+            durationMs = (effectiveDuration * 1000.0).roundToLong(),
+        )
         return WholeTrack(analysis)
     }
 

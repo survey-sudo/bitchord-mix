@@ -54,15 +54,31 @@ class OrtStructureModel(
         return "${f.name}:${f.length()}"
     }
 
+    /** QA-only native-heap snapshot (KiB); reflective so this shared module gains no Android
+     *  dependency (same pattern as OrtStemEngine). Returns -1 off Android. */
+    private fun qaNativeHeapKb(): Long = runCatching {
+        val debug = Class.forName("android.os.Debug")
+        (debug.getMethod("getNativeHeapAllocatedSize").invoke(null) as Long) / 1024L
+    }.getOrDefault(-1L)
+
     override fun predict(bars: List<V2Bar>, stems: StemBars?, bpm: Double): StructureModelOutput? {
         if (bars.isEmpty() || !bpm.isFinite() || bpm <= 0.0) return null
         val file = resolveValidFile() ?: return null
         return synchronized(lock) {
+            val qaNativeBeforeKb = qaNativeHeapKb()
+            val qaStartedMs = System.currentTimeMillis()
             val active = ensureSessionLocked(file) ?: return@synchronized null
             val previousPriority = Thread.currentThread().priority
             try {
                 onEnterInference()
-                infer(active.session, bars, stems, bpm)
+                val qaResult = infer(active.session, bars, stems, bpm)
+                runCatching {
+                    AnalysisLog.warn(
+                        "structure predict ${file.name} bars=${bars.size} durMs=${System.currentTimeMillis() - qaStartedMs} " +
+                            "t=${System.currentTimeMillis()} nativeBeforeKb=$qaNativeBeforeKb nativeAfterKb=${qaNativeHeapKb()}",
+                    )
+                }
+                qaResult
             } catch (failure: Throwable) {
                 if (failure is CancellationException) throw failure
                 warnSafely("OrtStructureModel inference failed for ${file.name}", failure)

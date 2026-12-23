@@ -128,6 +128,13 @@ class OrtStemEngine(
         }
     }
 
+    /** QA-only native-heap snapshot (KiB); reflective like [lowerToBackgroundPriority] so this
+     *  shared module gains no Android dependency. Returns -1 off Android. */
+    private fun qaNativeHeapKb(): Long = runCatching {
+        val debug = Class.forName("android.os.Debug")
+        (debug.getMethod("getNativeHeapAllocatedSize").invoke(null) as Long) / 1024L
+    }.getOrDefault(-1L)
+
     override fun separate(left: FloatArray, right: FloatArray, shouldStop: () -> Boolean): RawStems? {
         val previous = lowerToBackgroundPriority()
         try {
@@ -147,10 +154,13 @@ class OrtStemEngine(
         }
         val started = System.currentTimeMillis()
         var job = 0L
+        var qaNativeBeforeCreateKb = -1L
+        var qaNativeAfterCreateKb = -1L
         var input: ByteBuffer? = null
         val outputs = arrayOfNulls<ByteBuffer>(4)
         try {
             if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
+            qaNativeBeforeCreateKb = qaNativeHeapKb()
             job = dsp.createJob(
                 left, right, spec.layout.native, spec.frames, spec.segmentSamples,
                 AutomixV2Stems.minChunkOverlap, post, spec.normalize,
@@ -159,6 +169,7 @@ class OrtStemEngine(
                 AnalysisLog.warn("stem job refused (${spec.id}, ${left.size} frames)")
                 return null
             }
+            qaNativeAfterCreateKb = qaNativeHeapKb()
             val chunks = dsp.chunkCount(job)
             if (chunks < 0) return null
             if (chunks > 0) {
@@ -216,6 +227,15 @@ class OrtStemEngine(
             if (job != 0L) dsp.destroyJob(job)
             input?.let { dsp.free(it) }
             for (buffer in outputs) buffer?.let { dsp.free(it) }
+            if (job != 0L) {
+                runCatching {
+                    AnalysisLog.warn(
+                        "stemjob ${spec.id} job=$job frames=${left.size} durMs=${System.currentTimeMillis() - started} " +
+                            "t=${System.currentTimeMillis()} nativeBeforeKb=$qaNativeBeforeCreateKb " +
+                            "nativeAfterCreateKb=$qaNativeAfterCreateKb nativeAfterDestroyKb=${qaNativeHeapKb()}",
+                    )
+                }
+            }
             releaseInFlight(closeAfterUse = AutomixV2Stems.releaseSessionsAfterUse)
         }
     }
