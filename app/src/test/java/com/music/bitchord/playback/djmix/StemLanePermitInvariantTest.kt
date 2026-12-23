@@ -49,7 +49,7 @@ class StemLanePermitInvariantTest {
         val bSkipped = AtomicBoolean(false)
         val bToken = AtomicReference<DjmixHeavyJobLock.StemCancellationToken?>(null)
 
-        val futureA = DjmixHeavyJobLock.submitStems(onSkipped = { aSkipped.set(true) }, generation = 1L) { token ->
+        val futureA = DjmixHeavyJobLock.submitStems(onSkipped = { aSkipped.set(true) }, generation = 11L) { token ->
             events.add("A-start")
             aEntered.countDown()
             pollUntil(token, aRelease)
@@ -58,7 +58,7 @@ class StemLanePermitInvariantTest {
         }
         assertTrue(aEntered.await(5L, TimeUnit.SECONDS))
 
-        val futureB = DjmixHeavyJobLock.submitStems(onSkipped = { bSkipped.set(true) }, generation = 2L) { token ->
+        val futureB = DjmixHeavyJobLock.submitStems(onSkipped = { bSkipped.set(true) }, generation = 12L) { token ->
             bToken.set(token)
             events.add("B-start")
             bEntered.countDown()
@@ -71,7 +71,7 @@ class StemLanePermitInvariantTest {
         // Skip A. The cancel request alone must not free the permit or start B:
         // A is still inside its native block (latched), so B-start is impossible
         // until A's block actually returns.
-        DjmixHeavyJobLock.cancelActiveStems(1L)
+        DjmixHeavyJobLock.cancelActiveStems(11L)
         assertTrue("A must retire after its chunk poll sees the cancel", aExited.await(5L, TimeUnit.SECONDS))
         assertTrue("B starts only after A exited native work", bEntered.await(5L, TimeUnit.SECONDS))
         assertTrue(events.indexOf("A-exit") < events.indexOf("B-start"))
@@ -96,7 +96,7 @@ class StemLanePermitInvariantTest {
         val bRelease = CountDownLatch(1)
         val bToken = AtomicReference<DjmixHeavyJobLock.StemCancellationToken?>(null)
 
-        val futureA = DjmixHeavyJobLock.submitStems(onSkipped = {}, generation = 1L) { _ ->
+        val futureA = DjmixHeavyJobLock.submitStems(onSkipped = {}, generation = 21L) { _ ->
             events.add("A-start")
             aEntered.countDown()
             // Native chunk that does not poll: completes late, after the skip.
@@ -105,7 +105,7 @@ class StemLanePermitInvariantTest {
         }
         assertTrue(aEntered.await(5L, TimeUnit.SECONDS))
 
-        val futureB = DjmixHeavyJobLock.submitStems(onSkipped = {}, generation = 2L) { token ->
+        val futureB = DjmixHeavyJobLock.submitStems(onSkipped = {}, generation = 22L) { token ->
             bToken.set(token)
             events.add("B-start")
             bEntered.countDown()
@@ -115,7 +115,7 @@ class StemLanePermitInvariantTest {
         assertEquals(listOf("A-start"), events.toList())
 
         // Skip A while its native chunk is still running: permit retained, B queued.
-        DjmixHeavyJobLock.cancelActiveStems(1L)
+        DjmixHeavyJobLock.cancelActiveStems(21L)
         assertTrue("permit stays with the still-running native owner", DjmixHeavyJobLock.held)
         assertEquals(listOf("A-start"), events.toList())
 
@@ -125,7 +125,7 @@ class StemLanePermitInvariantTest {
         assertTrue(events.indexOf("A-complete") < events.indexOf("B-start"))
 
         // A's late duplicate cancel arrives now that B owns the lane: no-op for B.
-        DjmixHeavyJobLock.cancelActiveStems(1L)
+        DjmixHeavyJobLock.cancelActiveStems(21L)
         assertFalse("stale cancel must not land on B's token", bToken.get()!!.isCancelled)
 
         bRelease.countDown()
@@ -185,11 +185,11 @@ class StemLanePermitInvariantTest {
         // withHeavyJobLock polling its token, B not yet submitted.
         DjmixHeavyJobLock.withHeavyJobLock {
             assertTrue(DjmixHeavyJobLock.held)
-            val futureA = DjmixHeavyJobLock.submitStems(onSkipped = { aSkipped.countDown() }, generation = 1L) { _ ->
+            val futureA = DjmixHeavyJobLock.submitStems(onSkipped = { aSkipped.countDown() }, generation = 31L) { _ ->
                 aRan.set(true)
             }
             // Skip lands while A is still waiting for the permit.
-            DjmixHeavyJobLock.cancelActiveStems(1L)
+            DjmixHeavyJobLock.cancelActiveStems(31L)
             assertTrue("A must skip out of the permit wait", aSkipped.await(5L, TimeUnit.SECONDS))
             assertFalse("A never started native work", aRan.get())
             assertTrue("permit still held by the outer owner, exactly once", DjmixHeavyJobLock.held)
@@ -199,7 +199,7 @@ class StemLanePermitInvariantTest {
 
         // Next song after the sequence: lane and permit fully available.
         val bRan = CountDownLatch(1)
-        val futureB = DjmixHeavyJobLock.submitStems(onSkipped = {}, generation = 2L) { token ->
+        val futureB = DjmixHeavyJobLock.submitStems(onSkipped = {}, generation = 32L) { token ->
             assertTrue(token.beforeChunk())
             bRan.countDown()
         }
