@@ -10,23 +10,8 @@
 // #ifdef-guarded; where neither exists this is a no-op returning false.
 // Only freed, unallocated pages are returned — live allocations (including
 // anything the audio thread is touching) are never affected.
-//
-// dropFilePageCache: evict clean page-cache pages for a file via
-// posix_fadvise(POSIX_FADV_DONTNEED) on a fresh descriptor. File-backed
-// "Other mmap" PSS (tape files read through mmap) stays resident until
-// evicted. DONTNEED only drops clean pages — tape pages written through
-// the shared writer mapping sit dirty in the page cache, so the file is
-// fsynced first (Wave 6: the previous read-only, unsynced fadvise left
-// them resident: Other mmap was still ~61 MiB at idle+135 s on device).
-// Evicted pages fault back in transparently on the next read, and the
-// tape reader re-prefetches ahead of the playhead. Callers must still
-// only invoke this off the audio path while paused/idle, because a
-// later fault-in costs a read.
 
 #include <jni.h>
-
-#include <fcntl.h>
-#include <unistd.h>
 
 #if defined(__ANDROID__)
 #include <malloc.h>
@@ -48,45 +33,9 @@ jboolean PurgeNativeHeap(JNIEnv*, jclass) {
 #endif
 }
 
-jboolean DropFilePageCache(JNIEnv* env, jclass, jstring path) {
-    if (path == nullptr) {
-        return JNI_FALSE;
-    }
-    const char* chars = env->GetStringUTFChars(path, nullptr);
-    if (chars == nullptr) {
-        return JNI_FALSE;
-    }
-    int fd = open(chars, O_RDWR);
-    if (fd < 0) fd = open(chars, O_RDONLY);
-    env->ReleaseStringUTFChars(path, chars);
-    if (fd < 0) {
-        return JNI_FALSE;
-    }
-    // Clean the writer mapping's dirty pages first: DONTNEED cannot drop
-    // dirty pages, and fsync on a finished/paused tape is writeback the
-    // kernel would do anyway. Failure only means fewer pages qualify.
-    if (::fsync(fd) != 0) {
-        // Fall through: clean pages still drop below.
-    }
-#if defined(POSIX_FADV_DONTNEED)
-    int rc = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-#else
-    (void)fd;
-    int rc = -1;
-#endif
-    close(fd);
-    return rc == 0 ? JNI_TRUE : JNI_FALSE;
-}
-
 }  // namespace
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_music_bitchord_playback_smart_NativeMemoryTrim_nativePurgeNativeHeap(
     JNIEnv* env, jclass thiz) {
     return PurgeNativeHeap(env, thiz);
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_music_bitchord_playback_smart_NativeMemoryTrim_nativeDropFilePageCache(JNIEnv* env, jclass thiz,
-                                                                                 jstring path) {
-    return DropFilePageCache(env, thiz, path);
 }

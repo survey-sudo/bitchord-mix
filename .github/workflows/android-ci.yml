@@ -144,6 +144,13 @@ jobs:
               native/loopmix/plan_pcm_independent_verifier_test.cpp \
               -o /tmp/plan_pcm_independent_verifier_test
           /tmp/plan_pcm_independent_verifier_test
+          echo "--- idle tape page release ---"
+          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
+              native/loopmix/loop_mix_renderer.cpp \
+              native/loopmix/continuous_engine.cpp \
+              native/loopmix/tape_idle_release_test.cpp \
+              -o /tmp/tape_idle_release_test
+          /tmp/tape_idle_release_test "$PWD"
 
       # Batch 8B: 24-band ERB vocal unmasker unit checks + callback budget
       # (master plan: ERB callback delta <= 0.6 ms; host gate uses budget / 2.5).

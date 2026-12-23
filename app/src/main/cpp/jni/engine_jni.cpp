@@ -225,6 +225,13 @@ JNIEXPORT jint JNICALL ENGINE(collect)(JNIEnv*, jobject, jlong h) {
   s.engine.collectRetired();
   return s.lateMs.exchange(0);
 }
+// One step of releasing a paused engine's tape pages; see ContinuousEngine::releaseIdleTapePages.
+JNIEXPORT jlong JNICALL ENGINE(releaseIdleTapes)(JNIEnv*, jobject, jlong h, jboolean restart) {
+  return stream(h).engine.releaseIdleTapePages(restart == JNI_TRUE);
+}
+JNIEXPORT jboolean JNICALL ENGINE(tapeEvictUnmapped)(JNIEnv* env, jobject, jstring path) {
+  return TapeSource::evictUnmappedFile(text(env, path));
+}
 // QA/G4 diagnostics: render-callback duration histogram (p50/p95/p99/max us, count), event-queue
 // lostEvents, ERB unmasker timing (last/max/total us, calls), and (when out.length >= 14)
 // solo pre-reader / script pre-render counters (soloRingHits, soloDirectFallbacks,
