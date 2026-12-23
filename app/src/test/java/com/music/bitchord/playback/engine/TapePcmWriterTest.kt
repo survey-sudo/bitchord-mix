@@ -13,9 +13,9 @@ class TapePcmWriterTest {
         val source = FloatArray(48001 * 2) { (it % 257 - 128) / 128f }
         val result = FloatArray(source.size)
         var written = 0
-        val writer = TapePcmWriter {
-            it.copyInto(result, written)
-            written += it.size
+        val writer = TapePcmWriter { packet, frames ->
+            packet.copyInto(result, written, 0, frames * 2)
+            written += frames * 2
         }
         fun packet(from: Int, until: Int) {
             writer.append(FloatArray(until - from) { source[2 * (it + from)] },
@@ -35,7 +35,8 @@ class TapePcmWriterTest {
     @Test fun earlyStereoWindowsAreBitExactAcrossPhaseAndPacketBoundaries() {
         assumeTrue("Requires the host analysis JNI library", MelSpectrogram.available)
         val random = Random(44100)
-        for (hz in listOf(44100, 96000)) {
+        // 47999: no whole-number ratio worth a table, so the general kernel. The largest packets fill a whole window.
+        for ((hz, largest) in listOf(44100 to 4097, 96000 to 4097, 44100 to 200_000, 32000 to 70_000, 47999 to 9000)) {
             val frames = 5 * hz + 113
             val left = FloatArray(frames) { random.nextFloat() - 0.5f }
             val right = FloatArray(frames) { random.nextFloat() - 0.5f }
@@ -46,12 +47,12 @@ class TapePcmWriterTest {
             }
             val actual = IntArray(expected.size)
             var count = 0
-            val writer = TapePcmWriter { packet ->
-                for (sample in packet) actual[count++] = sample.toRawBits()
+            val writer = TapePcmWriter { packet, n ->
+                for (i in 0 until n * 2) actual[count++] = packet[i].toRawBits()
             }
             var from = 0
             while (from < frames) {
-                val to = minOf(frames, from + random.nextInt(1, 4097))
+                val to = minOf(frames, from + random.nextInt(1, largest))
                 writer.append(left.copyOfRange(from, to), right.copyOfRange(from, to), hz)
                 from = to
                 if (from >= hz) assertTrue("No early prefix at $hz Hz", count >= 48000)

@@ -99,9 +99,12 @@ long Gcd(long a, long b) {
 // kernel is read off a table and interpolated where this one is exact, and it
 // accumulates in double where this accumulates in float.
 bool ResamplePolyphase(
-  const std::vector<float>& input,
+  const float* samples,
+  size_t input_count,
   long input_rate,
   long output_rate,
+  size_t from,
+  size_t end,
   std::vector<float>* out
 ) {
   const long divisor = Gcd(input_rate, output_rate);
@@ -114,8 +117,9 @@ bool ResamplePolyphase(
   const double half_width = static_cast<double>(kResamplerZeroCrossings) / (2.0 * cutoff);
 
   const size_t output_count =
-    static_cast<size_t>(std::floor(static_cast<double>(input.size()) * ratio));
-  if (output_count == 0) {
+    static_cast<size_t>(std::floor(static_cast<double>(input_count) * ratio));
+  end = std::min(end, output_count);
+  if (from >= end) {
     out->clear();
     return true;
   }
@@ -142,10 +146,9 @@ bool ResamplePolyphase(
     }
   }
 
-  out->assign(output_count, 0.0f);
-  const long size = static_cast<long>(input.size());
-  const float* samples = input.data();
-  for (size_t index = 0; index < output_count; ++index) {
+  out->assign(end - from, 0.0f);
+  const long size = static_cast<long>(input_count);
+  for (size_t index = from; index < end; ++index) {
     // 64-bit whatever `long` is: a long track times a 640 step overflows 32.
     const int64_t position = static_cast<int64_t>(index) * down;
     const long whole = static_cast<long>(position / up);
@@ -164,7 +167,7 @@ bool ResamplePolyphase(
 #endif
         for (long k = 0; k < taps; ++k) sum += row[k] * run[k];
       }
-      (*out)[index] = sum;
+      (*out)[index - from] = sum;
     } else {
       // The edges, clamped as the general path clamps them and normalized
       // by the weight the taps actually landed on.
@@ -175,7 +178,7 @@ bool ResamplePolyphase(
         sum += static_cast<double>(row[k]) * static_cast<double>(samples[tap]);
         weight_sum += row[k];
       }
-      (*out)[index] = static_cast<float>(weight_sum != 0.0 ? sum / weight_sum : 0.0);
+      (*out)[index - from] = static_cast<float>(weight_sum != 0.0 ? sum / weight_sum : 0.0);
     }
   }
   return true;
@@ -188,14 +191,28 @@ std::vector<float> Resample(
   double input_rate,
   double output_rate
 ) {
-  if (input.empty() || input_rate <= 0.0 || output_rate <= 0.0) return {};
-  if (std::abs(input_rate - output_rate) < 1e-6) return input;
+  return ResampleRange(input.data(), input.size(), input_rate, output_rate, 0, SIZE_MAX);
+}
+
+std::vector<float> ResampleRange(
+  const float* input,
+  size_t input_count,
+  double input_rate,
+  double output_rate,
+  size_t from,
+  size_t end
+) {
+  if (input_count == 0 || input_rate <= 0.0 || output_rate <= 0.0) return {};
+  if (std::abs(input_rate - output_rate) < 1e-6) {
+    end = std::min(end, input_count);
+    return from < end ? std::vector<float>(input + from, input + end) : std::vector<float>{};
+  }
 
   long whole_input = 0;
   long whole_output = 0;
   if (WholeRate(input_rate, &whole_input) && WholeRate(output_rate, &whole_output)) {
     std::vector<float> output;
-    if (ResamplePolyphase(input, whole_input, whole_output, &output)) return output;
+    if (ResamplePolyphase(input, input_count, whole_input, whole_output, from, end, &output)) return output;
   }
 
   const double ratio = output_rate / input_rate;
@@ -206,8 +223,9 @@ std::vector<float> Resample(
   const double half_width = static_cast<double>(kResamplerZeroCrossings) / (2.0 * cutoff);
 
   const size_t output_count =
-    static_cast<size_t>(std::floor(static_cast<double>(input.size()) * ratio));
-  if (output_count == 0) return {};
+    static_cast<size_t>(std::floor(static_cast<double>(input_count) * ratio));
+  end = std::min(end, output_count);
+  if (from >= end) return {};
 
   // The kernel is precomputed rather than evaluated per tap. Evaluating it
   // inline costs a sin and two cos for every tap, and at ~128 taps per output
@@ -225,10 +243,10 @@ std::vector<float> Resample(
     kernel[index] = 2.0 * cutoff * Sinc(2.0 * cutoff * offset) * window;
   }
 
-  std::vector<float> output(output_count, 0.0f);
-  const auto last = static_cast<long>(input.size()) - 1;
+  std::vector<float> output(end - from, 0.0f);
+  const auto last = static_cast<long>(input_count) - 1;
 
-  for (size_t index = 0; index < output_count; ++index) {
+  for (size_t index = from; index < end; ++index) {
     // Where this output sample sits on the input timeline.
     const double centre = static_cast<double>(index) / ratio;
     const long first_tap = static_cast<long>(std::ceil(centre - half_width));
@@ -255,7 +273,7 @@ std::vector<float> Resample(
 
     // Normalizing by the realized window keeps unity gain even where the taps
     // were clamped, so the edges do not come out quieter than the middle.
-    output[index] = static_cast<float>(weight_sum != 0.0 ? sum / weight_sum : 0.0);
+    output[index - from] = static_cast<float>(weight_sum != 0.0 ? sum / weight_sum : 0.0);
   }
 
   return output;
