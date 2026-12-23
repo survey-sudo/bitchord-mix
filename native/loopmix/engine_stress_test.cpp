@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <deque>
 #include <memory>
@@ -443,12 +444,76 @@ void takeoverFollowsFiltersAndStems() {
   }
 }
 
+// A seek/move landing must never step: whatever ring headroom (`ahead`) existed at the move, the
+// heard stream goes from the last old frame into the new audio with no per-sample step over kClick
+// and no non-finite samples. Covers the short-ahead branch where the tail fade used to end before
+// the limiter-delayed new audio arrived (full-level onset from silence). Prints a landing hash per
+// case; for ahead >= wanted the hash must match the pre-fix build bit for bit.
+void seekTailLandingIsSmooth() {
+  auto sineTape = tone("song1", 92.0, 14.0);
+  std::shared_ptr<TapeSource> flatTape;
+  {
+    std::vector<float> pcm(size_t(700000) * 2, 0.19f);  // loud DC: at a peak everywhere, no zero-crossing
+    flatTape = std::make_shared<TapeSource>();
+    flatTape->openOwned(std::move(pcm), kRate, "flat");
+  }
+  const char* kindNames[] = {"seek", "move-skip", "move", "second-seek"};
+  const int64_t limit = 172800;  // 3600 ms: sine92 sample there is 0.1902, flat is 0.19
+  for (const auto& tape : {sineTape, flatTape}) {
+    const int latency = [&] { OutputRing r; return r.engine.limiterLatencyFrames(); }();
+    const int64_t aheads[] = {0, 1, 2, 3, 100, latency - 1, latency, latency + 1, 480, 1439, 1440, 2879, 2880};
+    for (int k = 0; k < 4; ++k) {
+      const int wanted = k == 1 ? OutputRing::kSkip : OutputRing::kSeek;
+      for (int64_t ahead : aheads) {
+        if (ahead > wanted && k != 1) continue;
+        OutputRing ring;
+        ring.requestMove(tape, 0, false, 1.f, 1);
+        CHECK(ring.flushMove());
+        while (ring.ready.load() - ring.played.load() < OutputRing::kFrames && ring.produce()) {}
+        const int64_t ready0 = ring.ready.load();
+        if (ahead > ready0 - 4800) continue;
+        const int64_t at = ready0 - ahead;
+        ring.advance(at);
+        float prev = at > 0 ? ring.data(at - 1)[0] : 0.f;
+        if (k == 3) {  // second seek mid-fade: land once with a full tail, consume one block
+          CHECK(ring.flushSeekActive(tape->id(), 100000, 1.f, 1));
+          CHECK(ring.produce());
+          ring.advance(ring.ready.load());
+          prev = ring.data(ring.played.load() - 1)[0];
+        }
+        const int64_t readyOld = ring.ready.load();
+        bool ok = false;
+        if (k == 1) { ring.requestMove(tape, limit, true, 1.f, 2); ok = ring.flushMove(); }
+        else if (k == 2) { ring.requestMove(tape, limit, false, 1.f, 2); ok = ring.flushMove(); }
+        else ok = ring.flushSeekActive(tape->id(), limit, 1.f, 1);  // seek and second-seek
+        CHECK(ok);
+        if (!ok) continue;
+        for (int b = 0; b < 20; ++b) ring.produce();
+        float worst = 0.f;
+        uint64_t hash = 1469598103934665603ull;
+        for (int64_t i = 0; i < 2880; ++i) {
+          const float x = ring.data(readyOld + i)[0];
+          CHECK(std::isfinite(x));
+          worst = std::max(worst, std::abs(x - prev));
+          prev = x;
+          uint32_t bits; std::memcpy(&bits, &x, 4);
+          hash = (hash ^ bits) * 1099511628211ull;
+        }
+        std::printf("SEEKLAND kind=%s tape=%s ahead=%lld maxStep=%.7f hash=%016llx\n",
+                    kindNames[k], tape->id().c_str(), (long long)ahead, worst, (unsigned long long)hash);
+        CHECK(worst <= kClick);
+      }
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   const int seeds = argc > 1 ? std::atoi(argv[1]) : 200;
   const unsigned first = argc > 2 ? unsigned(std::atoi(argv[2])) : 1;
   duplicateDecksAreTokenIdentified();
   seekWithdrawsALateMix();
   takeoverFollowsFiltersAndStems();
+  seekTailLandingIsSmooth();
   int failed = directedFailures;
   long mixes = 0, fades = 0, gaps = 0, checked = 0, late = 0;
   for (unsigned s = first; s < first + unsigned(seeds); ++s) {
