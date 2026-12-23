@@ -1137,11 +1137,16 @@ bool ContinuousEngine::releaseTapeRange(TapeSource::FileKey file, const std::vec
   const auto* tape = mappings.front();
   tape->syncPages(from, to);
   // The write-back can take long enough for playback to have resumed and moved: ask again.
-  for (const auto& window : tapeKeepWindows(file))
+  // Newer kernels cache a file in blocks of many pages and evict only whole ones. The block across the previous
+  // step's end stayed then: reach back over it, but never into a window that is kept.
+  int64_t evictFrom = from - kIdleReleaseFrames;
+  for (const auto& window : tapeKeepWindows(file)) {
     if (window.first < to && window.second > from) return false;
+    if (window.second <= from) evictFrom = std::max(evictFrom, window.second);
+  }
   // All mappings first. A page still mapped by the other deck of the same song would survive the eviction.
   for (const auto* mapping : mappings) mapping->unmapPages(from, to);
-  tape->evictPages(from, to);
+  tape->evictPages(evictFrom, to);
   return true;
 }
 
