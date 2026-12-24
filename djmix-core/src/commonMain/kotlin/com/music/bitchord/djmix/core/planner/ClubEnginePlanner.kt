@@ -1698,7 +1698,21 @@ internal object ClubEnginePlanner {
             60_000 / out.bpm.takeIf { it > 1 }.orDefault(120.0) / move.outgoingRate
         val incomingBeat = 60_000 / incoming.bpm.takeIf { it > 1 }.orDefault(120.0) / move.incomingRate
         val incomingNativeBeat = incomingBeat * move.incomingRate
-        val autoTrim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
+        val autoTrim = if (trueDD) {
+            // Match B's drop level to A's drop level (the reference shape), not whole-song
+            // loud sections: mean short-term LUFS over the 4 bars after each verified drop.
+            fun dropLufs(track: TrackAnalysisV3, atMs: Long): Float? {
+                val values = (1..16).mapNotNull { track.shortTermLufsAt(atMs + it * 500L) }
+                return if (values.isEmpty()) null else values.average().toFloat()
+            }
+            val outDrop = verifiedOutByRise.firstOrNull()
+            val inDrop = verifiedInByRise.firstOrNull()
+            val la = outDrop?.let { dropLufs(out, it.timeMs) }
+            val lb = inDrop?.let { dropLufs(incoming, it.timeMs) }
+            if (la != null && lb != null && (la - lb).isFinite()) (la - lb).coerceIn(-12f, 12f)
+            else (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
+                .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        } else (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
             .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
         val settleRunwayMs = maxOf((move.tempoGlide?.settleSeconds ?: 0.0) * 1_030,
             if (compact) incomingNativeBeat else maxOf(8 * incomingNativeBeat,
