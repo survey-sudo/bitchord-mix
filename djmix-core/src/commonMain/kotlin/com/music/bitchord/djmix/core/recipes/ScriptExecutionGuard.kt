@@ -158,7 +158,12 @@ object ScriptExecutionGuard {
                 if (abs(positionAt(d, releaseFrame) - releaseAt) > .5) return "loop_release_clock_mismatch"
                 val loopFrames = (d.loopEndFrame - d.loopStartFrame).toDouble()
                 val cycles = ((releaseAt - d.loopStartFrame) / loopFrames).roundToLong()
-                if (cycles < 1 || abs(releaseAt - d.loopStartFrame - cycles * loopFrames) > 2.0) {
+                // A release exactly at the landing needs no cycle alignment: the deck is cut
+                // there, so letting go mid-cycle (dip-cut loops resume 77ms before the cycle
+                // boundary) is masked by the cut. Mid-overlap releases must stay aligned.
+                val strikeSec = (plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0
+                val atLanding = until >= strikeSec - 0.005
+                if (!atLanding && (cycles < 1 || abs(releaseAt - d.loopStartFrame - cycles * loopFrames) > 2.0)) {
                     return "loop_release_not_cycle_aligned"
                 }
                 return null
@@ -334,6 +339,21 @@ object ScriptExecutionGuard {
                     ramp.endFrame > deck.knotFrames.last() || ramp.endFrame <= ramp.startFrame ||
                     ramp.startRate !in MIN_RATE..MAX_RATE || ramp.endRate !in MIN_RATE..MAX_RATE
                 ) return choreography("vc108_tempo_ramp")
+            }
+            // Scheduled riser-chop repeats (hook-and-drop shape only): segment ends must lie
+            // inside the declared loop, seams must ring inside decoded audio. Anything else
+            // keeps the steady whole-loop path; ordinary short loops are unaffected.
+            val schedEnds = config.loopScheduleEnds
+            val schedSeams = config.loopScheduleSeams
+            if (schedEnds.isNotEmpty() || schedSeams.isNotEmpty()) {
+                val loopLen = deck.loopEndFrame - deck.loopStartFrame
+                if (schedEnds.size != schedSeams.size || schedEnds.size > 64 ||
+                    schedEnds.any { it <= 0 || it > loopLen } ||
+                    schedSeams.any { it < 0 } || (schedSeams.isNotEmpty() && schedSeams[0] != 0L) ||
+                    schedSeams.indices.any { k ->
+                        k > 0 && deck.loopStartFrame + schedEnds[k - 1] + schedSeams[k] > deck.frameCount
+                    }
+                ) return choreography("vc108_loop_schedule")
             }
         }
         return null

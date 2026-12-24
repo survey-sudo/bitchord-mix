@@ -81,6 +81,10 @@ struct Vc108DeckSettings {
   int64_t loopEndFrame = -1;
   int64_t loopReleaseFrame = -1;
   bool splitTimelineLoopCarry = false;
+  /** Riser-chop scheduled repeats: per-segment source lengths from the loop start and the
+   *  seam ring (frames) at each segment start after the first. Empty = steady repeats. */
+  std::vector<int64_t> loopScheduleEnds;
+  std::vector<int64_t> loopScheduleSeams;
 };
 
 struct Vc108RackSettings {
@@ -384,6 +388,27 @@ struct Deck {
   int64_t loopEnd = 0;
   double releaseAt = 1e18;
 
+  /** Prepared riser-chop schedule: segment ends (source frames from loopStart), seam rings at
+   *  segment starts, cumulative unwrapped segment starts, and the 4 ms head-entry frames.
+   *  Empty ends = steady whole-loop repeats (legacy path, bit-identical). */
+  std::vector<int64_t> schedEnds;
+  std::vector<int64_t> schedSeams;
+  std::vector<int64_t> schedStarts;
+  int64_t schedEntryFrames = 192;
+  void prepareLoopSchedule(double sampleRate);
+  bool scheduledSegment(int64_t unwrapped, int64_t& seg, int64_t& pos) const;
+
+  /** Prepared true-low-band of the seam tail (zero-phase FIR, stereo interleaved), covering
+   *  region frames [seamLowStart, seamLowStart + seamLow.size()/2). Filled once when the loop
+   *  is prepared for a long asymmetric seam; empty (no duck) for short seams. */
+  std::vector<float> seamLow;
+  int64_t seamLowStart = 0;
+  void prepareSeamLowBand(double sampleRate);
+  float seamLowAt(int64_t regionFrame, int channel, float fallback) const {
+    const int64_t i = regionFrame - seamLowStart;
+    return (i >= 0 && i < int64_t(seamLow.size() / 2)) ? seamLow[size_t(i) * 2 + channel] : fallback;
+  }
+
   /** Beat knots: mix frames, and the unwrapped position heard then (in region samples). */
   std::vector<double> knotTimes;
   std::vector<double> knotPositions;
@@ -603,6 +628,10 @@ class Renderer {
 
   /** Call once both decks are filled in, before the first [render]. */
   void prepare();
+  /** Prepare asymmetric-seam low bands on the calling (control) thread. Idempotent:
+   *  decks whose band is ready or whose tape span is not decoded yet are skipped.
+   *  Must be called after decks are bound/decoded and before any render. */
+  void prepareSeamLowBands();
 
   /**
    * Beat-synced through-zero jet flanger on [index]'s tail.

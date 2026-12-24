@@ -193,11 +193,32 @@ internal fun TransitionPlanV1.outgoingRhythmAt(ms: Double): Long {
     val start = move.outgoingLoopStartSec?.times(1000)?.roundToLong() ?: return source
     val length = (move.outgoingLoopEndSec?.times(1000)?.roundToLong() ?: return source) - start
     val until = move.outgoingLoopReleaseMixSec?.times(1000) ?: return source
+    // Scheduled riser-chop repeats: each segment restarts at the loop attack; past the last
+    // scheduled segment the source continues naturally through the open final beat.
+    val lensMs = move.loopRepeatLensSec?.map { it * 1000.0 }
+    if (!lensMs.isNullOrEmpty() && length > 0 && source >= start) {
+        return scheduledSourcePosition(start.toDouble(), lensMs, source.toDouble()).roundToLong()
+    }
     return when {
         source < start || length <= 0 -> source
         ms < until -> start + (source - start) % length
         else -> start + length + (source - outgoingAt(until))
     }
+}
+
+/** Maps an absolute (virtual) source position through scheduled riser-chop repeats. */
+internal fun scheduledSourcePosition(startMs: Double, lensMs: List<Double>, sourceMs: Double): Double {
+    var elapsed = sourceMs - startMs
+    if (elapsed < 0.0) return sourceMs
+    var lastLenMs = 0.0
+    for (lenMs in lensMs) {
+        if (elapsed < lenMs) return startMs + elapsed
+        elapsed -= lenMs
+        lastLenMs = lenMs
+    }
+    // Past the last repeat the source continues from the end of that repeat (the open
+    // final beat), matching native Deck::sampleAt's last-segment walk.
+    return startMs + lastLenMs + elapsed
 }
 
 internal fun acousticRoughness(request: PlannerRequest, plan: TransitionPlanV1, ms: Double): Double? {
@@ -928,7 +949,25 @@ object AcousticMixVerifier {
                 plan, request.outTrack, request.inTrack, shared)
             shared.coincidenceTimes(outBeatSec, inBeatSec, bridgeAnchor / 1000)
         }?.map { it * 1000 } ?: generateSequence(bridgeAnchor) { it + coincidence }
-        return observations.takeWhile { it <= plan.overlapDurationMs }.mapNotNull { time ->
+        // Observations stop at the outgoing loop's release: past it the deck has let go of
+        // the loop (and is cut at the landing), so its resume position is not loop groove.
+        // A dip-cut loop resumes mid-beat by design; counting that sample reported a
+        // spurious constant lag at the boundary only.
+        val loopReleaseMs = move.outgoingLoopReleaseMixSec?.times(1000)
+        val bound = minOf(plan.overlapDurationMs.toDouble(), loopReleaseMs ?: Double.MAX_VALUE)
+        // Scheduled repeats: the final open beat continues the source past the last
+        // repeat's end, so its kicks sit half a beat off the shared grid by design.
+        // Lag evidence covers the scheduled repeats; the strike itself is event-checked.
+        val scheduledEndMs = if (!move.loopRepeatLensSec.isNullOrEmpty() && tempoClock != null) {
+            val startSec = move.outgoingLoopStartSec
+            if (startSec != null) tempoClock.mixTimeAtAdvance(DeckTarget.OUT,
+                (startSec - plan.frozenExitMs / 1000.0) + move.loopRepeatLensSec.sum()) * 1000.0
+            else null
+        } else null
+        return observations.takeWhile { time ->
+            time <= bound && (loopReleaseMs == null || time < loopReleaseMs) &&
+                (scheduledEndMs == null || time < scheduledEndMs)
+        }.mapNotNull { time ->
             val a = plan.outgoingRhythmAt(time)
             val b = plan.incomingAt(time)
             val beatA = MusicalEventAlignment.detectedBeatAt(out, a.toDouble(), request.outTrack.bpm) ?: return@mapNotNull null

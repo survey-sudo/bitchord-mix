@@ -553,7 +553,14 @@ internal object MaestroJointRanker {
                     firstHookRejection = rejection
                 }
                 rejection == null
-            }.sortedByDescending { (plan, score) -> score.total + craftBonus(plan) }
+            }.sortedByDescending { (plan, score) -> score.total + craftBonus(plan) +
+                // Hook-and-drop loop choice: phrase-isolated loops (decaying adlib phrases) beat
+                // bars cut out of continuous singing. HOOK_BUILD_DROP only; totals gate nothing here.
+                if (plan.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP)
+                    0.30 * CraftPlanner.loopIsolation(request.outTrack,
+                        ((plan.choreography?.outgoingLoopStartSec ?: 0.0) * 1000).toLong(),
+                        ((plan.choreography?.outgoingLoopEndSec ?: 0.0) * 1000).toLong())
+                else 0.0 }
             upgrades.sortedByDescending { aligned(it.first) } + earned + safe +
                 ordinary.filter { it !in earned } + floors.filter { it !in safe }
         }

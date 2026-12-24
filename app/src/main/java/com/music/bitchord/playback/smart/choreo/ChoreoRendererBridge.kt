@@ -249,7 +249,7 @@ internal object ChoreoRendererBridge {
             check(renderer.setVc108Rack(rack.copy(unified = true))) { "Native renderer rejected ClubEngine rack or lanes" }
             listOf(rack.outgoing, rack.incoming).forEachIndexed { index, deck ->
                 check(applyVc110SoundDesign(renderer, index, deck.riserImpactEnabled, deck.riserImpactFrame, deck.muffleWarmth,
-                    lowCutSkirt = deck.lowCutSkirt)) {
+                    microCrossfadeMs = deck.microCrossfadeMs, lowCutSkirt = deck.lowCutSkirt)) {
                     "Native renderer rejected ClubEngine deck sound"
                 }
             }

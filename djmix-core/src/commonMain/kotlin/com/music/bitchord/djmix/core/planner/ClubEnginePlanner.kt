@@ -19,6 +19,7 @@ import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
 import com.music.bitchord.djmix.core.contracts.LinkedBassEdge
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
+import com.music.bitchord.djmix.core.contracts.PayoffKind
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_ENTRY_SKIP_SECONDS
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
 import com.music.bitchord.djmix.core.contracts.RefusalReason
@@ -49,6 +50,8 @@ internal object ClubEnginePlanner {
     const val NORMAL_PLACEMENTS_PER_MODE = 12
     private const val SECTION_ATTEMPTS = 4
     const val COMPACT_PLACEMENTS_PER_MODE = 6
+    /** Bars of muffled B before A's hook loop starts repeating (both decks advance naturally). */
+    private const val HOOK_PREROLL_BARS = 4
     /**
      * Craft 7 separated-drum lead on key clashes. Off: on three real pairs the stem never beat the
      * dry band masks by the required 10 dB, and the gain-matched check failed too. The interpreter
@@ -748,11 +751,17 @@ internal object ClubEnginePlanner {
                 continue
             }
             if (tease == 4 && gap > MarriedTiming.TIGHT_GAP && !shortMask) continue
-            val typical = MarriedTiming.of(out.bpm, incoming.bpm, tease, carry, shortMask)
+            val typical = if (isHook) MarriedTiming.hookPreroll(out.bpm, incoming.bpm, tease, HOOK_PREROLL_BARS)
+                else MarriedTiming.of(out.bpm, incoming.bpm, tease, carry, shortMask)
             if (typical == null) {
                 if (isHook) ht?.hit("typical-timing")
                 continue
             }
+            // Landing anchors floor against the tease-only cue: a landing whose twelve-bar
+            // cue would fall below the cue floor still plays with a clamped pre-roll.
+            val typicalTeaseInLeadMs = if (isHook)
+                MarriedTiming.of(out.bpm, incoming.bpm, tease, carry, shortMask)?.inLeadMs ?: typical.inLeadMs
+            else typical.inLeadMs
             val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true, deckBAutoTrimDb = trim,
                 craft = blend)
             val runway = (1000 * maxOf(8 * inBeatSec, move.trimRecoverySeconds(inBeatSec))).roundToLong()
@@ -779,22 +788,34 @@ internal object ClubEnginePlanner {
                     // instead of silently discarding every earlier hook.
                     val share = if (out.durationMs > 300_000L) .50 else .55
                     val hard = hooks.filter {
-                        it.startMs >= exitFloor && it.endMs <= context.outEnd &&
+                        it.exitBeatMs >= exitFloor && it.endMs <= context.outEnd &&
                             it.startBar + tease >= share * (out.craft?.bars ?: 0)
                     }
-                    hard.filter { it.startMs >= landingFloor }.ifEmpty { hard }
-                        .let { preferred -> preferred.filter { it.startMs >= routineFloor }.ifEmpty { preferred } }
+                    hard.filter { it.exitBeatMs >= landingFloor }.ifEmpty { hard }
+                        .let { preferred -> preferred.filter { it.exitBeatMs >= routineFloor }.ifEmpty { preferred } }
                 } else {
                     // PHRASE_LOOP_CARRY keeps the hard exit/routine/landing take-off floor:
                     // it carries A's phrase under B's tease and never had a selection bug.
+                    // The reserved detector slot is hook-and-drop eligibility only: feeding
+                    // it to loop-carry shortened earned blends (survey-proven), so it never
+                    // anchors a carry.
                     hooks.filter {
-                        it.startMs >= maxOf(exitFloor, routineFloor, landingFloor) && it.endMs <= context.outEnd
+                        !it.reservedSlot &&
+                            it.startMs >= maxOf(exitFloor, routineFloor, landingFloor) && it.endMs <= context.outEnd
                     }
                 }
             } else hooks
             val pulsesOut = if (looping) {
-                flooredHooks.mapNotNull { hook ->
-                    val anchor = CraftAnchors.Anchor(hook.startBar, hook.startMs, hook.score.toDouble())
+                // Anchor budget is taken in list order: hook-and-drop candidates go most-isolated
+                // first so an isolated phrase loop is never crowded out by earlier continuous bars.
+                val orderedHooks = if (kind == CraftMove.HOOK_BUILD_DROP)
+                    flooredHooks.sortedByDescending { CraftPlanner.loopIsolation(out, it) } else flooredHooks
+                orderedHooks.mapNotNull { hook ->
+                    // Hook-and-drop prefers phrase-isolated loops (complete adlib phrases that
+                    // decay at their end) over bars cut out of continuous singing, at anchoring
+                    // and again at ranking; loop-carry keeps score order untouched.
+                    val anchor = CraftAnchors.Anchor(hook.startBar, hook.startMs, hook.score.toDouble() +
+                        if (kind == CraftMove.HOOK_BUILD_DROP) 0.5 * CraftPlanner.loopIsolation(out, hook) else 0.0)
                     // Only the looped hook slice repeats; check its beats without including unplayed lead-in bars.
                     val pulse = songA.at(hook.startMs, hook.startMs - 50, hook.endMs + 50).let {
                         if (it.evidence == SongPulse.Evidence.TOO_FEW_BEATS)
@@ -829,7 +850,7 @@ internal object ClubEnginePlanner {
             val craftCueFloor = if (isHook)
                 maxOf(incoming.recommendedCueInMs, request.inDecodeRangeMs?.startMs ?: 0L)
             else context.baseInFloor
-            val inFloored = inAnchors.filter { it.startMs - typical.inLeadMs >= craftCueFloor }
+            val inFloored = inAnchors.filter { it.startMs - typicalTeaseInLeadMs >= craftCueFloor }
             val pulsesIn = inFloored
                 .filter { CraftPlanner.landing(incoming, it, kind, trace) }
                 .mapNotNull { b ->
@@ -850,7 +871,22 @@ internal object ClubEnginePlanner {
                     val pulseB = pulses.second
                     val hook = hooks.firstOrNull { it.startMs == a.startMs }
                     val bpmA = hook?.let { 240000.0 * it.bars / (it.endMs - it.startMs) } ?: pulseA.bpm
-                    val timing = MarriedTiming.of(bpmA, pulseB.bpm, tease, carry, shortMask)
+                    // Pre-roll clamped to the runway both decks actually have above their
+                    // floors (cue floor for B, exit floors for A), so a late landing or an
+                    // early loop keeps its hook with a shorter muffled entry.
+                    val hookBeatIdx = if (isHook && hook != null) out.beatsMs.indexOf(hook.exitBeatMs) else -1
+                    val prerollBars = if (isHook && hook != null) {
+                        val landingBeatIdx = incoming.beatsMs.indexOfFirst { it >= pulseB.beatAtMs }
+                        val cueFloorIdx = incoming.beatsMs.indexOfFirst { it >= craftCueFloor }
+                        val availB = if (landingBeatIdx >= 0 && cueFloorIdx >= 0)
+                            (landingBeatIdx - tease * 4 - cueFloorIdx) / 4 else 0
+                        val exitFloorIdx = out.beatsMs.indexOfFirst { it >= maxOf(exitFloor, structurelessFloor) }
+                        val availA = if (hookBeatIdx >= 0 && exitFloorIdx >= 0)
+                            (hookBeatIdx - exitFloorIdx) / 4 else 0
+                        minOf(HOOK_PREROLL_BARS, availB, availA).coerceIn(0, HOOK_PREROLL_BARS)
+                    } else 0
+                    val timing = if (isHook) MarriedTiming.hookPreroll(bpmA, pulseB.bpm, tease, prerollBars)
+                        else MarriedTiming.of(bpmA, pulseB.bpm, tease, carry, shortMask)
                     if (timing == null) {
                         if (isHook) ht?.hit("pair-timing")
                         continue
@@ -859,7 +895,21 @@ internal object ClubEnginePlanner {
                         if (isHook) ht?.hit("pair-ratio")
                         continue
                     }
-                    val exit = hook?.startMs ?: (pulseA.beatAtMs.roundToLong() - timing.outLeadMs)
+                    // Exit stays on the loop's beat grid; a dip-shifted cut point moves only the
+                    // loop bounds (choreography below), so the first pass plays naturally
+                    // from the beat and every repeat lands back on the grid. Hook-and-drop
+                    // enters prerollBars earlier on the same grid: B is already audible
+                    // (muffled) while A plays forward into the loop, then opens over the loop.
+                    val hookExit = hook?.let { h ->
+                        if (isHook) {
+                            if (hookBeatIdx >= 4 * prerollBars) out.beatsMs[hookBeatIdx - 4 * prerollBars] else null
+                        } else h.exitBeatMs
+                    }
+                    if (isHook && hook != null && hookExit == null) {
+                        ht?.hit("pair-hook-preroll")
+                        continue
+                    }
+                    val exit = hookExit ?: (pulseA.beatAtMs.roundToLong() - timing.outLeadMs)
                     val cue = pulseB.beatAtMs.roundToLong() - timing.inLeadMs
                     // Under a loud A, B does not start from a mellow intro: it is teased from its groove, as in a blend.
                     // A hook build is the exception by design: B's quiet build bars are the runway the
@@ -882,10 +932,24 @@ internal object ClubEnginePlanner {
                         continue
                     }
                     val clock = timing.clock
+                    // Riser chop: repeats shorten over the build only on a verified rising
+                    // landing (the same DROP + positive tension + sub-rise evidence the hook
+                    // landing gate already requires); every other plan keeps steady repeats.
+                    val riserLens = if (isHook && hook != null) {
+                        val payoff = incoming.craft?.payoffs?.firstOrNull { it.bar == b.bar }
+                        if (payoff?.kind == PayoffKind.DROP && payoff.buildTension > 0f && payoff.subRiseDb >= 5.6f) {
+                            val beatSec = (hook.endMs - hook.startMs) / 1000.0 / (4.0 * hook.bars)
+                            MarriedTiming.riserChopLensBeats(tease * 4).map { it * beatSec }
+                                .takeIf { it.isNotEmpty() }
+                        } else null
+                    } else null
                     val tempo = move.copy(outgoingRate = timing.ratio, incomingRate = 1 / timing.ratio,
                         blendTempoClock = clock, tempoGlide = timing.glide,
                         outgoingLoopStartSec = hook?.startMs?.div(1000.0), outgoingLoopEndSec = hook?.endMs?.div(1000.0),
-                        outgoingLoopStartMixSec = hook?.let { 0.0 },
+                        outgoingLoopStartMixSec = hook?.let {
+                            if (isHook) clock.mixTimeAtAdvance(DeckTarget.OUT, prerollBars * 240.0 / bpmA) else 0.0
+                        },
+                        loopRepeatLensSec = riserLens,
                         outgoingLoopReleaseMixSec = hook?.let { clock.releaseSeconds })
                     val plan = TransitionPlanV1(
                         planId = "plan-${request.generation}-${recipe.id}-${kind.name.lowercase()}-$exit-$cue-${timing.releaseMs}",
@@ -906,9 +970,13 @@ internal object ClubEnginePlanner {
                         hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot,
                         lastPhraseDownbeatMs = pulseA.beatAtMs.roundToLong(),
                         recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0, "incomingBeatSec" to inBeatSec,
-                            "overlapBars" to (tease + carry).toDouble(), "teaseBars" to tease.toDouble(), "carryBars" to carry.toDouble()),
+                            "overlapBars" to (tease + carry + prerollBars).toDouble(),
+                            "teaseBars" to tease.toDouble(), "carryBars" to carry.toDouble(),
+                            "prerollBars" to prerollBars.toDouble()),
                         choreography = tempo,
-                        placementReasons = listOfNotNull("$kind: B teased $tease bars, lands on its phrase, A carried $carry bars",
+                        placementReasons = listOfNotNull(
+                            if (isHook) "$kind: B enters muffled $HOOK_PREROLL_BARS bars before A's loop, teased $tease bars to its drop, A carried $carry bars"
+                            else "$kind: B teased $tease bars, lands on its phrase, A carried $carry bars",
                             CandidateGenerator.ENTRY_GROOVE_TAG.takeIf { groove != null && abs(pulseB.beatAtMs - groove) <= 40 }))
                     // Same key, vocal and bass handling as every other blend.
                     val frozen = MusicalEventAlignment.freeze(plan, out, incoming)

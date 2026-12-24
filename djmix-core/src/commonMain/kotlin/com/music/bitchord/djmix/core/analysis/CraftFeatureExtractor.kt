@@ -312,6 +312,8 @@ object CraftFeatureExtractor {
         /** Strongest spectral flux in the first beat of the bar: the hit on the downbeat. */
         val hit = FloatArray(bars)
         val chroma = Array(bars) { FloatArray(PerBeatFeatures.CHROMA_BINS) }
+        /** Per-beat chroma rows (normalized), aligned with the beats list; filled by barChroma. */
+        val beatChroma = ArrayList<FloatArray>()
         val vec = FloatArray(bars * DIM)
         val payoff = FloatArray(bars); val subTerm = FloatArray(bars); val tension = FloatArray(bars); val subRise = FloatArray(bars)
         var core = 0f
@@ -571,6 +573,13 @@ object CraftFeatureExtractor {
                 }
                 PerBeatFeatures.normalizeChromaInPlace(crow)
             }
+            s.beatChroma.clear()
+            for (row in given) {
+                val copy = FloatArray(PerBeatFeatures.CHROMA_BINS)
+                for (k in 0 until min(PerBeatFeatures.CHROMA_BINS, row.size)) copy[k] = row[k]
+                PerBeatFeatures.normalizeChromaInPlace(copy)
+                s.beatChroma += copy
+            }
             return
         }
         val perBeat = PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs)
@@ -586,6 +595,13 @@ object CraftFeatureExtractor {
                 i++
             }
             PerBeatFeatures.normalizeChromaInPlace(crow)
+        }
+        s.beatChroma.clear()
+        for (row in perBeat) {
+            val copy = FloatArray(PerBeatFeatures.CHROMA_BINS)
+            for (k in 0 until min(PerBeatFeatures.CHROMA_BINS, row.size)) copy[k] = row[k]
+            PerBeatFeatures.normalizeChromaInPlace(copy)
+            s.beatChroma += copy
         }
     }
 
@@ -707,9 +723,17 @@ object CraftFeatureExtractor {
         }
         // Next four bars against the four before, but only where bar b itself carries the step and the bar before
         // had not already made it: otherwise the three bars ahead of a landing score the same as the landing.
+        // Window medians, not means: one near-silent bar inside the pre-window (a splice gap, a breath) drags
+        // the mean down and fakes a sub-bass "return" when the level merely comes back to where it was, while
+        // a real drop steps sustained over the whole pre-window body.
+        fun median4(a: FloatArray, from: Int): Float {
+            val w = floatArrayOf(a[from], a[from + 1], a[from + 2], a[from + 3])
+            w.sort()
+            return (w[1] + w[2]) * .5f
+        }
         fun step(a: FloatArray, b: Int): Float {
-            val pre = avg(a, b - 4, b)
-            val post = avg(a, b, b + 4)
+            val pre = median4(a, b - 4)
+            val post = median4(a, b)
             return min(post - pre, min(a[b] - pre, post - a[b - 1]))
         }
         val brightDb = FloatArray(s.bars) { 10f * kotlin.math.log10(s.bright[it] + 1e-6f) }
@@ -778,6 +802,7 @@ object CraftFeatureExtractor {
         val sims = s.sims!!
         val bars = s.bars
         val found = ArrayList<HookLoop>()
+        val isolated = ArrayList<Pair<Float, HookLoop>>()
         for (len in 1..2) for (start in s.bars / 2 until s.bars - len) {
             if ((start - s.phrase).mod(2) != 0) continue
             val from = s.start[start]
@@ -816,7 +841,79 @@ object CraftFeatureExtractor {
             val salience = clamp01(matches / 4f) * loud
             val score = .35f * repetition + .25f * seam + .20f * closure + .20f * salience
             if (score < .65f) continue
-            found += HookLoop(start, len, from, until, r2(score), r2(closure), r2(salience), r2(mean(s.vocal, start, start + len)))
+            val loop = HookLoop(start, len, from, until, r2(score), r2(closure), r2(salience), r2(mean(s.vocal, start, start + len)))
+            found += loop
+            // Phrase isolation: a short complete phrase that decays to near-silence at its end and
+            // enters on its own decay (voice already falling from the beat before, or quiet entry),
+            // not sung straight through. Adlib hooks sit there; cuts out of continuous singing do
+            // not. Recorded beside the candidate for the reserved slot below.
+            // A bar-aligned start sitting on its own voice attack is a phrase onset even when the
+            // new syllable is softer than the word before it; the valley+rise at the start is the
+            // evidence, so such a start needs only the peak saturation isolationOf already credits
+            // (peak/.30 reaches 1), not the higher absolute peak floor below.
+            val attack = voiceAttackBoundary(vocal50, from, max(1L, (until - from) / 4))
+            val isolation = isolationOf(vocal50, from, until, end, peak, attack = attack)
+            // Slot rank: isolation times how exactly the phrase repeats a bar later, per bar of
+            // length — short complete phrases that loop cleanly beat long or loose ones.
+            if (isolation >= .35f && (peak >= .35f || (attack && peak >= .30f))) isolated += (isolation * repetition / len) to loop
+        }
+        // Beat-offset candidates: whole bars starting on a pickup beat inside a bar. An adlib
+        // phrase often begins on the last beat of a bar (its attack landing just before the
+        // downbeat, decay ringing into the next bar), which a bar-aligned scan cannot represent.
+        // Scored with the same weights over the enclosing bars; eligible only for the reserved
+        // isolated slot, never for the score-kept top set loop-carry selects from.
+        for (b in s.bars / 2 until s.bars - 1) {
+            val barBeat = beatsMs.indexOfFirst { it >= s.start[b] }
+            if (barBeat < 0) continue
+            for (offset in 1..3) for (lenBeats in intArrayOf(4, 8)) {
+                val bi = barBeat + offset
+                if (bi + lenBeats >= beatsMs.size) continue
+                val from = beatsMs[bi]; val until = beatsMs[bi + lenBeats]
+                if (!steadyBeats(beatsMs, from, until)) continue
+                val spanBars = (offset + lenBeats + 3) / 4
+                if (b + spanBars > s.bars) continue
+                if ((b until b + spanBars).any { s.rms[it] < s.core - 6f }) continue
+                val end = mean(vocal50, (until - LAST_MS) / 20, until / 20)
+                var peak = 0f
+                for (i in (from / 20).toInt().coerceIn(0, vocal50.size) until (until / 20).toInt().coerceIn(0, vocal50.size)) peak = max(peak, vocal50[i])
+                if (end > .60f && end > .75f * peak) continue
+                val closure = when {
+                    peak < .25f -> .90f
+                    end < .25f || end <= .55f * peak -> 1f
+                    else -> 1f - clamp01(end)
+                }
+                if (closure < .65f) continue
+                val iso = isolationOf(vocal50, from, until, end, peak)
+                if (iso < .35f || peak < .35f) continue
+                // Beat-level repetition: mean per-beat chroma cosine against the same-offset
+                // beats one bar later/earlier — an adlib that repeats identically scores ~1.
+                fun beatCos(i: Int, j: Int): Float {
+                    if (i !in s.beatChroma.indices || j !in s.beatChroma.indices) return 0f
+                    var dot = 0f
+                    for (k in s.beatChroma[i].indices) dot += s.beatChroma[i][k] * s.beatChroma[j][k]
+                    return dot
+                }
+                val beatRep = max(
+                    (0 until lenBeats).map { beatCos(bi + it, bi + 4 + it) }.average().toFloat(),
+                    (0 until lenBeats).map { beatCos(bi + it, bi - 4 + it) }.average().toFloat(),
+                )
+                val repetition = max(
+                    (0 until spanBars).map { i -> if (b + 1 + i < s.bars) sims[(b + i) * bars + b + 1 + i].coerceIn(0f, 1f) else 0f }.average().toFloat(),
+                    (0 until spanBars).map { i -> if (b - 1 + i >= 0) sims[(b + i) * bars + b - 1 + i].coerceIn(0f, 1f) else 0f }.average().toFloat(),
+                )
+                val seam = if (b + 1 < s.bars) s.alike(b, b + 1) else 0f
+                var matches = 0
+                for (j in 0 until s.bars) if (abs(j - b) >= 1 && sims[b * bars + j].coerceIn(0f, 1f) >= .85f) matches++
+                var level = 0f
+                for (bb in b until b + spanBars) level += s.rms[bb]
+                val loud = clamp01((level / spanBars - s.core + 6f) / 6f)
+                val salience = clamp01(matches / 4f) * loud
+                val score = .35f * repetition + .25f * seam + .20f * closure + .20f * salience
+                if (score < .65f) continue
+                val spanVocal = r2(mean(s.vocal, b, b + spanBars))
+                isolated += (iso * beatRep / (lenBeats / 4)) to HookLoop(b, lenBeats / 4, from, until, r2(score), r2(closure), r2(salience),
+                    spanVocal, offset)
+            }
         }
         val kept = ArrayList<HookLoop>()
         // Generation order by descending score, ties to the earlier candidate: the
@@ -832,7 +929,133 @@ object CraftFeatureExtractor {
             val l = found[idx]
             if (kept.size < MAX_LOOPS && kept.none { l.startBar < it.startBar + it.bars && it.startBar < l.startBar + l.bars }) kept += l
         }
+        // Reserved slot: the best-ranked phrase-isolated candidate the score ranking capped out,
+        // appended last so score-kept loops (and loop-carry selection over them) are unchanged.
+        // The planner prefers it only for hook-and-drop builds over continuous bars. Before a
+        // candidate may take the slot its cut point is moved to the nearest clear vocal dip
+        // around the start (see dipShifted): a whole-bar loop may be cut at any phase because
+        // its period stays a whole number of beats. Candidates without a clear dip are skipped
+        // (low confidence: no optional vocal loop from them); if none qualifies, no slot is
+        // reserved and behaviour is exactly the score-kept top set.
+        // Downbeat-attack candidates (bar-aligned starts on their own voice attack) are tried
+        // before pickup-beat candidates: the planner's exit and landing geometry is phrase
+        // based, so a phrase-start ad-lib beats a mid-bar cut whenever one qualifies.
+        val ranked = isolated
+            .filter { it.second.startBeatInBar > 0 || (it.second.startBar - s.phrase).mod(4) == 0 }
+            .sortedByDescending {
+                val loop = it.second
+                val downbeatAttack = loop.startBeatInBar == 0 &&
+                    voiceAttackBoundary(vocal50, loop.startMs, max(1L, (loop.endMs - loop.startMs) / 4))
+                (if (downbeatAttack) 1 else 0).toFloat() * 1024f + it.first
+            }
+        for ((_, cand) in ranked) {
+            val shifted = dipShifted(s, beatsMs, vocal50, cand) ?: continue
+            if (kept.none { shifted.startMs < it.endMs && it.startMs < shifted.endMs })
+                kept += shifted.copy(reservedSlot = true)
+            break
+        }
         s.loops = kept
+    }
+
+    /** Move a loop's cut point to the nearest clear vocal dip around its start, keeping its
+     *  whole-bar length (start and end shift together; grid period unchanged). The dip must sit
+     *  at the start itself (within two 20 ms frames, the same tolerance as the voice-attack
+     *  test) and rise out of the valley: a valley hunted later in the beat lands inside the
+     *  previous word and repeats its tail. A clear dip is a smoothed-voice valley at most half
+     *  the higher of the voice peaks within one beat before it and after it, with decayed voice
+     *  at the shifted end. Returns null (low confidence) when no such dip exists at the start.
+     *  Lyrics, when present, may veto a cut crossing a neighbouring word but never prove
+     *  isolation; no lyric source is consulted here. */
+    private fun dipShifted(s: Song, beatsMs: List<Long>, vocal50: FloatArray, loop: HookLoop): HookLoop? {
+        // A bar-aligned candidate already cuts on the downbeat grid, which is its phrase attack;
+        // only pickup-beat cuts may move, and only to a valley at the beat itself.
+        if (loop.startBeatInBar == 0) return loop
+        val beatMs = max(1L, (loop.endMs - loop.startMs) / (loop.bars * 4))
+        fun frame(ms: Long) = (ms / 20).toInt().coerceIn(0, vocal50.size - 1)
+        val startI = frame(loop.startMs)
+        val loI = max(0, startI - 2); val hiI = min(vocal50.size - 1, startI + 2)
+        if (hiI - loI < 3) return null
+        var dipI = loI; var dipV = Float.MAX_VALUE
+        for (i in loI..hiI) {
+            val v = smoothedVoice(vocal50, i)
+            if (v < dipV) { dipV = v; dipI = i }
+        }
+        // Rising out of the valley: a start still falling into its previous word's tail is not a cut.
+        if (dipI + 1 >= vocal50.size || smoothedVoice(vocal50, dipI + 1) < dipV) return null
+        var peakBefore = 0f; var peakAfter = 0f
+        for (i in frame(dipI * 20L - beatMs)..dipI) peakBefore = max(peakBefore, smoothedVoice(vocal50, i))
+        for (i in dipI..frame(dipI * 20L + beatMs)) peakAfter = max(peakAfter, smoothedVoice(vocal50, i))
+        if (dipV > .5f * max(peakBefore, peakAfter)) return null
+        val dipMs = dipI * 20L + 10
+        val shift = dipMs - loop.startMs
+        val newEnd = loop.endMs + shift
+        val endV = mean(vocal50, (newEnd - LAST_MS) / 20, newEnd / 20)
+        if (endV > .25f) return null
+        var bar = s.start.binarySearch(dipMs)
+        bar = if (bar >= 0) bar else -bar - 2
+        if (bar !in 0 until s.bars) return null
+        val barBeat0 = beatsMs.indexOfFirst { it >= s.start[bar] }
+        val beatIdx = beatsMs.indexOfLast { it <= dipMs }
+        if (barBeat0 < 0 || beatIdx < barBeat0) return null
+        var offset = beatIdx - barBeat0
+        var startBar = bar
+        if (offset == 4) { startBar = bar + 1; offset = 0 }
+        if (offset !in 0..3 || startBar !in 0 until s.bars) return null
+        return loop.copy(startBar = startBar, startMs = dipMs, endMs = newEnd, startBeatInBar = offset,
+            beatStartMs = loop.exitBeatMs)
+    }
+
+    /** Phrase isolation of a loop span (shared shape with the planner's copy): decays at its end,
+     *  contains a phrase peak, and enters on decay or quiet rather than sung straight through.
+     *  A start that sits on its own voice attack (a clear valley at the start followed by a
+     *  rise) is entering on a new syllable, so the louder word ringing before it is not held
+     *  material; any other start keeps the plain entry measure. */
+    private fun isolationOf(vocal50: FloatArray, from: Long, until: Long, end: Float, peak: Float, attack: Boolean = false): Float {
+        val beatMs = max(1L, (until - from) / 4)
+        val start150 = mean(vocal50, from / 20, (from + 150) / 20)
+        var prePeak = 0f
+        for (i in ((from - beatMs) / 20).toInt().coerceIn(0, vocal50.size) until (from / 20).toInt().coerceIn(0, vocal50.size)) prePeak = max(prePeak, vocal50[i])
+        val entry = if (attack) 1f else clamp01(1f - start150 / max(prePeak, .30f))
+        return clamp01(1f - end / .35f) * clamp01(peak / .30f) * entry
+    }
+
+    /**
+     * True when [fromMs] falls on a new voice attack: in the two 20 ms frames either side of
+     * the start (the tolerance covers frame quantisation, 3-frame smoothing and stored-grid
+     * error, measured ~16 ms against hit edges) the smoothed voice reaches a valley at the
+     * start itself, at most half the louder of the surrounding peaks within one beat either
+     * side, rises out of that valley immediately, and reaches at least a quarter and .05
+     * presence above it within a beat. A valley later in the beat is the previous word's tail
+     * (or the new word's own decay) and does not count: the start must sit on the boundary.
+     * The previous syllable may be louder than the new one (a release into an ad-lib); the
+     * valley at the start marks the boundary, not silence. A plain release with no voice
+     * after it is not an attack.
+     */
+    internal fun voiceAttackBoundary(vocal50: FloatArray, fromMs: Long, beatMs: Long): Boolean {
+        if (vocal50.isEmpty()) return false
+        fun frame(ms: Long) = (ms / 20).toInt().coerceIn(0, vocal50.size - 1)
+        val startI = frame(fromMs)
+        val loI = max(0, startI - 2); val hiI = min(vocal50.size - 1, startI + 2)
+        if (hiI - loI < 3) return false
+        var dipI = loI; var dipV = Float.MAX_VALUE
+        for (i in loI..hiI) {
+            val v = smoothedVoice(vocal50, i)
+            if (v < dipV) { dipV = v; dipI = i }
+        }
+        // Rising out of the valley at the start: a start still falling into the previous
+        // word's tail (its window minimum is a frame it has not reached yet) is not an attack.
+        if (dipI + 1 >= vocal50.size || smoothedVoice(vocal50, dipI + 1) < dipV) return false
+        var peakBefore = 0f; var peakAfter = 0f
+        for (i in frame(dipI * 20L - beatMs)..dipI) peakBefore = max(peakBefore, smoothedVoice(vocal50, i))
+        for (i in dipI..frame(dipI * 20L + beatMs)) peakAfter = max(peakAfter, smoothedVoice(vocal50, i))
+        if (dipV > .5f * max(peakBefore, peakAfter)) return false
+        return peakAfter >= max(dipV * 1.25f, dipV + .05f)
+    }
+
+    private fun smoothedVoice(vocal50: FloatArray, i: Int): Float {
+        var sum = 0f; var n = 0
+        for (j in i - 1..i + 1) if (j in vocal50.indices) { sum += vocal50[j]; n++ }
+        return sum / max(1, n)
     }
 
     private fun mean(a: FloatArray, from: Int, until: Int): Float {

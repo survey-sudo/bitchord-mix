@@ -952,6 +952,22 @@ object RecipeInterpreter {
                     DjTechnique.STAGGERED_STEM_SHUFFLE))) ||
             erbVocalFallback || plan.recipeParams["erbVocalFallback"] == 1.0
         ) STEM_ERB_FALLBACK_UNMASK_AMOUNT else 0f
+        // Scheduled riser-chop repeats (hook-and-drop only): segment lengths and seam rings in
+        // region frames. The first segment is four beats by construction, which sets the beat.
+        val schedLens = move.loopRepeatLensSec
+        val loopLenFrames = geometry.out.loopEndFrame - geometry.out.loopStartFrame
+        val schedPair: Pair<List<Long>, List<Long>> = if (schedLens != null && schedLens.isNotEmpty() && loopLenFrames > 0) {
+            val beatFrames = schedLens.first() * sampleRate / 4.0
+            val ends = schedLens.map { (it * sampleRate).roundToLong() }
+            val seams = ends.indices.map { k ->
+                if (k == 0 || beatFrames <= 0.0) 0L else {
+                    val prevBeats = ends[k - 1] / beatFrames
+                    val seamBeats = if (prevBeats >= 1.0) minOf(.75, prevBeats * .5) else .12
+                    (seamBeats * beatFrames).roundToLong().coerceIn(0L, ends[k - 1])
+                }
+            }
+            if (ends.all { it in 1..loopLenFrames }) ends to seams else emptyList<Long>() to emptyList()
+        } else emptyList<Long>() to emptyList()
         return Vc108RackConfig(
             beatSec = beatSec.coerceIn(.1, 4.0),
             vocalUnmaskAmount = vocalUnmaskAmount,
@@ -1001,6 +1017,12 @@ object RecipeInterpreter {
                 vocalMatchDb = move.outgoingVocalMatchDb,
                 // The outgoing long-sweep/craft LPF24 is a plain crossover: the warmth bell is for muffle moves only.
                 muffleWarmth = if (curves?.longSweep == true || craft != null) 0f else 1f,
+                // Hook-and-drop seams ring the previous tail half a beat under the new head;
+                // the native asymmetric join keeps the head attack clean and lows single-owner.
+                // Every other move keeps the 5 ms micro-seam.
+                microCrossfadeMs = if (craft?.move == com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP) (beatSec * 500.0).coerceIn(32.0, 500.0) else 5.0,
+                loopScheduleEnds = schedPair.first,
+                loopScheduleSeams = schedPair.second,
                 lowCutSkirt = craft != null || plan.recipeParams["bassSkirtOut"] == 1.0,
                 splitTimelineLoopCarry = move.bedCarry != null || move.splitTimelineLoopCarry,
                 riserPitchClass = pitchClass,
