@@ -158,7 +158,16 @@ object MusicalEventAlignment {
         if (out == null && incoming == null) return Report(false, null, null)
         val strikeMs = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
         return Report(true,
-            sourceAt(geometry.out, strikeMs, sampleRate)?.let { source -> out?.let { withinLoop(plan, source - it) } },
+            sourceAt(geometry.out, strikeMs, sampleRate)?.let { source ->
+                out?.let { target ->
+                    val lens = plan.choreography?.loopRepeatLensSec
+                    val startMs = plan.choreography?.outgoingLoopStartSec?.times(1000)
+                    if (!lens.isNullOrEmpty() && startMs != null) {
+                        val mapped = scheduledSourcePosition(startMs, lens.map { it * 1000.0 }, source)
+                        mapped - target
+                    } else withinLoop(plan, source - target)
+                }
+            },
             sourceAt(geometry.inbound, strikeMs, sampleRate)?.let { source -> incoming?.let { source - it } })
     }
 

@@ -197,18 +197,24 @@ internal fun TransitionPlanV1.outgoingRhythmAt(ms: Double): Long {
     // scheduled segment the source continues naturally through the open final beat.
     val lensMs = move.loopRepeatLensSec?.map { it * 1000.0 }
     if (!lensMs.isNullOrEmpty() && length > 0 && source >= start) {
-        var elapsed = (source - start).toDouble()
-        for (lenMs in lensMs) {
-            if (elapsed < lenMs) return start + elapsed.roundToLong()
-            elapsed -= lenMs
-        }
-        return start + elapsed.roundToLong()
+        return scheduledSourcePosition(start.toDouble(), lensMs, source.toDouble()).roundToLong()
     }
     return when {
         source < start || length <= 0 -> source
         ms < until -> start + (source - start) % length
         else -> start + length + (source - outgoingAt(until))
     }
+}
+
+/** Maps an absolute (virtual) source position through scheduled riser-chop repeats. */
+internal fun scheduledSourcePosition(startMs: Double, lensMs: List<Double>, sourceMs: Double): Double {
+    var elapsed = sourceMs - startMs
+    if (elapsed < 0.0) return sourceMs
+    for (lenMs in lensMs) {
+        if (elapsed < lenMs) return startMs + elapsed
+        elapsed -= lenMs
+    }
+    return startMs + elapsed
 }
 
 internal fun acousticRoughness(request: PlannerRequest, plan: TransitionPlanV1, ms: Double): Double? {
