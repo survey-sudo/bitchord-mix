@@ -61,6 +61,19 @@ class MaestroJointRankerTest {
     }
 
     @Test
+    fun crossingFiltersHalvesACleanMarriedBlendOnlyWhenCompetitive() {
+        val request = request()
+        val short = entry("short-blend", overlapMs = 9_000, total = .30, parts = mapOf("stitch" to 1.0))
+        val married = married("married-8-8", 8, 8, overlapMs = 30_555, total = .907)
+        fun crossing(total: Double) = entry("crossing-filters", overlapMs = 15_278, total = total,
+            craft = CraftBlend(CraftMove.CROSSING_FILTERS, 4, 4))
+        fun first(total: Double) = MaestroJointRanker.craftOrder(
+            request, listOf(married, crossing(total), short), null).first().first.planId
+        assertEquals("married-8-8", first(.424))
+        assertEquals("crossing-filters", first(.88))
+    }
+
+    @Test
     fun cleanMaskedMarriedFloorReplacesMuffleInChosenForTheSameVocalClash() {
         val request = request()
         val muffle = entry("muffle-in", overlapMs = 16_000, total = .99,
