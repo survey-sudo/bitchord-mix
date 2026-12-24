@@ -385,9 +385,10 @@ class TrackAnalyzer(
         StemEngines(
             store = stemModels,
             dsp = { StemNative },
-            // Stem separation is background work: at most 2 ORT intra-op threads (OrtStemEngine also
-            // clamps to 1..2), so the audio callback, UI, analysis and decode keep the other cores.
-            // (Mode wiring staged on test/stem-thread-modes pending phone A/B.)
+            // Stem separation is background work: the legacy 2-thread request is raised by OrtStemEngine
+            // to its device ceiling (2..4; capped by available processors above 2), so a 4+ core phone
+            // requests 4 non-spinning ORT intra-op threads. Mode wiring is staged on
+            // test/stem-thread-modes pending phone A/B.
             inferenceThreads = { STEM_INFERENCE_THREADS },
             npuVendor = { npuStemBridge.npuVendor },
             npuBackendPath = { npuStemBridge.npuBackendPath },
@@ -2978,7 +2979,7 @@ class TrackAnalyzer(
         /** Refusals before a track is written off as truncated rather than still filling in. */
         const val MAX_SHORT_DECODE_ATTEMPTS = 3
 
-        /** Background stem separation never uses more ORT intra-op threads than this. */
+        /** Legacy stem request: OrtStemEngine raises 2 to its device ceiling (2..4) on background work. */
         const val STEM_INFERENCE_THREADS = 2
 
         /** Stage A (`vocals_umxhq_int8`) piece length: the longest its fixed-frame model accepts. */

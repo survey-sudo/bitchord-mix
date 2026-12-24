@@ -145,6 +145,12 @@ internal class StemAttemptRig {
     val dryGate = Gate()
     /** Holds the upgrade's replan/build. */
     val buildGate = Gate()
+    /** Holds a whole-track analysis replan's build; unheld for the existing stem cases. */
+    val replanGate = Gate()
+    /** Moves a whole-track replan's renderer start later, making its audio and handover distinct. */
+    @Volatile var replanShiftFrames = 0L
+    /** Renderers handed to the native engine by whole-track replans. */
+    val replanTaken = AtomicInteger()
     /** The next upgrade build yields nothing: a plain miss. */
     @Volatile var failNextBuild = false
     private val building = AtomicInteger()
@@ -276,9 +282,11 @@ internal class StemAttemptRig {
             if (upgrade) {
                 buildGate.pass()
                 if (failNextBuild) { failNextBuild = false; return null }
-            } else if (!replan) dryGate.pass()
+            } else if (replan) {
+                if (!replanGate.pass()) return null
+            } else dryGate.pass()
             val length = 96_000
-            val from = a.frames - length - 9_600 - 48_000
+            val from = a.frames - length - 9_600 - 48_000 + if (replan) replanShiftFrames else 0L
             val handle = HostScripts.fade(a.path, b.path, from, length)
             if (handle == 0L) return null
             val exit = from / 48
@@ -298,7 +306,7 @@ internal class StemAttemptRig {
             every { pair.preparedSessionNoStem } returns false
             val record = if (upgrade) BuiltStem(gen, pair).also { built += it } else null
             val renderer = mockk<LoopMixRenderer>(relaxed = true)
-            every { renderer.takeForEngine() } answers { record?.submitted?.set(true); handle }
+            every { renderer.takeForEngine() } answers { if (replan) replanTaken.incrementAndGet(); record?.submitted?.set(true); handle }
             val session = mockk<LoopMixSession>(relaxed = true)
             every { session.renderer } returns renderer
             every { session.handoverMixSec } returns length / 48_000.0
@@ -455,6 +463,7 @@ internal class StemAttemptRig {
     fun releaseAll() {
         dryGate.release()
         buildGate.release()
+        replanGate.release()
         blockerGate.release()
         separator.gate.release()
         blocker?.get(10, TimeUnit.SECONDS)
@@ -465,6 +474,34 @@ internal class StemAttemptRig {
         quality = TrackAnalysis.QUALITY_FULL
         val a = player.currentMediaItem!!.mediaId
         check(updates.tryEmit(a))
+    }
+
+    /** Keeps the stem schedule from starting an upgrade alongside a whole-track replan. */
+    fun withoutStemUpgrades() {
+        every { analyzer.stemsEnabled() } returns false
+    }
+
+    /** A's deck position in ms, the clock the whole-track replan cutoff reads. */
+    fun sourceMs(): Long = ((field(player, "output") as? EngineOutput)?.source ?: -1L) / 48
+
+    /**
+     * Queues a distinct replacement straight into the running native engine, as a control worker
+     * arriving after the native commit would. Returns native arm's queue acknowledgement only.
+     */
+    fun probeNativeReplacementAfterCommit(shiftFrames: Long = 24_000L): Boolean {
+        val out = field(player, "output") as? EngineOutput ?: return false
+        val a = field(player, "active") as? Tape ?: return false
+        val b = field(player, "incoming") as? Tape ?: return false
+        val length = 96_000
+        val from = a.frames - length - 9_600 - 48_000 + shiftFrames
+        val renderer = HostScripts.fade(a.path, b.path, from, length)
+        if (renderer == 0L) return false
+        val gen = field(player, "generation") as Long
+        val base = field(player, "base") as Long
+        val outToken = field(player, "activeToken") as Long
+        val inToken = field(player, "incomingToken") as Long
+        return NativeEngine.arm(out.handle, renderer, "late-replacement-probe", gen, base,
+            length / 48_000.0, length / 48_000.0, a.path, b.path, 1f, 1f, outToken, inToken)
     }
 
     fun release() {

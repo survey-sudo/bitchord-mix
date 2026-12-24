@@ -627,6 +627,10 @@ class LoopMixRenderer internal constructor(
                         lane?.values?.toFloatArray() ?: floatArrayOf(), false)
                 }
             }
+            if (accepted) decks.forEachIndexed { index, config ->
+                nativeSetLoopSchedule(handle, index,
+                    config.loopScheduleEnds.toLongArray(), config.loopScheduleSeams.toLongArray())
+            }
             accepted
         }
     }
@@ -1073,6 +1077,9 @@ class LoopMixRenderer internal constructor(
             muffleWarmth: Float, microCrossfadeMs: Double,
             loopStartFrame: Long, loopEndFrame: Long, loopReleaseFrame: Long,
             lowCutSkirt: Boolean,
+        ): Boolean
+        @JvmStatic private external fun nativeSetLoopSchedule(
+            handle: Long, index: Int, ends: LongArray, seams: LongArray,
         ): Boolean
         @JvmStatic private external fun nativeRenderAcousticProbe(handle: Long, startFrame: Long, frameCount: Long): DoubleArray?
 

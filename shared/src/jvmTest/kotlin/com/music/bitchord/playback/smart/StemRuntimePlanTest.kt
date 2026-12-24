@@ -24,6 +24,9 @@ class StemRuntimePlanTest {
         assertEquals(2, OrtStemEngine.stemWorkerThreads(requested = 2, processors = 2))
         assertEquals(3, OrtStemEngine.stemWorkerThreads(requested = 3, processors = 8))
         assertEquals(4, OrtStemEngine.stemWorkerThreads(requested = 8, processors = 8))
+        // Explicit requests above 2 are kept, but still capped by the processors actually available.
+        assertEquals(2, OrtStemEngine.stemWorkerThreads(requested = 4, processors = 2))
+        assertEquals(3, OrtStemEngine.stemWorkerThreads(requested = 4, processors = 3))
     }
 
     @Test

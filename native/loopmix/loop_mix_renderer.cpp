@@ -23,6 +23,8 @@ constexpr float kClubHeadroom = .6683439f;
 constexpr double kFadeSeconds = 0.025;
 constexpr double kLoopSeamSeconds = 0.012;  // PR-5 minimum/default clickless seam
 constexpr double kMaxLoopSeamSeconds = 0.032;
+/** Hook-and-drop long asymmetric seam ceiling (outgoing deck only, enforced at install). */
+constexpr double kHookMaxLoopSeamSeconds = 0.5;
 constexpr double kWetHpfQ = 0.7071067811865476;
 constexpr double kPi = 3.14159265358979323846;
 /** Bounded fallback wet-retirement window when no send/gain geometry exists. Ends at stopAt, so it adds no handoff delay. */
@@ -40,8 +42,9 @@ inline int loopSeamSamples(double sampleRate, double seamMs) {
 /** vc110: 5 ms micro-crossfade for Auto-Outro / Auto-Intro tease loops. */
 constexpr double kClubMicroSeamSeconds = 0.005;
 inline int microLoopSeamSamples(double sampleRate, double seamMs) {
+  // Ceiling is enforced once at deck install (prepareVc108); this helper only floors.
   const double safeMs = std::isfinite(seamMs)
-      ? std::clamp(seamMs, kClubMicroSeamSeconds * 1000.0, kMaxLoopSeamSeconds * 1000.0)
+      ? std::clamp(seamMs, kClubMicroSeamSeconds * 1000.0, kHookMaxLoopSeamSeconds * 1000.0)
       : kClubMicroSeamSeconds * 1000.0;
   return std::max(1, int(std::lround(safeMs * 0.001 * sampleRate)));
 }
@@ -626,7 +629,140 @@ vc108::Stereo Deck::stemGuide(int kind, int64_t position, int seam, double mixSe
   float in, out;
   const bool valid = loopRoll ? tapsEffective(position, seam, mixSec, head, tail, in, out) :
       tapsPlain(position, seam, head, tail, in, out);
-  return valid ? stemAt(kind, head) * in + stemAt(kind, tail) * out : vc108::Stereo{};
+  if (!valid) return {};
+  auto tailStem = stemAt(kind, tail);
+  if (!loopRoll && tail >= 0 && !schedEnds.empty() && clubMicroSeam && microSeamMs > 32.0) {
+    // Same single-owner seam as read()/readStems: duck this stem's share of the tail's
+    // prepared low band so gain steering does not see doubled lows at repeat seams.
+    auto ducked = [&](float stemCh, int ch) {
+      const float dry = sample(tail, ch);
+      const float share = std::abs(dry) > 1e-9f
+          ? std::clamp(std::abs(stemCh) / std::abs(dry), 0.f, 1.f) : 0.f;
+      return stemCh - seamLowAt(tail, ch, 0.f) * in * share;
+    };
+    tailStem.left = ducked(tailStem.left, 0);
+    tailStem.right = ducked(tailStem.right, 1);
+  }
+  return stemAt(kind, head) * in + tailStem * out;
+}
+
+void Deck::prepareLoopSchedule(double sampleRate) {
+  schedStarts.clear();
+  schedEntryFrames = std::max<int64_t>(1, int64_t(0.004 * sampleRate));
+  if (schedEnds.empty() || schedSeams.size() != schedEnds.size() || loopEnd <= loopStart) {
+    schedEnds.clear();
+    schedSeams.clear();
+    return;
+  }
+  const int64_t loopLen = loopEnd - loopStart;
+  int64_t at = loopStart;
+  for (size_t k = 0; k < schedEnds.size(); ++k) {
+    if (schedEnds[k] <= 0 || schedEnds[k] > loopLen || schedSeams[k] < 0) {
+      schedEnds.clear();
+      schedSeams.clear();
+      schedStarts.clear();
+      return;
+    }
+    schedStarts.push_back(at);
+    at += schedEnds[k];
+  }
+  if (!schedSeams.empty() && schedSeams[0] != 0) schedSeams[0] = 0;
+}
+
+bool Deck::scheduledSegment(int64_t unwrapped, int64_t& seg, int64_t& pos) const {
+  if (schedStarts.empty() || unwrapped < schedStarts.front()) return false;
+  const int64_t k = int64_t(std::upper_bound(schedStarts.begin(), schedStarts.end(), unwrapped) -
+      schedStarts.begin()) - 1;
+  seg = k;
+  pos = unwrapped - schedStarts[size_t(k)];
+  return true;
+}
+
+namespace {
+// True low band: zero-phase Blackman windowed-sinc FIR, design cutoff 190 Hz
+// (|H| ~ -3 dB at 150 Hz, <= -40 dB above ~1 kHz; no periodic passbands).
+std::vector<double> seamLowFir(double sampleRate, int& half) {
+  const double fc = 190.0;
+  int taps = int(sampleRate * 0.0107) | 1;
+  taps = std::clamp(taps, 129, 1025);
+  half = taps / 2;
+  const double pi = 3.14159265358979323846;
+  std::vector<double> h(taps);
+  double sum = 0.0;
+  for (int i = 0; i < taps; ++i) {
+    const double x = double(i - half);
+    const double sinc = x == 0.0 ? 2.0 * fc / sampleRate
+        : std::sin(2.0 * pi * fc * x / sampleRate) / (pi * x);
+    const double win = 0.42 - 0.5 * std::cos(2.0 * pi * i / (taps - 1)) + 0.08 * std::cos(4.0 * pi * i / (taps - 1));
+    h[i] = sinc * win;
+    sum += h[i];
+  }
+  if (sum == 0.0) return {};
+  for (double& v : h) v /= sum;
+  return h;
+}
+}  // namespace
+
+void Deck::prepareSeamLowBand(double sampleRate) {
+  seamLow.clear();
+  seamLowStart = loopEnd;
+  if (!clubMicroSeam || microSeamMs <= 32.0 || loopEnd <= loopStart || sampleRate <= 0 || frames() == 0) return;
+  const int64_t loopLen = loopEnd - loopStart;
+  const int64_t lastFrame = int64_t(frames()) - 1;
+  int half = 0;
+  const std::vector<double> h = seamLowFir(sampleRate, half);
+  if (h.empty()) return;
+  const int taps = int(h.size());
+  auto fillWindow = [&](int64_t start, int64_t count) {
+    for (int64_t pos = 0; pos < count; ++pos) {
+      const int64_t idx = start + pos;
+      for (int ch = 0; ch < 2; ++ch) {
+        double acc = 0.0;
+        for (int i = 0; i < taps; ++i) {
+          int64_t j = idx + (i - half);
+          j = j < 0 ? 0 : (j > lastFrame ? lastFrame : j);
+          acc += h[i] * sample(j, ch);
+        }
+        seamLow[size_t(idx - seamLowStart) * 2 + ch] = float(acc);
+      }
+    }
+  };
+  if (!schedEnds.empty() && schedSeams.size() == schedEnds.size()) {
+    // Scheduled seams: dedupe windows by segment end; one union buffer keyed by region
+    // frame (seamLowAt unchanged). Windows past the decoded span stay zero (no-duck).
+    struct Win { int64_t start; int64_t count; };
+    std::vector<Win> wins;
+    for (size_t k = 1; k < schedEnds.size(); ++k) {
+      if (schedSeams[k] <= 0) continue;
+      const int64_t start = loopStart + schedEnds[k - 1];
+      bool dup = false;
+      for (const Win& w : wins) if (w.start == start) { dup = true; break; }
+      if (!dup) wins.push_back({start, schedSeams[k]});
+    }
+    if (wins.empty()) return;
+    int64_t lo = wins.front().start, hi = wins.front().start + wins.front().count;
+    for (const Win& w : wins) {
+      lo = std::min(lo, w.start);
+      hi = std::max(hi, w.start + w.count);
+    }
+    if (hi - lo > int64_t(4 * sampleRate)) return;  // pathological span: leave unducked
+    seamLowStart = lo;
+    seamLow.assign(size_t(hi - lo) * 2, 0.f);
+    for (const Win& w : wins) {
+      if (w.start + w.count > int64_t(frames())) continue;
+      fillWindow(w.start, w.count);
+    }
+    return;
+  }
+  const int64_t seamEff = std::min<int64_t>(std::max<int64_t>(1, loopLen / 2),
+      std::max<int64_t>(1, int64_t(microSeamMs * 0.001 * sampleRate)));
+  if (seamEff <= 1) return;
+  // The tail span must really be decoded: computing from a short tape would band
+  // silence/edge-clamped samples and the lows would double. Leave empty (no-duck
+  // fallback) until a later prepare call sees the full span.
+  if (loopEnd + seamEff > int64_t(frames())) return;
+  seamLow.assign(size_t(seamEff) * 2, 0.f);
+  fillWindow(loopEnd, seamEff);
 }
 
 void Deck::readEffective(int64_t unwrapped, int seamSamples, double mixSec, float& leftOut, float& rightOut) const {
@@ -639,14 +775,31 @@ void Deck::readEffective(int64_t unwrapped, int seamSamples, double mixSec, floa
   leftOut = sample(head, 0) * headGain;
   rightOut = sample(head, 1) * headGain;
   if (tail >= 0) {
-    leftOut += sample(tail, 0) * tailGain;
-    rightOut += sample(tail, 1) * tailGain;
+    float tL = sample(tail, 0), tR = sample(tail, 1);
+    if (clubMicroSeam && microSeamMs > 32.0) {
+      // Same single-owner lows as Deck::read (prepared true low band, 1-frame lookup).
+      const float duck = 1.f - headGain;
+      const float lL = seamLowAt(tail, 0, 0.f), lR = seamLowAt(tail, 1, 0.f);
+      tL = (tL - lL) + lL * duck;
+      tR = (tR - lR) + lR * duck;
+    }
+    leftOut += tL * tailGain;
+    rightOut += tR * tailGain;
   }
 }
 
 int64_t Deck::sampleAt(int64_t unwrapped) const {
   int64_t index = unwrapped;
   const int64_t length = loopEnd - loopStart;
+  if (!schedEnds.empty() && length > 0) {
+    if (unwrapped >= int64_t(releaseAt)) {
+      index = loopEnd + (unwrapped - int64_t(releaseAt));
+    } else {
+      int64_t seg = 0, pos = 0;
+      if (scheduledSegment(unwrapped, seg, pos)) index = loopStart + pos;
+    }
+    return (index >= 0 && index < int64_t(frames())) ? index : -1;
+  }
   if (length > 0 && unwrapped >= loopEnd) {
     if (unwrapped < int64_t(releaseAt)) {
       index = loopStart + (unwrapped - loopStart) % length;
@@ -670,6 +823,40 @@ double Deck::inputEnd() const {
 }
 
 void Deck::read(int64_t unwrapped, int seamSamples, float& leftOut, float& rightOut) const {
+  if (!schedEnds.empty()) {
+    const int64_t index = sampleAt(unwrapped);
+    if (index < 0) {
+      leftOut = 0;
+      rightOut = 0;
+      return;
+    }
+    leftOut = sample(index, 0);
+    rightOut = sample(index, 1);
+    if (seamSamples <= 1 || unwrapped >= int64_t(releaseAt)) return;
+    int64_t seg = 0, pos = 0;
+    if (!scheduledSegment(unwrapped, seg, pos) || seg == 0) return;
+    const int64_t seam = schedSeams[size_t(seg)];
+    if (seam <= 1 || pos >= seam) return;
+    const int64_t tail = loopStart + schedEnds[size_t(seg - 1)] + pos;
+    if (tail < 0 || tail >= int64_t(frames())) return;
+    const float t = float(pos) / float(seam);
+    const bool asym = clubMicroSeam && microSeamMs > 32.0;
+    const int64_t entryEff = std::max<int64_t>(1, std::min<int64_t>(seam, schedEntryFrames));
+    const float intoLoop = asym
+        ? std::sin(float(std::min<int64_t>(pos, entryEff)) / float(entryEff) * float(kPi / 2.0))
+        : std::sin(t * float(kPi / 2.0));
+    const float fromTail = std::cos(t * float(kPi / 2.0));
+    float tL = sample(tail, 0), tR = sample(tail, 1);
+    if (asym) {
+      const float duck = 1.f - intoLoop;
+      const float lL = seamLowAt(tail, 0, 0.f), lR = seamLowAt(tail, 1, 0.f);
+      tL = (tL - lL) + lL * duck;
+      tR = (tR - lR) + lR * duck;
+    }
+    leftOut = sample(index, 0) * intoLoop + tL * fromTail;
+    rightOut = sample(index, 1) * intoLoop + tR * fromTail;
+    return;
+  }
   const int64_t index = sampleAt(unwrapped);
   if (index < 0) {
     leftOut = 0;
@@ -688,15 +875,38 @@ void Deck::read(int64_t unwrapped, int seamSamples, float& leftOut, float& right
   const int64_t tail = loopEnd + pos;
   if (tail < 0 || tail >= int64_t(frames())) return;
   const float t = float(pos) / float(seamEff);
-  const float intoLoop = std::sin(t * float(kPi / 2.0));
+  const bool asym = clubMicroSeam && microSeamMs > 32.0;
+  const int64_t entryEff = std::max<int64_t>(1, std::min<int64_t>(seamEff, int64_t(seamEff * 10.0 / std::max(1.0, microSeamMs))));
+  const float intoLoop = asym
+      ? std::sin(float(std::min<int64_t>(pos, entryEff)) / float(entryEff) * float(kPi / 2.0))
+      : std::sin(t * float(kPi / 2.0));
   const float fromTail = std::cos(t * float(kPi / 2.0));
-  leftOut = sample(index, 0) * intoLoop + sample(tail, 0) * fromTail;
-  rightOut = sample(index, 1) * intoLoop + sample(tail, 1) * fromTail;
+  float tL = sample(tail, 0), tR = sample(tail, 1);
+  if (asym) {
+    // Lows stay single-owner across a long seam: the tail tap's prepared true low band
+    // (zero-phase FIR, computed once at loop preparation) ducks out as the head enters,
+    // so coincident kicks cannot sum. One lookup per sample/channel in the render path.
+    const float duck = 1.f - intoLoop;
+    const float lL = seamLowAt(tail, 0, 0.f), lR = seamLowAt(tail, 1, 0.f);
+    tL = (tL - lL) + lL * duck;
+    tR = (tR - lR) + lR * duck;
+  }
+  leftOut = sample(index, 0) * intoLoop + tL * fromTail;
+  rightOut = sample(index, 1) * intoLoop + tR * fromTail;
 }
 
 double Deck::trackSecondsAt(double unwrapped, double sampleRate) const {
   double position = unwrapped;
   const double length = double(loopEnd - loopStart);
+  if (!schedEnds.empty() && length > 0) {
+    if (unwrapped >= releaseAt) {
+      position = double(loopEnd) + (unwrapped - releaseAt);
+    } else {
+      int64_t seg = 0, pos = 0;
+      if (scheduledSegment(int64_t(unwrapped), seg, pos)) position = double(loopStart + pos);
+    }
+    return regionStart + position / sampleRate;
+  }
   if (length > 0 && unwrapped >= double(loopEnd)) {
     if (unwrapped < releaseAt) {
       position = loopStart + std::fmod(unwrapped - loopStart, length);
@@ -860,7 +1070,7 @@ bool Vc108RackSettings::valid() const {
         !within(deck.pitchSemitones, -2, 2) ||
         !within(int(deck.filterMode), 0, 4) || !within(deck.filterStartHz, 20, 18000) ||
         !within(deck.filterEndHz, 20, 18000) || !within(deck.filterResonance, .5, 3) ||
-        !within(deck.muffleWarmth, 0, 1) || !within(deck.microCrossfadeMs, 4, 32) ||
+        !within(deck.muffleWarmth, 0, 1) || !within(deck.microCrossfadeMs, 4, 500) ||
         deck.filterStartFrame < -maxFrame || deck.filterEndFrame > maxFrame || deck.filterEndFrame < deck.filterStartFrame ||
         !within(deck.echoSend, 0, 1) || !within(deck.echoReturn, 0, 1) || !within(deck.echoBeats, .125, 2) ||
         !within(deck.echoFeedback, 0, .94f) || !within(deck.hallSend, 0, 1) || !within(deck.hallReturn, 0, 1) ||
@@ -872,7 +1082,14 @@ bool Vc108RackSettings::valid() const {
         deck.loopStartFrame < -1 || deck.loopEndFrame > maxFrame || deck.loopReleaseFrame < -1 ||
         deck.loopReleaseFrame > maxFrame ||
         (deck.loopStartFrame >= 0 && deck.loopEndFrame > deck.loopStartFrame &&
-         deck.loopReleaseFrame >= 0 && deck.loopReleaseFrame < deck.loopEndFrame)) return false;
+         deck.loopReleaseFrame >= 0 && deck.loopReleaseFrame < deck.loopEndFrame) ||
+        deck.loopScheduleEnds.size() != deck.loopScheduleSeams.size() || deck.loopScheduleEnds.size() > 64 ||
+        (!deck.loopScheduleSeams.empty() && deck.loopScheduleSeams[0] != 0) ||
+        (deck.loopStartFrame >= 0 && deck.loopEndFrame > deck.loopStartFrame &&
+         (std::any_of(deck.loopScheduleEnds.begin(), deck.loopScheduleEnds.end(),
+              [&](int64_t e) { return e <= 0 || e > deck.loopEndFrame - deck.loopStartFrame; }) ||
+          std::any_of(deck.loopScheduleSeams.begin(), deck.loopScheduleSeams.end(),
+              [&](int64_t s) { return s < 0; })))) return false;
     for (float gain : deck.bandGains) if (!within(gain, 0, 4)) return false;
   }
   return true;
@@ -1059,7 +1276,18 @@ void Renderer::prepareVc108() {
       deck.releaseAt = config.loopReleaseFrame >= 0 ? double(config.loopReleaseFrame) : 1e18;
     }
     deck.clubMicroSeam = vc108Active_ && deck.loopEnd > deck.loopStart && config.microCrossfadeMs > 0;
-    if (deck.clubMicroSeam) deck.microSeamMs = std::clamp(config.microCrossfadeMs, 4.0, 32.0);
+    // Seam ceiling enforced here only: 32 ms general; the outgoing hook shape (long
+    // asymmetric seam request or scheduled repeats) may ring up to the hook ceiling.
+    if (deck.clubMicroSeam) {
+      const double seamMaxMs = (index == 0 && (config.microCrossfadeMs > 32.0 ||
+          !config.loopScheduleEnds.empty())) ? kHookMaxLoopSeamSeconds * 1000.0 : 32.0;
+      deck.microSeamMs = std::clamp(config.microCrossfadeMs, 4.0, seamMaxMs);
+    }
+    deck.schedEnds = config.loopScheduleEnds;
+    deck.schedSeams = config.loopScheduleSeams;
+    if (deck.loopRoll || deck.clubRoll) { deck.schedEnds.clear(); deck.schedSeams.clear(); }
+    deck.prepareLoopSchedule(sampleRate_);
+    deck.prepareSeamLowBand(sampleRate_);
     deck.approachRamp = config.tempoRamp;
     if (deck.finished || deck.approachRamp.rampStartFrame < deck.activeStartFrame ||
         deck.approachRamp.rampEndFrame > deck.knotTimes.back()) deck.approachRamp = {};
@@ -1178,6 +1406,13 @@ void Renderer::prepareTransportModes() {
         deck.activeStartFrame < 1e17) {
       deck.activeStartFrame += deck.activeStretch().outputLatency();
     }
+  }
+}
+
+void Renderer::prepareSeamLowBands() {
+  for (auto& deck : decks_) {
+    if (deck.clubMicroSeam && deck.microSeamMs > 32.0 && deck.seamLow.empty() && deck.frames() > 0)
+      deck.prepareSeamLowBand(sampleRate_);
   }
 }
 
@@ -1438,6 +1673,10 @@ int64_t Renderer::firstFrame() const {
 void Renderer::render(int64_t frame, float* interleaved, int frames) {
   if (frames <= 0 || interleaved == nullptr) return;
   [[maybe_unused]] const vc108::ScopedFtz ftz;
+  // No preparation here: the render thread must never allocate or run the seam FIR.
+  // Bands are prepared on the control thread (prepareVc108 after decks are bound, and
+  // prepareSeamLowBands() at each install/bind site); an unready band falls back to
+  // no-duck (seamLowAt returns 0) without allocating.
   if (mixLeft_.empty() || mixRight_.empty()) {
     std::fill(interleaved, interleaved + 2 * frames, 0.f);
     return;
@@ -2695,7 +2934,10 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
           r = loR + midR * midLin + hiR * highLin;
         }
       }
-      if (club.isolatorEnabled || deck.dynamicLr4) {
+      // Hook-and-drop outgoing voice rides whole-band (asymmetric long seam shape):
+      // the HPF lane does the thinning, and even unity LR4 bands smear the loop
+      // attack through crossover phase. Band lanes still describe the sim's energy.
+      if ((club.isolatorEnabled || deck.dynamicLr4) && !(index == 0 && club.microCrossfadeMs > 32.0)) {
         auto gains = club.bandGains;
         for (size_t band = 0; band < gains.size(); ++band)
           if (!deck.lr4Gain[band].empty()) gains[band] = deck.lr4Gain[band].clubGainAt(tMix) *
@@ -2943,6 +3185,23 @@ bool Deck::tapsPlain(int64_t unwrapped, int seamSamples, int64_t& index, int64_t
   wTail = 0.f;
   index = sampleAt(unwrapped);
   if (index < 0) return false;
+  if (!schedEnds.empty()) {
+    if (seamSamples <= 1 || unwrapped >= int64_t(releaseAt)) return true;
+    int64_t seg = 0, pos = 0;
+    if (!scheduledSegment(unwrapped, seg, pos) || seg == 0) return true;
+    const int64_t seam = schedSeams[size_t(seg)];
+    if (seam <= 1 || pos >= seam) return true;
+    const int64_t t = loopStart + schedEnds[size_t(seg - 1)] + pos;
+    if (t < 0 || t >= int64_t(frames())) return true;
+    const float u = float(pos) / float(seam);
+    const bool asym = clubMicroSeam && microSeamMs > 32.0;
+    const int64_t entryEff = std::max<int64_t>(1, std::min<int64_t>(seam, schedEntryFrames));
+    wIndex = asym ? std::sin(float(std::min<int64_t>(pos, entryEff)) / float(entryEff) * float(kPi / 2.0))
+                  : std::sin(u * float(kPi / 2.0));
+    wTail = std::cos(u * float(kPi / 2.0));
+    tail = t;
+    return true;
+  }
   const int64_t length = loopEnd - loopStart;
   if (length <= 2 || seamSamples <= 1) return true;
   const int seamEff = std::min(seamSamples, std::max(1, int(length / 2)));
@@ -2953,7 +3212,12 @@ bool Deck::tapsPlain(int64_t unwrapped, int seamSamples, int64_t& index, int64_t
   const int64_t t = loopEnd + pos;
   if (t < 0 || t >= int64_t(frames())) return true;
   const float u = float(pos) / float(seamEff);
-  wIndex = std::sin(u * float(kPi / 2.0));
+  // Long micro seams (>32ms) join asymmetrically: head enters in ~10ms (attack intact),
+  // tail rings across the whole seam. Short seams keep the symmetric blend bit-identical.
+  const bool asym = clubMicroSeam && microSeamMs > 32.0;
+  const int64_t entryEff = std::max<int64_t>(1, std::min<int64_t>(seamEff, int64_t(seamEff * 10.0 / std::max(1.0, microSeamMs))));
+  wIndex = asym ? std::sin(float(std::min<int64_t>(pos, entryEff)) / float(entryEff) * float(kPi / 2.0))
+                : std::sin(u * float(kPi / 2.0));
   wTail = std::cos(u * float(kPi / 2.0));
   tail = t;
   return true;
@@ -3072,6 +3336,12 @@ void Deck::readStems(int64_t unwrapped, int seamSamples, double mixSec, const fl
   }
   float l1 = 0.f, r1 = 0.f;
   mixAt(tail, l1, r1);
+  // Scheduled riser-chop seams duck the tail's lows to single-owner in read(); the stem
+  // mix must do the same or the previous repeat's sub sums with the restarted head.
+  if (!schedEnds.empty() && clubMicroSeam && microSeamMs > 32.0) {
+    l1 -= seamLowAt(tail, 0, 0.f) * wIndex * gO;
+    r1 -= seamLowAt(tail, 1, 0.f) * wIndex * gO;
+  }
   leftOut = l0 * wIndex + l1 * wTail;
   rightOut = r0 * wIndex + r1 * wTail;
 }

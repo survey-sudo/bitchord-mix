@@ -528,8 +528,19 @@ object ForbiddenFxGuard {
         else "forbidden_unearned_riser:${technique?.name}"
     }
 
+    /**
+     * The craft detector's DROP label at [landingMs], or null when the track carries no craft
+     * features. The label already encodes the sustained sub-bass return and bass continuity (at
+     * the composite threshold, or at the section-hinted floor for a drop that cuts in); the craft
+     * HOOK_BUILD_DROP landing gate accepts that label with the spec's sub-rise and positive-build
+     * floors, so its flanger earns from the same label instead of re-gating the composite score.
+     */
+    fun hasCraftDropLabel(incoming: TrackAnalysisV3, landingMs: Long, toleranceMs: Long = PAYOFF_TOLERANCE_MS): Boolean? =
+        incoming.craft?.payoffs?.any { it.kind == PayoffKind.DROP && abs(it.timeMs - landingMs) <= toleranceMs }
+
     fun flangerRefusal(incoming: TrackAnalysisV3, landingMs: Long): String? =
-        if (hasRealDrop(incoming, landingMs)) null else "forbidden_unearned_flanger"
+        if (hasCraftDropLabel(incoming, landingMs) ?: hasRealDrop(incoming, landingMs)) null
+        else "forbidden_unearned_flanger"
 
     fun planLandsOnRealDrop(request: PlannerRequest, plan: TransitionPlanV1): Boolean =
         hasRealDrop(request.inTrack, planLandingMs(request, plan))
@@ -546,11 +557,20 @@ object ForbiddenFxGuard {
         move: CraftMove? = null,
     ): String? {
         if (loop.bars !in 1..2) return "forbidden_loop_not_whole_bars"
-        if (!features.isPhraseStart(loop.startBar)) return "forbidden_loop_mid_phrase"
+        // Beat-offset loops (pickup-beat starts) keep whole-bar length and closure; phrase/bar
+        // alignment is replaced by beat alignment, hook-and-drop only (see CraftPlanner.hooks).
+        val beatOffset = loop.startBeatInBar > 0
+        if (!beatOffset && !features.isPhraseStart(loop.startBar)) return "forbidden_loop_mid_phrase"
+        if (beatOffset && move != CraftMove.HOOK_BUILD_DROP) return "forbidden_loop_mid_phrase"
         val endBar = loop.startBar + loop.bars
         val start = features.barStartMs.getOrNull(loop.startBar) ?: return "forbidden_loop_out_of_range"
         val end = features.barStartMs.getOrNull(endBar) ?: features.endMs
-        if (loop.startMs != start || loop.endMs != end || loop.endMs <= loop.startMs) return "forbidden_loop_not_whole_bars"
+        if ((!beatOffset && (loop.startMs != start || loop.endMs != end)) || loop.endMs <= loop.startMs) return "forbidden_loop_not_whole_bars"
+        if (beatOffset && track != null && track.beatsMs.none {
+                val d = loop.startMs - it
+                // On its beat, within the detector's two-frame valley micro-adjustment.
+                abs(d) <= 50L
+            }) return "forbidden_loop_not_whole_bars"
         if (loop.vocalClosure < LOOP_MIN_VOCAL_CLOSURE) return "forbidden_loop_mid_word"
         val floor = if (move == CraftMove.HOOK_BUILD_DROP) HOOK_BUILD_DROP_MIN_SCORE else LOOP_MIN_SCORE
         if (loop.score < floor) return "forbidden_loop_low_score"
@@ -622,7 +642,10 @@ object ForbiddenFxGuard {
             )
         }
         if (technique in DROP_PAYOFF_EFFECT_TECHNIQUES || move?.craft?.move == CraftMove.HOOK_BUILD_DROP) {
-            val realDrop = hasRealDrop(request.inTrack, planLandingMs(request, plan))
+            val landingMs = planLandingMs(request, plan)
+            val realDrop = if (move?.craft?.move == CraftMove.HOOK_BUILD_DROP) {
+                hasCraftDropLabel(request.inTrack, landingMs) ?: hasRealDrop(request.inTrack, landingMs)
+            } else hasRealDrop(request.inTrack, landingMs)
             params = params + (DROP_PAYOFF_VERIFIED_PARAM to if (realDrop) 1.0 else 0.0)
         }
         return if (params == plan.recipeParams) plan else plan.copy(recipeParams = params)

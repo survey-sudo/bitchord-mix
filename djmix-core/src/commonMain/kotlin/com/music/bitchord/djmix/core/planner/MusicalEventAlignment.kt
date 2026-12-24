@@ -158,7 +158,11 @@ object MusicalEventAlignment {
         if (out == null && incoming == null) return Report(false, null, null)
         val strikeMs = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
         return Report(true,
-            sourceAt(geometry.out, strikeMs, sampleRate)?.let { source -> out?.let { withinLoop(plan, source - it) } },
+            sourceAt(geometry.out, strikeMs, sampleRate, plan.choreography?.loopRepeatLensSec)
+                ?.let { source -> out?.let { target ->
+                    if (!plan.choreography?.loopRepeatLensSec.isNullOrEmpty()) source - target
+                    else withinLoop(plan, source - target)
+                } },
             sourceAt(geometry.inbound, strikeMs, sampleRate)?.let { source -> incoming?.let { source - it } })
     }
 
@@ -290,7 +294,8 @@ object MusicalEventAlignment {
     }
 
     /** Physical source milliseconds, including captured loops and their END release. */
-    fun sourceAt(deck: DeckRenderSetupV1, mixMs: Double, sampleRate: Int): Double? {
+    fun sourceAt(deck: DeckRenderSetupV1, mixMs: Double, sampleRate: Int,
+        scheduledLensSec: List<Double>? = null): Double? {
         if (sampleRate <= 0 || !mixMs.isFinite()) return null
         val frames = deck.knotFrames
         val positions = deck.knotPositions
@@ -307,7 +312,16 @@ object MusicalEventAlignment {
         val unwrapped = positions[lo] + (positions[hi] - positions[lo]) * (at - frames[lo]) / span
         val length = deck.loopEndFrame - deck.loopStartFrame
         val release = deck.releaseAtFrame
-        val physical = if (length <= 0 || unwrapped < deck.loopStartFrame) unwrapped else when {
+        val physical = if (length <= 0 || unwrapped < deck.loopStartFrame) unwrapped else if (!scheduledLensSec.isNullOrEmpty() &&
+            (release == null || unwrapped <= release + length)) {
+            // Scheduled riser-chop repeats use the one shared mapping (native sampleAt
+            // is the truth): segments restart at the loop attack, and past the last
+            // segment the source continues from that segment's end through the open beat.
+            val startMs = deck.regionStartSec * 1000.0 + deck.loopStartFrame * 1000.0 / sampleRate
+            val sourceMs = deck.regionStartSec * 1000.0 + unwrapped * 1000.0 / sampleRate
+            val physicalMs = scheduledSourcePosition(startMs, scheduledLensSec.map { it * 1000.0 }, sourceMs)
+            deck.loopStartFrame + (physicalMs - startMs) * sampleRate / 1000.0
+        } else when {
             release != null && unwrapped >= release -> deck.loopEndFrame + unwrapped - release
             else -> deck.loopStartFrame + (unwrapped - deck.loopStartFrame) % length
         }

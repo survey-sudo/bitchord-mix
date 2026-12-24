@@ -66,5 +66,48 @@ internal class MarriedTiming private constructor(
             return BlendTempoClock.create(0.0, settled, ratio, 1 / ratio)?.copy(linear = true)
                 ?.let { MarriedTiming(ratio, teaseBars, carryBars, it, bar, outBpm) }
         }
+
+        /**
+         * Hook-and-drop timing with a muffled pre-roll: B enters [prerollBars] before A's loop
+         * repeats start, then the loop rides [loopBars] to B's drop. The mix clock spans both
+         * phases (strike at loopBars+prerollBars), so leads/spans count the pre-roll; the loop
+         * start inside the overlap is stamped separately by the planner. Tight gaps only, like
+         * every other zero-carry drop.
+         */
+        fun hookPreroll(outBpm: Double, inBpm: Double, loopBars: Int, prerollBars: Int): MarriedTiming? {
+            val ratio = TempoBridgePlanner.longSweepRatio(outBpm, inBpm) ?: return null
+            if (abs(ln(ratio)) > TIGHT_GAP) return null
+            val totalBars = loopBars + prerollBars
+            val bar = 240.0 / outBpm
+            val settled = totalBars * bar / ((1 + ratio) / 2)
+            return BlendTempoClock.create(0.0, settled, ratio, 1 / ratio)?.copy(linear = true)
+                ?.let { MarriedTiming(ratio, totalBars, 0, it, bar, outBpm) }
+        }
+
+        /**
+         * Riser-chop repeat lengths in beats for a build of [totalBeats]: whole bars through
+         * the first half, half bars to three quarters, single beats to seven eighths, then
+         * half beats, always leaving the final beat open (no repeat scheduled into it). At
+         * 32 beats: 4x4 + 4x2 + 4x1 + 6x0.5, repeats covering 31 beats. Every repeat restarts
+         * at the loop attack, so the loop audibly speeds up with the incoming build.
+         */
+        fun riserChopLensBeats(totalBeats: Int): List<Double> {
+            if (totalBeats < 8) return emptyList()
+            val out = ArrayList<Double>()
+            var elapsed = 0.0
+            while (elapsed < totalBeats - 1.0) {
+                val len = when {
+                    elapsed < totalBeats * .5 -> 4.0
+                    elapsed < totalBeats * .75 -> 2.0
+                    elapsed < totalBeats * .875 -> 1.0
+                    else -> .5
+                }
+                val capped = minOf(len, totalBeats - 1.0 - elapsed)
+                if (capped <= 0.0) break
+                out += capped
+                elapsed += capped
+            }
+            return out
+        }
     }
 }

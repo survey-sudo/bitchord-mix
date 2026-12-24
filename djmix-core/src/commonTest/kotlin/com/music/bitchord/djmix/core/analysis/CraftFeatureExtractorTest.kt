@@ -4,6 +4,7 @@ import com.music.bitchord.djmix.core.contracts.PayoffKind
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -78,6 +79,68 @@ class CraftFeatureExtractorTest {
         assertEquals(computed, assertNotNull(extract(pcm, frames = stored)))
     }
 
+    /** Third-difference groove envelope, replicated bit-for-bit from the extractor. */
+    private fun grooveEnvOf(pcm: FloatArray): FloatArray {
+        val block = CraftFeatureExtractor.grooveBlockSize(rate)
+        val count = pcm.size / block
+        val env = FloatArray(count)
+        var x1 = 0f; var x2 = 0f; var x3 = 0f
+        for (b in 0 until count) {
+            var acc = 0f
+            for (i in b * block until (b + 1) * block) {
+                val x = pcm[i]
+                val y = x - 3f * x1 + 3f * x2 - x3
+                acc += y * y
+                x3 = x2; x2 = x1; x1 = x
+            }
+            env[b] = sqrt(acc / block)
+        }
+        return env
+    }
+
+    @Test
+    fun storedRefreshEqualsFreshExtraction() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = if (bar >= 16) .6 else .1, hats = .2) }
+        val pcm = render(song)
+        val beatsMs = (0 until pcm.size / (rate / 2)).map { it * 500L }
+        val downs = (0 until pcm.size / barSamples).map { it * 2000L }
+        val computed = CraftFeatureExtractor.computeBandFrames(pcm, rate)
+        val frames = CraftFeatureExtractor.BandFrames(
+            computed.size, computed.ms, computed.ssq, computed.flux, grooveEnv = grooveEnvOf(pcm),
+        )
+        val chroma = PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs).map { it.toList() }
+        val fresh = assertNotNull(extract(pcm))
+        val stored = assertNotNull(
+            CraftFeatureExtractor.extractStored(
+                pcm.size * 1000L / rate, rate, beatsMs, downs, 4, chroma, FloatArray(0), emptyList(), frames,
+            )
+        )
+        assertEquals(fresh, stored)
+        // Missing stored chroma refuses (caller falls back to full re-analysis).
+        assertNull(
+            CraftFeatureExtractor.extractStored(
+                pcm.size * 1000L / rate, rate, beatsMs, downs, 4, emptyList(), FloatArray(0), emptyList(), frames,
+            )
+        )
+    }
+
+    @Test
+    fun storedRefreshWithoutGrooveEnvStillFindsLoops() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = if (bar >= 16) .6 else .1, hats = .2) }
+        val pcm = render(song)
+        val beatsMs = (0 until pcm.size / (rate / 2)).map { it * 500L }
+        val downs = (0 until pcm.size / barSamples).map { it * 2000L }
+        val computed = CraftFeatureExtractor.computeBandFrames(pcm, rate)
+        val chroma = PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs).map { it.toList() }
+        val fresh = assertNotNull(extract(pcm))
+        val stored = assertNotNull(
+            CraftFeatureExtractor.extractStored(
+                pcm.size * 1000L / rate, rate, beatsMs, downs, 4, chroma, FloatArray(0), emptyList(), computed,
+            )
+        )
+        assertEquals(fresh.loops, stored.loops)
+    }
+
     @Test
     fun malformedStoredFramesRejected() {
         val bad = com.music.bitchord.djmix.core.contracts.CraftBandFramesV3(
@@ -119,6 +182,26 @@ class CraftFeatureExtractorTest {
         assertEquals(36_000L, drop.timeMs)
     }
 
+    /** Bass out for one bar, then the slam: a landing for two songs together, never proof of a real build. */
+    @Test
+    fun aOneBarBassBreakBeforeTheHeardDropStaysADropWithoutARise() {
+        val drop = 17
+        fun song(broken: Boolean) = List(36) { bar ->
+            val gap = broken && bar == drop - 1
+            Bar(chord = bar / 4, kick = if (gap) .002 else .6, hats = if (gap) .02 else .2, pad = if (gap) .3 else 1.0)
+        }
+        fun drops(broken: Boolean, heard: Boolean) = assertNotNull(extract(render(song(broken)),
+            marks = if (heard) listOf(CraftFeatureExtractor.Mark(drop * 2_000L, CraftFeatureExtractor.Hint.DROP)) else emptyList()))
+            .payoffs.filter { it.kind == PayoffKind.DROP }
+
+        val found = drops(broken = true, heard = true).single()
+        assertEquals(drop, found.bar)
+        assertTrue(found.subRiseDb < 5.6f, "the level only returns to where it was: ${found.subRiseDb} dB")
+        // Without the break nothing slams back, and without the section model's drop a gap is just a gap.
+        assertEquals(emptyList(), drops(broken = false, heard = true))
+        assertEquals(emptyList(), drops(broken = true, heard = false))
+    }
+
     @Test
     fun aVoiceCrossingTheBarLineKillsThatLoop() {
         // A quiet half, then a steady groove that repeats exactly: every start in the loud half is a fair loop.
@@ -152,6 +235,81 @@ class CraftFeatureExtractorTest {
         val stuck = assertNotNull(extract(pcm, vocalOf { t -> if (t >= best.endMs - 150) .5f else .85f })).loops
         assertTrue(stuck.none { it.endMs == best.endMs }, "sub-floor closure loops are not stored: $stuck")
     }
+
+    @Test
+    fun aDownbeatOnItsOwnAttackIsNotHeldFromTheLouderWordBefore() {
+        // 50 fps voice presence, milliseconds. A louder syllable peaks at 300 ms, releases to a
+        // valley at 500 ms and a softer new syllable attacks from the downbeat at 500 ms.
+        val attack = FloatArray(50) { i ->
+            val t = i * 20
+            when {
+                t < 180 -> 0f
+                t <= 300 -> .45f * (t - 180) / 120f
+                t <= 500 -> .45f - (.45f - .18f) * (t - 300) / 200f
+                t <= 560 -> .18f + (.34f - .18f) * (t - 500) / 60f
+                t <= 700 -> .34f - (.34f - .04f) * (t - 560) / 140f
+                else -> .04f
+            }
+        }
+        val beatMs = 500L
+        assertTrue(CraftFeatureExtractor.voiceAttackBoundary(attack, 500L, beatMs), "valley then rise at the downbeat")
+        assertTrue(!CraftFeatureExtractor.voiceAttackBoundary(attack, 320L, beatMs), "held loud voice is not an attack")
+        // Plain release: the louder word falls away and nothing new is sung.
+        val release = FloatArray(50) { i -> if (i * 20 <= 300) .45f else if (i * 20 <= 500) .45f - .45f * (i * 20 - 300) / 200f else 0f }
+        assertTrue(!CraftFeatureExtractor.voiceAttackBoundary(release, 500L, beatMs), "a release without a new attack is not one")
+    }
+
+    @Test
+    fun aStartInsideThePreviousWordsTailIsRefused() {
+        // The previous word peaks at 350 ms and falls through the 500 ms start to its valley at
+        // 700 ms, where the next word attacks. A loop cut at 500 ms would repeat the tail of the
+        // previous word, so the clear valley 200 ms later must not legitimise the 500 ms start.
+        val tail = FloatArray(50) { i ->
+            val t = i * 20
+            when {
+                t < 180 -> 0f
+                t <= 350 -> .5f * (t - 180) / 170f
+                t <= 700 -> .5f - (.5f - .18f) * (t - 350) / 350f
+                t <= 760 -> .18f + (.4f - .18f) * (t - 700) / 60f
+                t <= 900 -> .4f - (.4f - .05f) * (t - 760) / 140f
+                else -> .05f
+            }
+        }
+        assertTrue(!CraftFeatureExtractor.voiceAttackBoundary(tail, 500L, 500L),
+            "a start containing the previous word's tail is refused")
+        assertTrue(CraftFeatureExtractor.voiceAttackBoundary(tail, 700L, 500L),
+            "the valley itself, where the next word attacks, is an attack")
+    }
+
+    @Test
+    fun aDownbeatAttackKeepsItsGridCutInTheReservedSlot() {
+        // Repeating groove, five complete phrases: four quiet bars and the ad-lib phrase whose
+        // softer downbeat attack follows a louder pickup syllable in the same bar. The louder
+        // pickup syllable makes the reserved isolated slot want the bar; it must keep the
+        // downbeat cut on the grid rather than being moved into the pickup.
+        val song = List(48) { bar -> Bar(chord = if (bar >= 24) 0 else bar / 4, kick = if (bar >= 24) .5 else 0.0, hats = if (bar >= 24) .2 else .02) }
+        val pcm = render(song)
+        val vocal = FloatArray(pcm.size * 50 / rate) { i ->
+            val t = i * 20L
+            val beat = t % 500L
+            when {
+                t < 24_000L -> 0f
+                // The last bar of each phrase ends in a louder pickup word, the next bar starts with a softer downbeat attack.
+                (t / 2000L) % 4L == 3L && t % 2000L in 1500L until 2000L -> .45f
+                beat < 150L -> .34f * (beat + 30) / 180f
+                else -> .10f
+            }
+        }
+        val loops = assertNotNull(extract(pcm, vocal)).loops
+        val reserved = loops.lastOrNull()
+        assertNotNull(reserved, "an isolated ad-lib slot is reserved: $loops")
+        assertTrue(reserved.reservedSlot, "reserved slot is flagged hook-only: $reserved")
+        assertTrue(loops.dropLast(1).none { it.reservedSlot }, "score-kept loops are never flagged: $loops")
+        assertTrue(reserved.barBarsWholeGrid(), "bar-aligned reserved slot stays on grid: $reserved")
+    }
+
+    private fun com.music.bitchord.djmix.core.contracts.HookLoop.barBarsWholeGrid(): Boolean =
+        startBeatInBar == 0 && beatStartMs < 0 && startMs % 2000L == 0L && endMs % 2000L == 0L
 
     @Test
     fun shortOrNotFourFourGivesNothing() {

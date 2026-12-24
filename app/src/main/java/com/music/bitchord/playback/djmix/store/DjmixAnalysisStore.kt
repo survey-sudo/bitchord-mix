@@ -3,8 +3,10 @@ package com.music.bitchord.playback.djmix.store
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.playback.smart.AnalysisLog
+import com.music.bitchord.playback.smart.CraftMeasure
 import com.music.bitchord.playback.smart.SteadyTempo
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
@@ -96,14 +98,27 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
             json.decodeFromString(StringMapSerializer, row.modelVersionsJson)
         }.onFailure { AnalysisLog.warn("djmix store: model_versions unreadable for $trackId", it) }
             .getOrDefault(emptyMap())
-        staleReason(row.schemaVersion, storedModels, currentModelVersions, row.perceptionVersion)
-            ?.let { return AnalysisLookupResult.Stale(reason = it) }
-        val analysis = runCatching {
+        // Craft staleness alone does not condemn the row: its perception output
+        // is stored, so the craft block can be rebuilt in place (below).
+        staleReason(row.schemaVersion, storedModels - "craft", currentModelVersions - "craft",
+            row.perceptionVersion)?.let { return AnalysisLookupResult.Stale(reason = it) }
+        var analysis = runCatching {
             json.decodeFromString(TrackAnalysisV3.serializer(), row.payload.toString(Charsets.UTF_8))
         }.onFailure { AnalysisLog.warn("djmix store: payload unreadable for $trackId", it) }
             .getOrNull() ?: return AnalysisLookupResult.Stale(reason = "unreadable payload")
         if (analysis.trackId != trackId) {
             return AnalysisLookupResult.Stale(reason = "track mismatch")
+        }
+        if (storedModels["craft"] != CraftMeasure.VERSION &&
+            analysis.analysisLevel != AnalysisLevel.HEAD_TAIL) {
+            // Bounded head+tail rows legitimately carry no whole-track craft.
+            val refreshed = when {
+                analysis.beatsPerBar != 4 -> analysis.copy(
+                    modelVersions = analysis.modelVersions + ("craft" to CraftMeasure.VERSION))
+                else -> CraftMeasure.refresh(analysis)
+            } ?: return AnalysisLookupResult.Stale(reason = "craft refresh unavailable")
+            putAnalysis(refreshed, System.currentTimeMillis())
+            analysis = refreshed
         }
         // A version stamp cannot manufacture beat/breath/loudness evidence. Stale
         // rows stay intact until the analyzer recomputes and putAnalysis replaces them.

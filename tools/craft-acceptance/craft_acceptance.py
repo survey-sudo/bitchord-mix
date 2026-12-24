@@ -204,10 +204,17 @@ def audit_loop(loop: Dict[str, Any], analysis: Dict[str, Any]) -> Dict[str, Any]
     bpm = float(analysis.get("bpm", 0))
     duration_error = abs((end_ms - start_ms) - (240000.0 * bars / bpm)) if bpm > 1 else None
     jitter = beat_jitter_ms(analysis, start_ms, end_ms)
+    beat_offset = int(loop.get("startBeatInBar", 0) or 0)
+    beats_ms = analysis.get("beatsMs") or []
+    half_beat_ms = min(240.0, 30000.0 / bpm) if bpm > 1 else 240.0
+    beat_aligned = beat_offset > 0 and any(
+        abs(float(b) - start_ms) <= 15.0 or 0.0 <= start_ms - float(b) <= half_beat_ms
+        for b in beats_ms)
     checks = {
         "whole_bars_1_or_2": bars in (1, 2),
         "phrase_mod2": ((start_bar - phrase) % 2) == 0,
         "phrase_mod4_start": ((start_bar - phrase) % 4) == 0,
+        "beat_aligned": beat_aligned,
         "vocal_closure_ge_0_65": float(loop.get("vocalClosure", 0)) >= 0.65,
         "beat_jitter_le_15ms": jitter is not None and jitter <= 15.0,
         "duration_within_15ms": duration_error is not None and duration_error <= 15.0,
@@ -218,7 +225,7 @@ def audit_loop(loop: Dict[str, Any], analysis: Dict[str, Any]) -> Dict[str, Any]
         "beat_jitter_ms": jitter,
         "duration_error_ms": duration_error,
         "checks": checks,
-        "pass_spec_boundary": checks["whole_bars_1_or_2"] and checks["phrase_mod2"] and
+        "pass_spec_boundary": checks["whole_bars_1_or_2"] and (checks["phrase_mod2"] or checks["beat_aligned"]) and
             checks["vocal_closure_ge_0_65"] and checks["beat_jitter_le_15ms"],
     }
 
@@ -776,7 +783,7 @@ def _craft5_seam_samples(script: Dict[str, Any], out_geom: Dict[str, Any], sr: i
             if isinstance(val, (int, float)) and math.isfinite(float(val)):
                 micro_ms = float(val)
         if loop_active and micro_ms > 0.0:
-            safe_ms = min(32.0, max(5.0, micro_ms))
+            safe_ms = min(500.0, max(5.0, micro_ms))
             return max(1, int(round(safe_ms * 0.001 * sr)))
     seam_ms = 12.0
     fx = script.get("fxParams") if isinstance(script.get("fxParams"), dict) else {}
