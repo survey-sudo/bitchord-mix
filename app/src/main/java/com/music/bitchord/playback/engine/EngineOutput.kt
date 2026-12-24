@@ -687,6 +687,9 @@ internal class EngineOutput(
     /** QA STATUS only: slow render block evidence; 0 values in prod, where the native probe is compiled out. */
     fun fillRenderProbe(out: LongArray): Int = NativeEngine.renderProbe(handle, out)
 
+    /** QA STATUS only: CallbackGapProbe layout in render_probe.h; 0 values in prod. */
+    fun fillCallbackGapProbe(out: LongArray): Int = NativeEngine.callbackGapProbe(handle, out)
+
     /** Refresh the process-wide QA diagnostics snapshot from this output (throttled by the poll loop). */
     fun refreshQaMetrics(throttleMs: Long = 100L) = EngineQaMetrics.refresh(this, throttleMs)
 
