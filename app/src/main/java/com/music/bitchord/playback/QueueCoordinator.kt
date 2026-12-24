@@ -1,5 +1,6 @@
 package com.music.bitchord.playback
 
+import android.net.Uri
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import com.music.bitchord.data.listentogether.PartyTrack
@@ -63,6 +64,16 @@ object QueueCoordinator {
             candidate.mediaId == mediaId && candidate.queueEntryId == entryId
         }
 
+    // Undo any car-art square shown by a session timeline before writing the item back to the deck.
+    private fun MediaItem.withOriginalArtwork(): MediaItem {
+        val artwork = mediaMetadata.artworkUri ?: return this
+        val original = CarArtwork.original(artwork.toString())
+        return if (original == artwork.toString()) this
+            else buildUpon().setMediaMetadata(
+                mediaMetadata.buildUpon().setArtworkUri(Uri.parse(original)).build(),
+            ).build()
+    }
+
     private fun originalQueueEntryIndex(candidates: List<Int>, requestedIndex: Int, entryId: String?): Int? =
         if (entryId != null) {
             candidates.singleOrNull() ?: candidates.firstOrNull { it == requestedIndex }
@@ -102,7 +113,7 @@ object QueueCoordinator {
         if (from == player.currentMediaItemIndex ||
             (from < player.currentMediaItemIndex) != wasHistory
         ) return "playhead_changed"
-        val item = player.getMediaItemAt(from)
+        val item = player.getMediaItemAt(from).withOriginalArtwork()
         val timeline = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).toSong() }
         val insertion = findUserQueueInsertionIndex(
             timeline = timeline,

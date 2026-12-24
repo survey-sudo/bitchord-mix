@@ -189,6 +189,7 @@ class QueueEntryMoveTest {
         assertNull("expected move to succeed, refused: $reason", reason)
         assertEquals(listOf("Outside", "Clarity", "We Found Love", "I Gotta Feeling", "Stereo Love"), engine.labels())
         assertEquals(QueueTier.USER_QUEUE, engine.getMediaItemAt(2).queueTier)
+        assertEquals("https://i.ytimg.com/vi/wfl/hqdefault.jpg", engine.getMediaItemAt(2).mediaMetadata.artworkUri.toString())
     }
 
     @Test
@@ -268,8 +269,10 @@ class QueueEntryMoveTest {
             settle = { rebuildTimeline(raw); true },
         )
         assertNull(reason)
-        assertEquals(listOf("NP", "FirstDup", "SecondDup"), raw.labels())
-        assertEquals(listOf(QueueTier.CONTEXT, QueueTier.AUTOPLAY, QueueTier.USER_QUEUE), raw.tiers())
+        // Insertion goes to the head of the empty user queue at index 1; copy-2 moves, copy-1 stays autoplay.
+        assertEquals(listOf("NP", "SecondDup", "FirstDup"), raw.labels())
+        assertEquals(listOf("np", "copy-2", "copy-1"), raw.entryIds())
+        assertEquals(listOf(QueueTier.CONTEXT, QueueTier.USER_QUEUE, QueueTier.AUTOPLAY), raw.tiers())
     }
 
     @Test
@@ -286,9 +289,10 @@ class QueueEntryMoveTest {
             settle = { rebuildTimeline(raw); true },
         )
         assertNull(reason)
-        assertEquals(listOf("NP", "TwinA", "Middle", "TwinB"), raw.labels())
+        // Second occurrence (requestedIndex 3 = TwinB) moves to head of empty user queue (index 1), not TwinA.
+        assertEquals(listOf("NP", "TwinB", "TwinA", "Middle"), raw.labels())
         assertEquals(
-            listOf(QueueTier.CONTEXT, QueueTier.AUTOPLAY, QueueTier.AUTOPLAY, QueueTier.USER_QUEUE),
+            listOf(QueueTier.CONTEXT, QueueTier.USER_QUEUE, QueueTier.AUTOPLAY, QueueTier.AUTOPLAY),
             raw.tiers(),
         )
     }
@@ -373,8 +377,10 @@ class QueueEntryMoveTest {
         )
         assertTrue("expected history replay to succeed", ok)
         assertEquals(1, replayed)
-        assertEquals(listOf("Older", "HistoryWFL", "NP", "Next"), raw.labels())
-        assertEquals(1, raw.currentMediaItemIndex)
+        // replayFromHistory moves the row to current index and seeks there; Older/NP stay history before it.
+        assertEquals(listOf("Older", "NP", "HistoryWFL", "Next"), raw.labels())
+        assertEquals(2, raw.currentMediaItemIndex)
+        assertEquals("HistoryWFL", raw.getMediaItemAt(raw.currentMediaItemIndex).mediaMetadata.title.toString())
 
         val bounded = newExo(items, currentIndex = 2)
         val refused = QueueCoordinator.replayQueueHistoryEntry(
