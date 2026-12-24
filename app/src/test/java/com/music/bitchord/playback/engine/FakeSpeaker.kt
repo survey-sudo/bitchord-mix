@@ -32,8 +32,10 @@ internal object Speaker {
      * engine's non-blocking writer sees a full device. Off by default, so nothing else is affected.
      */
     @Volatile var stalled = false
+    /** Per-write start-up delay (ms), slept outside the lock: models a writer that needs real time to prime the device buffer before play(). */
+    @Volatile var writeDelayMs: Long = 0
 
-    @Synchronized fun reset() { queued = 0; read = 0; played = 0; playing = false; stalled = false; heard = { _, _ -> } }
+    @Synchronized fun reset() { queued = 0; read = 0; played = 0; playing = false; stalled = false; heard = { _, _ -> }; writeDelayMs = 0 }
     @Synchronized fun write(data: FloatArray, offset: Int, floats: Int): Int {
         writer = Thread.currentThread()
         val frames = minOf(floats / 2, CAPACITY - queued)
@@ -45,7 +47,12 @@ internal object Speaker {
      * Mirrors AudioTrack.write(ByteBuffer, sizeInBytes, writeMode): reads interleaved float frames from the
      * buffer's current position, advances that position by the accepted byte count, and returns accepted bytes.
      */
-    @Synchronized fun write(buffer: ByteBuffer, sizeInBytes: Int): Int {
+    fun write(buffer: ByteBuffer, sizeInBytes: Int): Int {
+        if (writeDelayMs > 0) Thread.sleep(writeDelayMs)
+        return synchronized(this) { writeLocked(buffer, sizeInBytes) }
+    }
+
+    @Synchronized private fun writeLocked(buffer: ByteBuffer, sizeInBytes: Int): Int {
         writer = Thread.currentThread()
         val start = buffer.position()
         val availBytes = minOf(sizeInBytes, buffer.limit() - start).coerceAtLeast(0)

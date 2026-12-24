@@ -131,26 +131,37 @@ internal class EngineMidSongSwitch(
 
             // Each seek lands the engine at the target while Exo keeps advancing for the seek's
             // duration. Aim ahead by the measured seek advance instead of chasing Exo's stale position.
+            // A landed seek is not yet a sounding engine: the writer must still prime the device
+            // buffer (~0.49 s of frames) before play(), during which the raw clock stands exactly
+            // at the target. Accepting that stationary reading would ramp Exo out into silence,
+            // so after every seek we wait until the raw position has really moved past the
+            // target, and only then measure the offset (which also feeds the measured advance).
             var predictedSeekAdvanceMs = 25L
             var aligned = false
+            var clockMoving = true // the prime loop above already proved real movement
             for (attempt in 0 until alignAttempts) {
                 if (!valid(exo, item, startSeekEpoch) || prewarmFailed || !next.isPlaying) break
                 if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
                 val exoBefore = exo.currentPosition
                 val offset = next.rawPositionMs - exoBefore
-                if (abs(offset) <= alignTightToleranceMs) { aligned = true; break }
+                if (clockMoving && abs(offset) <= alignTightToleranceMs) { aligned = true; break }
                 val target = (exoBefore + predictedSeekAdvanceMs).coerceAtLeast(0L)
                 next.seekTo(next.currentMediaItemIndex, target)
                 val landed = waitForSignal(primeTimeoutMs, next, exo) {
                     next.prewarmSettled || prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)
                 }
-                if (!landed) break
+                if (!landed) { clockMoving = false; break }
+                val moved = waitForSignal(primeTimeoutMs, next, exo) {
+                    next.rawPositionMs > target || prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)
+                }
+                clockMoving = moved && next.rawPositionMs > target
+                if (!clockMoving) break
                 val advanced = exo.currentPosition - exoBefore
                 if (advanced in 0L..1_000L) {
                     predictedSeekAdvanceMs = ((predictedSeekAdvanceMs + advanced) / 2).coerceIn(0L, 500L)
                 }
             }
-            if (!aligned && !prewarmFailed && next.playWhenReady &&
+            if (!aligned && clockMoving && !prewarmFailed && next.playWhenReady &&
                 abs(next.rawPositionMs - exo.currentPosition) <= positionToleranceMs
             ) {
                 aligned = true
@@ -163,7 +174,7 @@ internal class EngineMidSongSwitch(
                     else -> "position_not_aligned"
                 }
             }
-            if (!valid(exo, item, startSeekEpoch) || !next.isPlaying) return "no_longer_valid"
+            if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || !clockMoving) return "no_longer_valid"
             if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
             if (!syncQueueTail(next, exo)) return "queue_changed"
 

@@ -636,6 +636,42 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    @Test fun midSongCommitHasNoSilenceHoleWithSlowSpeakerStart() {
+        val rig = Rig()
+        try {
+            rig.trackHeardPcm = true
+            // The writer needs real time to prime the device before play() (23520 frames in
+            // 480-frame blocks at 3 ms each): a switch that ramps on the stationary seek
+            // target commits into that priming window and leaves a hole.
+            Speaker.writeDelayMs = 3
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            var ticks = 0
+            var commitTick = -1
+            var firstHeardTick = -1
+            while (firstHeardTick < 0 && ticks < 900) {
+                rig.pumpTicks(1)
+                ticks++
+                if (commitTick < 0 && rig.activeEngine != null) commitTick = ticks
+                if (rig.activeEngine != null && rig.heardFramesAfterCommit() > 0) firstHeardTick = ticks
+            }
+            assertTrue("engine never committed\n${rig.dump()}", commitTick >= 0)
+            assertTrue("no engine audio heard after commit\n${rig.dump()}", firstHeardTick >= 0)
+            val silenceMs = (firstHeardTick - commitTick) * 20L
+            println("SILENCE_HOLE_MEASURE silenceMs=$silenceMs commitTick=$commitTick firstHeardTick=$firstHeardTick")
+            assertTrue("silence hole of ${silenceMs}ms across the commit", silenceMs <= 40L)
+
+            rig.pumpUntil("post-commit PCM heard", maxTicks = 200) { rig.heardFramesAfterCommit() >= 8_000L }
+            val exoPos = rig.exoPosAtCommitMs!!
+            val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), rig.heardFrameIndexAtCommit, (exoPos * 48L).toLong(), 9_600)
+            val pcmJumpMs = bestFrame / 48.0 - exoPos
+            assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms (repeat)".format(pcmJumpMs), abs(pcmJumpMs) <= 15.0)
+        } finally {
+            rig.close()
+        }
+    }
+
     // ---- Q3: order near planned mix / end of song ----
 
     @Test fun nearSongEndNeverStartsMidSongTakeoverAndLeavesExoBoundaryIntact() {
