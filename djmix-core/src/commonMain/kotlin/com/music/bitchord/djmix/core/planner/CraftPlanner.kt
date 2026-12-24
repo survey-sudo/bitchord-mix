@@ -101,14 +101,18 @@ internal object CraftPlanner {
         val payoff = b.payoffs.firstOrNull { it.bar == i }
         return when (move) {
             CraftMove.HOOK_BUILD_DROP -> {
-                // One stepwise evaluation in the original conjunct order; negated comparisons keep
-                // NaN scores/tensions/rises rejecting exactly as the original predicate did.
+                // The detector's DROP label is the verified-drop verdict: it already requires the
+                // sustained sub-bass return and bass continuity, at the composite threshold for a
+                // built drop or at the section-hinted floor for one that cuts in. Re-gating the
+                // composite score here refused every hinted drop by construction, and a .5 tension
+                // floor contradicted the spec's positive-build requirement for this move. What stays
+                // is the spec's own pair: the sub-bass return (5.6 dB = the detector's sub-term
+                // floor) and a build that actually rises. Negated comparisons keep NaN rejecting.
                 val rejection = when {
                     payoff == null -> "landing-missing"
                     payoff?.kind != PayoffKind.DROP -> "landing-kind"
-                    !((payoff?.score ?: 0f) >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE) -> "landing-score"
-                    !((payoff?.buildTension ?: 0f) >= .5f) -> "landing-tension"
                     !((payoff?.subRiseDb ?: 0f) >= 5.6f) -> "landing-subrise"
+                    !((payoff?.buildTension ?: 0f) > 0f) -> "landing-tension"
                     else -> null
                 }
                 if (trace != null) {

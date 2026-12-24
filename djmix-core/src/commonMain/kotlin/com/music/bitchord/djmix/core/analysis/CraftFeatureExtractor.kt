@@ -707,9 +707,17 @@ object CraftFeatureExtractor {
         }
         // Next four bars against the four before, but only where bar b itself carries the step and the bar before
         // had not already made it: otherwise the three bars ahead of a landing score the same as the landing.
+        // Window medians, not means: one near-silent bar inside the pre-window (a splice gap, a breath) drags
+        // the mean down and fakes a sub-bass "return" when the level merely comes back to where it was, while
+        // a real drop steps sustained over the whole pre-window body.
+        fun median4(a: FloatArray, from: Int): Float {
+            val w = floatArrayOf(a[from], a[from + 1], a[from + 2], a[from + 3])
+            w.sort()
+            return (w[1] + w[2]) * .5f
+        }
         fun step(a: FloatArray, b: Int): Float {
-            val pre = avg(a, b - 4, b)
-            val post = avg(a, b, b + 4)
+            val pre = median4(a, b - 4)
+            val post = median4(a, b)
             return min(post - pre, min(a[b] - pre, post - a[b - 1]))
         }
         val brightDb = FloatArray(s.bars) { 10f * kotlin.math.log10(s.bright[it] + 1e-6f) }
