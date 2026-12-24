@@ -18,6 +18,8 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.Vc108FilterMode
+import com.music.bitchord.djmix.core.contracts.PayoffBar
+import com.music.bitchord.djmix.core.planner.CamelotKey
 import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.planner.PlanTrace
 import com.music.bitchord.djmix.core.planner.PlannerRequest
@@ -30,6 +32,7 @@ import com.music.bitchord.djmix.core.planner.outgoingAt
 import com.music.bitchord.djmix.core.planner.outgoingRhythmAt
 import com.music.bitchord.djmix.core.planner.maestro.SessionPacer
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
@@ -86,6 +89,24 @@ object ForbiddenFxGuard {
     const val ECHO_LOW_PASS_PARAM: String = "echoGuardLpfHz"
     const val ECHO_TAIL_PARAM: String = "echoGuardTailSec"
     const val DROP_PAYOFF_VERIFIED_PARAM: String = "dropPayoffVerified"
+
+    /** Planner stamp: this DOUBLE_DROP lands both already-verified stored drops (see below). */
+    const val TRUE_DOUBLE_DROP_PARAM: String = "trueDoubleDrop"
+
+    /** Folded tempo gap a true double drop must beat-match inside (about 6%). */
+    const val DOUBLE_DROP_MAX_TEMPO_GAP_LOG: Double = 0.0582689081239758 // ln(1.06)
+
+    /** Deepest B drop (share of B's duration) a true double drop may land on. */
+    const val DOUBLE_DROP_MAX_IN_DEPTH: Double = 0.45
+
+    /** Bars of A that must remain after its drop for the shared-drop carry-out. */
+    const val DOUBLE_DROP_MIN_OUT_BARS_AFTER: Int = 12
+
+    /** Sub-bass rise (next 4 bars vs previous 4) that proves a bass breakdown before a drop. */
+    const val DOUBLE_DROP_MIN_SUB_RISE_DB: Float = 5.6f
+
+    /** Today's GATE_DEPTH swell peak ceiling: tension*(.35+.20*tension) at tension=1. */
+    const val GATE_SWELL_MAX_PEAK: Float = 0.55f
 
     fun banned(recipeId: String?): Boolean =
         recipeId != null && recipeId.trim().uppercase() in bannedRecipeIds
@@ -504,6 +525,107 @@ object ForbiddenFxGuard {
     fun hasRealDrop(incoming: TrackAnalysisV3, landingMs: Long, toleranceMs: Long = PAYOFF_TOLERANCE_MS): Boolean =
         payoffScore(incoming, landingMs, toleranceMs) >= REAL_DROP_MIN_SCORE
 
+    // ---- True double drop: both landings are stored, breakdown-backed drops -------------------
+    //
+    // A verified double-drop drop is a stored craft payoff of kind DROP whose sub-bass rises at
+    // least [DOUBLE_DROP_MIN_SUB_RISE_DB] dB from the four bars before it to the four after it
+    // (the bass breakdown before the drop, CraftContracts.PayoffBar.subRiseDb) after a build
+    // (buildTension > 0). This is the hook landing's rising-build definition without its
+    // score/tension floors: the owner's reference incoming drop scores .56, below
+    // REAL_DROP_MIN_SCORE, so the score floor would exclude exactly the pair the move exists for.
+
+    /** Stored drops on [track] that can anchor one side of a true double drop. */
+    fun verifiedDoubleDrops(track: TrackAnalysisV3, outgoingSide: Boolean): List<PayoffBar> {
+        val craft = track.craft ?: return emptyList()
+        if (track.bpm <= 1.0 || track.durationMs <= 0L) return emptyList()
+        val barMs = 240_000.0 / track.bpm
+        return craft.payoffs.filter { payoff ->
+            payoff.kind == PayoffKind.DROP &&
+                payoff.subRiseDb >= DOUBLE_DROP_MIN_SUB_RISE_DB && payoff.buildTension > 0f &&
+                track.beatsMs.count { it < payoff.timeMs } >= 32 &&
+                if (outgoingSide) track.durationMs - payoff.timeMs >= DOUBLE_DROP_MIN_OUT_BARS_AFTER * barMs
+                else payoff.timeMs <= DOUBLE_DROP_MAX_IN_DEPTH * track.durationMs
+        }.sortedBy { it.timeMs }
+    }
+
+    /** True when a verified drop for this side sits within tolerance of [landingMs]. */
+    fun hasVerifiedDoubleDrop(track: TrackAnalysisV3, landingMs: Long, outgoingSide: Boolean,
+        toleranceMs: Long = PAYOFF_TOLERANCE_MS): Boolean =
+        verifiedDoubleDrops(track, outgoingSide).any { abs(it.timeMs - landingMs) <= toleranceMs }
+
+    /** Folded tempo gap between the tracks, in log ratio (0 = identical after octave fold). */
+    fun foldedTempoGapLog(outBpm: Double, inBpm: Double): Double {
+        if (!outBpm.isFinite() || !inBpm.isFinite() || minOf(outBpm, inBpm) <= 1.0) return Double.MAX_VALUE
+        return listOf(1.0, 2.0, .5).minOf { fold -> abs(ln(inBpm * fold / outBpm)) }
+    }
+
+    /**
+     * Whether this pair can produce a true double drop at all: a verified drop with runway on
+     * both sides, beat-matchable tempo (folded gap about 6% or less, both grids steady), and
+     * keys that do not clash where both keys are actually evidenced (at or above
+     * [CamelotKey.MIN_KEY_CONFIDENCE]; below that the keys are unknown and do not block).
+     */
+    fun doubleDropPairVerified(out: TrackAnalysisV3, incoming: TrackAnalysisV3): Boolean {
+        if (minOf(out.gridConfidence, incoming.gridConfidence) < .65f) return false
+        if (foldedTempoGapLog(out.bpm, incoming.bpm) > DOUBLE_DROP_MAX_TEMPO_GAP_LOG) return false
+        if (out.keyConfidence >= CamelotKey.MIN_KEY_CONFIDENCE &&
+            incoming.keyConfidence >= CamelotKey.MIN_KEY_CONFIDENCE
+        ) {
+            val outKey = CamelotKey.parse(out.keyCamelot) ?: return false
+            val inKey = CamelotKey.parse(incoming.keyCamelot) ?: return false
+            if (!outKey.isCompatible(inKey)) return false
+        }
+        return verifiedDoubleDrops(out, outgoingSide = true).isNotEmpty() &&
+            verifiedDoubleDrops(incoming, outgoingSide = false).isNotEmpty()
+    }
+
+    /** A DOUBLE_DROP plan that is not stamped, or whose frozen landings are not verified drops. */
+    fun doubleDropRefusal(request: PlannerRequest, plan: TransitionPlanV1): String? {
+        if (plan.recipeParams[TRUE_DOUBLE_DROP_PARAM] != 1.0) return "forbidden_unearned_double_drop"
+        val out = request.outTrack
+        val incoming = request.inTrack
+        if (!doubleDropPairVerified(out, incoming)) return "forbidden_unearned_double_drop"
+        val strikeMix = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
+        val outLanding = plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS]?.takeIf { it.isFinite() }
+            ?.roundToLong() ?: plan.outgoingRhythmAt(strikeMix).roundToLong()
+        if (!hasVerifiedDoubleDrop(out, outLanding, outgoingSide = true)) {
+            return "forbidden_unearned_double_drop"
+        }
+        if (!hasVerifiedDoubleDrop(incoming, planLandingMs(request, plan), outgoingSide = false)) {
+            return "forbidden_unearned_double_drop"
+        }
+        return null
+    }
+
+    /**
+     * The one scheduled gate a true double drop may use (owner-approved 24 Dec): a two-bar
+     * 8ths->16ths chop on OUT ending one bar before the shared strike. Today's swell gate
+     * (peak at most [GATE_SWELL_MAX_PEAK]) is untouched; anything deeper is this scheduled
+     * gate or it is refused. Stutter slices (negative division) stay refused everywhere.
+     */
+    fun scheduledGateRefusal(plan: TransitionPlanV1, script: TransitionScriptV1): String? {
+        val lane = script.envelopes.firstOrNull {
+            it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.GATE_DEPTH
+        } ?: return null
+        val peak = lane.values.maxOrNull() ?: 0f
+        if (peak <= GATE_SWELL_MAX_PEAK) return null
+        if (plan.recipeParams[TRUE_DOUBLE_DROP_PARAM] != 1.0) return "forbidden_unearned_gate_chop"
+        val gate = script.fxParams.gate
+        if (gate == null || !gate.enabled || gate.isStutter || gate.divisionStepsPerBeat != 2f) {
+            return "forbidden_unearned_gate_chop"
+        }
+        val strike = (plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0
+        val bar = plan.barDurationMs.coerceAtLeast(1L) / 1000.0
+        val windowStart = strike - 3 * bar
+        val windowEnd = strike - bar
+        val nonzero = lane.timesSec.zip(lane.values).filter { it.second > 0f }
+        if (nonzero.isEmpty()) return "forbidden_unearned_gate_chop"
+        if (nonzero.first().first < windowStart - 1e-6 || nonzero.last().first > windowEnd + 1e-6) {
+            return "forbidden_unearned_gate_chop"
+        }
+        return if (peak in 0f..1f) null else "forbidden_unearned_gate_chop"
+    }
+
     /** B's source position at the swap: the frozen strike event when present, else the played clock. */
     @Suppress("UNUSED_PARAMETER")
     fun planLandingMs(request: PlannerRequest, plan: TransitionPlanV1): Long {
@@ -570,6 +692,9 @@ object ForbiddenFxGuard {
         if (technique in PAYOFF_GATED_TECHNIQUES) {
             dropMoveRefusal(request.inTrack, landingMs, technique)?.let { return it }
         }
+        if (technique == DjTechnique.DOUBLE_DROP) {
+            doubleDropRefusal(request, plan)?.let { return it }
+        }
         if (move?.craft?.move == CraftMove.HOOK_BUILD_DROP) {
             flangerRefusal(request.inTrack, landingMs)?.let { return it }
         }
@@ -622,7 +747,10 @@ object ForbiddenFxGuard {
             )
         }
         if (technique in DROP_PAYOFF_EFFECT_TECHNIQUES || move?.craft?.move == CraftMove.HOOK_BUILD_DROP) {
-            val realDrop = hasRealDrop(request.inTrack, planLandingMs(request, plan))
+            // A stamped true double drop already re-verified both landings in planRefusal
+            // above; its incoming drop may legitimately score below the single-drop floor.
+            val realDrop = hasRealDrop(request.inTrack, planLandingMs(request, plan)) ||
+                (technique == DjTechnique.DOUBLE_DROP && plan.recipeParams[TRUE_DOUBLE_DROP_PARAM] == 1.0)
             params = params + (DROP_PAYOFF_VERIFIED_PARAM to if (realDrop) 1.0 else 0.0)
         }
         return if (params == plan.recipeParams) plan else plan.copy(recipeParams = params)
