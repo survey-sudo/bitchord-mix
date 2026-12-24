@@ -532,18 +532,17 @@ internal class EnginePlayer(
     internal val rawPositionMs: Long get() = position()
 
     /**
-     * Heard source position: [position] shifted back by the device frames still in flight
-     * (raw head minus heard head, as Media3 reports ExoPlayer's position). For mid-song
-     * alignment only, where the other clock is ExoPlayer's heard position: comparing raw
-     * head to heard position would repeat the output latency at every takeover.
+     * Output latency in ms (raw head minus heard head over a continuous stretch, else the
+     * HAL estimate). Mid-song alignment aims the raw head this far ahead of ExoPlayer's
+     * heard position, so the engine sounds the same source frame ExoPlayer was sounding.
      */
-    internal val heardPositionMs: Long
+    internal val outputLatencyMs: Long get() = (output?.latencyEstimateFrames ?: 0L) / 48
+
+    /** Device frames played continuously since the output's last flush/start (latency convergence stretch). */
+    internal val outputStretchFrames: Long
         get() {
-            if (state != Player.STATE_READY || inPlaceSeeking) return targetMs
-            val out = output ?: return targetMs
-            val p = out.presentation
-            val delta = (p.headFrames - out.heardPlayed).coerceAtLeast(0L)
-            return ((ownSource(p.sourceFrames, p.headFrames) - delta).coerceAtLeast(0L)) / 48
+            val out = output ?: return 0L
+            return (out.presentation.headFrames - out.trackStartFrames).coerceAtLeast(0L)
         }
 
     /** Frames written by the current item's live decode so far ([Long.MAX_VALUE] once it ends either way). */

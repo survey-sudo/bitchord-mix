@@ -189,6 +189,12 @@ internal class EngineOutput(
     private val timestampProbe = android.media.AudioTimestamp()
     /** HAL pipeline estimate for the no-timestamp fallback in account(); set per track in newTrack(). */
     @Volatile private var latencyFallbackFrames: Long = OutputBuffering.DEFAULT_HAL_FRAMES.toLong()
+    /** Device head at the current flush/start: heardPlayed never goes below it (a flush discards the backlog). */
+    @Volatile var trackStartFrames: Long = 0L
+        private set
+    /** Converged output latency (head minus heard over a continuous stretch), else the HAL estimate. */
+    @Volatile var latencyEstimateFrames: Long = OutputBuffering.DEFAULT_HAL_FRAMES.toLong()
+        private set
     /** Underruns of the engine's AudioTrack, counted once however many writer threads have come and gone. */
     val underruns: Int get() = ledger.total
     /** What the writer saw the last time it found a new underrun: ms since its previous pass, and ms of audio the
@@ -286,6 +292,7 @@ internal class EngineOutput(
         idleTapes.reset()
         head = start
         heardPlayed = start
+        trackStartFrames = start
         source = frame
         presentation = AudioPresentation(start, frame, -1L, SystemClock.elapsedRealtimeNanos(), 0L)
         written = start
@@ -330,6 +337,7 @@ internal class EngineOutput(
         val routeKind = AudioOutputStatus.current.value.routeKind
         val halFrames = queryHalFrames()
         latencyFallbackFrames = halFrames.toLong()
+        latencyEstimateFrames = halFrames.toLong()
         val profile = OutputBuffering.trackProfileFor(
             routeKind,
             AudioTrack.getMinBufferSize(48000, mask, format),
@@ -430,11 +438,16 @@ internal class EngineOutput(
             // the output latency. Published before the presentation commit point below.
             val tsOk = runCatching { device.getTimestamp(timestampProbe) }.getOrDefault(false)
             heardPlayed = if (tsOk && timestampProbe.nanoTime > 0L) {
-                (played - (low - timestampProbe.framePosition)).coerceIn(head, played)
+                (played - (low - timestampProbe.framePosition)).coerceIn(trackStartFrames, played)
             } else {
                 // No sane timestamp: estimate heard as the raw head minus one HAL buffer of
                 // pipeline latency (Media3 measures an equivalent latency reflectively).
-                (played - latencyFallbackFrames).coerceAtLeast(head)
+                (played - latencyFallbackFrames).coerceAtLeast(trackStartFrames)
+            }
+            // Converged latency only reads true once the head has run well past any backlog
+            // since the flush; before that the delta is still opening up.
+            if (played - trackStartFrames >= OutputBuffering.LATENCY_STRETCH_FRAMES) {
+                latencyEstimateFrames = played - heardPlayed
             }
             // Together: a reader must not pair the next song's frame with a head still before the boundary.
             source = own

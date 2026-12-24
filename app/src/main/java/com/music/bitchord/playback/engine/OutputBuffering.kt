@@ -60,6 +60,9 @@ internal object OutputBuffering {
     /** Typical HAL burst for 48 kHz stereo output; two bursts are 80 ms at 1_920 frames. */
     const val DEFAULT_HAL_FRAMES = 1_920 // 40.0 ms @ 48 kHz
 
+    /** Continuous-play frames after a flush before head-minus-heard reads as the true output latency. */
+    const val LATENCY_STRETCH_FRAMES = 14_400L // 300 ms @ 48 kHz
+
     data class TrackProfile(val performanceMode: Int, val targetFrames: Int, val bufferBytes: Int)
 
     /**

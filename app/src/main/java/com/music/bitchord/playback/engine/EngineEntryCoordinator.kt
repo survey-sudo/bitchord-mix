@@ -140,6 +140,19 @@ internal class EngineMidSongSwitch(
                 }
             }
 
+            // Let the output latency converge over a continuous-play stretch (the engine is
+            // silent at this stage; ExoPlayer keeps sounding). Head-minus-heard only reads as
+            // the true latency once the head has run past the post-flush backlog; until then
+            // the estimate is the HAL fallback. Proceeding on timeout is fine either way.
+            waitForSignal(primeTimeoutMs, next, exo) {
+                next.outputStretchFrames >= OutputBuffering.LATENCY_STRETCH_FRAMES ||
+                    prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)
+            }
+            // ExoPlayer reports the heard position (timestamp/latency compensated), so the
+            // engine's raw head must aim this far ahead of it, or every takeover repeats the
+            // output latency. Measured on raw-vs-heard offset below: heard offset = raw - estimate.
+            val latencyEstimateMs = next.outputLatencyMs.coerceIn(0L, 400L)
+
             // Each seek lands the engine at the target while Exo keeps advancing for the seek's
             // duration. Aim ahead by the measured seek advance instead of chasing Exo's stale position.
             // A landed seek is not yet a sounding engine: the writer must still prime the device
@@ -154,12 +167,9 @@ internal class EngineMidSongSwitch(
                 if (!valid(exo, item, startSeekEpoch) || prewarmFailed || !next.isPlaying) break
                 if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
                 val exoBefore = exo.currentPosition
-                // Heard vs heard: ExoPlayer reports the heard position (timestamp/latency
-                // compensated), so the engine side must too, or every takeover repeats the
-                // output latency.
-                val offset = next.heardPositionMs - exoBefore
-                if (clockMoving && abs(offset) <= alignTightToleranceMs) { aligned = true; break }
-                val target = (exoBefore + predictedSeekAdvanceMs).coerceAtLeast(0L)
+                val offset = next.rawPositionMs - exoBefore
+                if (clockMoving && abs(offset - latencyEstimateMs) <= alignTightToleranceMs) { aligned = true; break }
+                val target = (exoBefore + predictedSeekAdvanceMs + latencyEstimateMs).coerceAtLeast(0L)
                 next.seekTo(next.currentMediaItemIndex, target)
                 val landed = waitForSignal(primeTimeoutMs, next, exo) {
                     next.prewarmSettled || prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)
@@ -176,7 +186,7 @@ internal class EngineMidSongSwitch(
                 }
             }
             if (!aligned && clockMoving && !prewarmFailed && next.playWhenReady &&
-                abs(next.heardPositionMs - exo.currentPosition) <= positionToleranceMs
+                abs(next.rawPositionMs - exo.currentPosition - latencyEstimateMs) <= positionToleranceMs
             ) {
                 aligned = true
             }
