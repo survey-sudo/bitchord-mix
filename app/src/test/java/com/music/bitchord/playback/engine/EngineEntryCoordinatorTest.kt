@@ -403,10 +403,14 @@ class EngineEntryCoordinatorTest {
         )
         try {
             c.start("ea", 0)
-            repeat(40) { looper.idleFor(Duration.ofMillis(20)) }
+            repeat(40) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(2) }
             assertTrue("lookup should still be running part-way through first pass", !lookupFinished)
-            while (lookupJob.isActive) looper.idleFor(Duration.ofMillis(20))
-            repeat(10) { looper.idleFor(Duration.ofMillis(20)) }
+            val deadline = System.currentTimeMillis() + 10_000L
+            while ((lookupJob.isActive || midCalls == 0) && System.currentTimeMillis() < deadline) {
+                looper.idleFor(Duration.ofMillis(20))
+                Thread.sleep(5)
+            }
+            repeat(10) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
             assertTrue("already running lookup must not be cancelled by entry", !lookupCancelled && lookupFinished)
             assertFalse("entry must wait for lookup completion", enteredWhileLookupOpen)
             assertEquals(1, midCalls)
@@ -806,7 +810,9 @@ class EngineEntryCoordinatorTest {
         val flow = MutableSharedFlow<String>(extraBufferCapacity = 16)
         val c = EngineEntryCoordinator(
             scope = scope, exoProvider = { exo.proxy() }, canConsiderEntry = { true },
-            verdictFor = { _, _ -> EngineEntryVerdict.ALLOWED },
+            verdictFor = { _, allowAudible ->
+                if (allowAudible) EngineEntryVerdict.ALLOWED else EngineEntryVerdict("exo_audible(2000)", false)
+            },
             preflight = { _, _ -> null }, streamAllowed = { true }, canMidSongRendition = { true },
             directEnter = { null },
             midSongEnter = { _, _ -> midCalls++; "position_not_aligned" },
@@ -814,11 +820,11 @@ class EngineEntryCoordinatorTest {
         )
         try {
             c.start("ea", 0)
-            repeat(20) { looper.idleFor(Duration.ofMillis(20)) }
+            repeat(20) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
             // External wakes (quality events, playback ticks) must not cause unbounded restarts.
             repeat(20) {
                 flow.tryEmit("ea")
-                repeat(5) { looper.idleFor(Duration.ofMillis(20)) }
+                repeat(5) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
             }
             assertEquals(3, midCalls)
             assertTrue(reasons.any { it.contains("mid_song_unavailable") })
@@ -1171,7 +1177,6 @@ class EngineEntryCoordinatorTest {
             every { analyzer.hasCanonicalTapeSource(any()) } returns false
             every { analyzer.analysisMatchesSource(any(), any(), any(), any()) } returns true
             every { analyzer.stemsEnabled() } returns false
-            every { analyzer.tapeRefusal(any(), any()) } returns null
             mockkConstructor(TapeStore::class)
             every { anyConstructed<TapeStore>().get(any(), any(), any(), any(), any(), any(), any(), any()) } answers {
                 decodeGate?.await()
