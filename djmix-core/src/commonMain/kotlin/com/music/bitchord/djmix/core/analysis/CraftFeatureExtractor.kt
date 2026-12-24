@@ -854,9 +854,8 @@ object CraftFeatureExtractor {
             val attack = voiceAttackBoundary(vocal50, from, max(1L, (until - from) / 4))
             val isolation = isolationOf(vocal50, from, until, end, peak, attack = attack)
             // Slot rank: isolation times how exactly the phrase repeats a bar later, per bar of
-            // length, times sustained voice in the span — a sung phrase beats a near-instrumental
-            // vamp bar whose single blip peak saturates the peak factor but sings almost nothing.
-            if (isolation >= .35f && (peak >= .35f || (attack && peak >= .30f))) isolated += (isolation * repetition / len * clamp01(loop.vocal / .30f)) to loop
+            // length — short complete phrases that loop cleanly beat long or loose ones.
+            if (isolation >= .35f && (peak >= .35f || (attack && peak >= .30f))) isolated += (isolation * repetition / len) to loop
         }
         // Beat-offset candidates: whole bars starting on a pickup beat inside a bar. An adlib
         // phrase often begins on the last beat of a bar (its attack landing just before the
@@ -912,7 +911,7 @@ object CraftFeatureExtractor {
                 val score = .35f * repetition + .25f * seam + .20f * closure + .20f * salience
                 if (score < .65f) continue
                 val spanVocal = r2(mean(s.vocal, b, b + spanBars))
-                isolated += (iso * beatRep / (lenBeats / 4) * clamp01(spanVocal / .30f)) to HookLoop(b, lenBeats / 4, from, until, r2(score), r2(closure), r2(salience),
+                isolated += (iso * beatRep / (lenBeats / 4)) to HookLoop(b, lenBeats / 4, from, until, r2(score), r2(closure), r2(salience),
                     spanVocal, offset)
             }
         }
@@ -938,9 +937,17 @@ object CraftFeatureExtractor {
         // its period stays a whole number of beats. Candidates without a clear dip are skipped
         // (low confidence: no optional vocal loop from them); if none qualifies, no slot is
         // reserved and behaviour is exactly the score-kept top set.
+        // Downbeat-attack candidates (bar-aligned starts on their own voice attack) are tried
+        // before pickup-beat candidates: the planner's exit and landing geometry is phrase
+        // based, so a phrase-start ad-lib beats a mid-bar cut whenever one qualifies.
         val ranked = isolated
             .filter { it.second.startBeatInBar > 0 || (it.second.startBar - s.phrase).mod(4) == 0 }
-            .sortedByDescending { it.first }
+            .sortedByDescending {
+                val loop = it.second
+                val downbeatAttack = loop.startBeatInBar == 0 &&
+                    voiceAttackBoundary(vocal50, loop.startMs, max(1L, (loop.endMs - loop.startMs) / 4))
+                (if (downbeatAttack) 1 else 0).toFloat() * 1024f + it.first
+            }
         for ((_, cand) in ranked) {
             val shifted = dipShifted(s, beatsMs, vocal50, cand) ?: continue
             if (kept.none { shifted.startMs < it.endMs && it.startMs < shifted.endMs }) kept += shifted

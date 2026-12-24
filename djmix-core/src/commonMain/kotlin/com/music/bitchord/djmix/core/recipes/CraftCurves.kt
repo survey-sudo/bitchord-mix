@@ -214,6 +214,14 @@ internal object CraftCurves {
 
     fun low(deck: DeckTarget, t: CraftTiming, craft: CraftBlend, exchangeSec: Double = t.strike): List<Pair<Double, Float>> {
         val exchange = exchangeSec.takeIf { it.isFinite() && it > 0.0 && it <= t.release } ?: t.strike
+        // The hook swap happens over bars, not at the strike: sample it on the curve grid.
+        if (craft.move == CraftMove.HOOK_BUILD_DROP) {
+            val l = t.loopStart
+            val swapEnd = l + HOOK_BASS_SWAP_BARS * t.bar
+            return clean(curveTimes(t.release, 0.0, l, swapEnd, exchange, t.release).map { time ->
+                time to bassShare(deck, time, t, craft, exchange).toFloat()
+            }, t.release)
+        }
         return clean(listOf(0.0, swapStart(t, craft, exchange), exchange, t.release).distinct().map {
             it to bassShare(deck, it, t, craft, exchange).toFloat()
         }, t.release)
