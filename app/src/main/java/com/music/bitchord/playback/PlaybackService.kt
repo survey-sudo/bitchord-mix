@@ -92,6 +92,7 @@ import com.music.bitchord.playback.engine.SettingsYield
 import com.music.bitchord.playback.engine.engineEntryVerdict
 import com.music.bitchord.playback.engine.engineSettingsRefusal
 import com.music.bitchord.playback.engine.engineSettingsYield
+import com.music.bitchord.playback.engine.directEntryAllowed
 import com.music.bitchord.playback.engine.directEntryAllowedAt
 import com.music.bitchord.playback.engine.ENGINE_ENTRY_DIRECT_GRACE_MS
 import com.music.bitchord.playback.engine.tapeRefusal
@@ -877,7 +878,7 @@ class PlaybackService : MediaLibraryService() {
             // Before the direct-entry grace entry hands over directly; past it the item counts as
             // heard even while ExoPlayer is momentarily not playing (call, rebuffer, pause), so
             // direct entry stands down and the mid-song switch retries when playback resumes.
-            itemAudibleMs = if (allowAudible) null else exo?.takeIf { !directEntryAllowedAt(it.currentPosition) }?.currentPosition,
+            itemAudibleMs = if (allowAudible) null else exo?.takeIf { !directEntryAllowedFor(it) }?.currentPosition,
             // Only the item being entered: the engine checks and hands back a next item that needs Exo itself.
             needsExoSource = exo?.currentMediaItem?.let(::needsExoSource) == true,
         ))
@@ -889,7 +890,7 @@ class PlaybackService : MediaLibraryService() {
         canConsiderEntry = {
             engine == null && !returningToExo && DevOverrides.engineAutomix && AppSettings.smartFadeEnabled.value
         },
-        canDirectEnter = { directEntryAllowedAt(it.currentPosition) },
+        canDirectEnter = { directEntryAllowedFor(it) },
         verdictFor = { mediaId, allowAudible ->
             engineEntryVerdictFor(
                 EngineEntryTarget(mediaId, player?.currentMediaItemIndex ?: 0, SystemClock.uptimeMillis()),
@@ -987,6 +988,28 @@ class PlaybackService : MediaLibraryService() {
     )
 
     private var engineEntrySeekEpoch: Long = 0L
+
+    /** "mediaId@index" of the load ExoPlayer has actually sounded past the direct-entry grace. */
+    private var heardPastGraceKey: String? = null
+
+    private fun heardKeyOf(exo: ExoPlayer): String? =
+        exo.currentMediaItem?.mediaId?.let { "$it@${exo.currentMediaItemIndex}" }
+
+    private fun isHeardPastGrace(exo: ExoPlayer): Boolean =
+        heardPastGraceKey != null && heardPastGraceKey == heardKeyOf(exo)
+
+    private fun markHeardPastGrace(exo: ExoPlayer) {
+        if (exo.isPlaying && exo.currentPosition >= ENGINE_ENTRY_DIRECT_GRACE_MS) {
+            heardPastGraceKey = heardKeyOf(exo)
+        }
+    }
+
+    private fun directEntryAllowedFor(exo: ExoPlayer): Boolean = directEntryAllowed(
+        positionMs = exo.currentPosition,
+        isPlaying = exo.isPlaying,
+        playWhenReady = exo.playWhenReady,
+        heardPastGrace = isHeardPastGrace(exo),
+    )
 
     private fun minMidSongRemainingMs(exo: ExoPlayer): Long = maxOf(
         MID_SONG_MIN_REMAINING_MS,
@@ -1892,8 +1915,14 @@ class PlaybackService : MediaLibraryService() {
             checkQueueUndoValidity()
         }
 
+        override fun onPositionInfoChanged(positionInfo: Player.PositionInfo, mediaItem: MediaItem) {
+            val exo = player ?: return
+            if (activePlayer === exo) markHeardPastGrace(exo)
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             engineEntryCoordinator.wake()
+            player?.takeIf { activePlayer === it }?.let { markHeardPastGrace(it) }
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = activePlayer ?: return

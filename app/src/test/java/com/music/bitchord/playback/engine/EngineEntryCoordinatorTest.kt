@@ -289,7 +289,9 @@ class EngineEntryCoordinatorTest {
                     breakerOpen = false, bitPerfectOff = true, engineActive = false,
                     targetMediaId = target, currentMediaId = exo.items.getOrNull(exo.index)?.mediaId,
                     controllerReady = true, legacyPhase = phase, versionSwapActive = false, speakersActive = false,
-                    itemAudibleMs = if (!allowAudible && !directEntryAllowedAt(exo.posMs)) exo.posMs else null,
+                    itemAudibleMs = if (!allowAudible && !directEntryAllowed(
+                            exo.posMs, exo.playing, exo.playWhenReady, exo.heardPastGrace,
+                        )) exo.posMs else null,
                 ))
             },
             preflight = { _, _ -> null },
@@ -1085,6 +1087,47 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    @Test fun pausedRestoredSongNeverSoundedDirectEntersPastGrace() {
+        val rig = Rig()
+        try {
+            // Queue restored paused at 30 s: never sounded in this load, playWhenReady=false.
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 30_000L)
+            rig.fakeExoState.pause()
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("direct entry for paused never-sounded restored song", maxTicks = 900) { rig.activeEngine != null }
+            assertEquals(1, rig.directCalls)
+            assertFalse("never-sounded paused entry uses the direct path", rig.fakeExoState.tornDown)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun pausedHeardSongPastGraceStillStandsDown() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 30_000L)
+            rig.fakeExoState.heardPastGrace = true // really heard in this load, then paused
+            rig.fakeExoState.pause()
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(30)
+            assertNull("really-heard paused song must not direct-enter", rig.activeEngine)
+            assertEquals(0, rig.directCalls)
+            assertEquals(0, rig.fakeExoState.stopCalls)
+
+            rig.fakeExoState.playing = true
+            rig.fakeExoState.playWhenReady = true
+            c.wake()
+            rig.pumpUntil("mid-song takeover once played", maxTicks = 1_200) { rig.activeEngine != null }
+            assertTrue(rig.fakeExoState.tornDown)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
     @Test fun bluetoothRouteChangeDuringWarmupAndRampRestoresAttributesAndStopsSwitch() {
         assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
             rig.routeOk = false // PlaybackService route-change guard (cancelForTransition + wake)
@@ -1678,6 +1721,7 @@ class EngineEntryCoordinatorTest {
         var mixFromFrames = 518_400L
         var commitRefused = false
         var sleepAfterTrack = false
+        var directCalls = 0
         var prewarmTimeoutMsForTest = 10_000L
         private var lastAudioNs = System.nanoTime()
         private var lastLooperMs = 0L
@@ -1826,7 +1870,9 @@ class EngineEntryCoordinatorTest {
                 scope = scope,
                 exoProvider = { exo },
                 canConsiderEntry = { activeEngine == null && automixOn && routeOk },
-                canDirectEnter = { directEntryAllowedAt(it.currentPosition) },
+                canDirectEnter = {
+                    directEntryAllowed(it.currentPosition, it.isPlaying, it.playWhenReady, fakeExoState.heardPastGrace)
+                },
                 verdictFor = { target, allowAudible ->
                     val cur = fakeExoState.items.getOrNull(fakeExoState.index)
                     engineEntryVerdict(EngineEntryState(
@@ -1834,8 +1880,10 @@ class EngineEntryCoordinatorTest {
                         breakerOpen = false, bitPerfectOff = true, engineActive = activeEngine != null,
                         targetMediaId = target, currentMediaId = cur?.mediaId, controllerReady = true,
                         legacyPhase = legacyPhase, versionSwapActive = versionSwap, speakersActive = false,
-                        itemAudibleMs = if (!allowAudible && !directEntryAllowedAt(fakeExoState.posMs))
-                            fakeExoState.posMs else null,
+                        itemAudibleMs = if (!allowAudible && !directEntryAllowed(
+                                fakeExoState.posMs, fakeExoState.playing, fakeExoState.playWhenReady,
+                                fakeExoState.heardPastGrace,
+                            )) fakeExoState.posMs else null,
                         needsExoSource = cur?.mediaId in needsSourceIds,
                     ))
                 },
@@ -1843,6 +1891,7 @@ class EngineEntryCoordinatorTest {
                 streamAllowed = { true },
                 canMidSongRendition = { true },
                 directEnter = { p ->
+                    directCalls++
                     val queue = (0 until p.mediaItemCount).map(p::getMediaItemAt)
                     val idx = p.currentMediaItemIndex
                     val pos = p.currentPosition
@@ -2042,7 +2091,13 @@ class EngineEntryCoordinatorTest {
         var prevNextCalls = 0
         var seekEpoch = 0L
 
-        fun advanceFrames(frames: Long) { posFrames += frames }
+        /** True once this load has actually been heard past the direct-entry grace. */
+        var heardPastGrace = false
+
+        fun advanceFrames(frames: Long) {
+            posFrames += frames
+            if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) heardPastGrace = true
+        }
         val volumeLog = CopyOnWriteArrayList<Float>()
         var onVolumeChanged: ((Float) -> Unit)? = null
         private val listeners = CopyOnWriteArrayList<Player.Listener>()
@@ -2058,6 +2113,7 @@ class EngineEntryCoordinatorTest {
             posMs = startPos
             playing = true
             playWhenReady = true
+            heardPastGrace = false
         }
 
         fun addTail(item: MediaItem) {

@@ -331,8 +331,10 @@ internal class EngineEntryCoordinator(
     private val scope: CoroutineScope,
     private val exoProvider: () -> ExoPlayer?,
     private val canConsiderEntry: () -> Boolean,
-    /** Shared heard-song gate for the direct branch; defaults to the one production rule. */
-    private val canDirectEnter: (ExoPlayer) -> Boolean = { directEntryAllowedAt(it.currentPosition) },
+    /** Shared heard-song gate for the direct branch; defaults to the one production rule (heard state unknown = never sounded). */
+    private val canDirectEnter: (ExoPlayer) -> Boolean = {
+        directEntryAllowed(it.currentPosition, it.isPlaying, it.playWhenReady, heardPastGrace = false)
+    },
     private val verdictFor: (targetMediaId: String, allowAudible: Boolean) -> EngineEntryVerdict,
     private val preflight: suspend (MediaItem, Boolean) -> String?,
     private val streamAllowed: (MediaItem) -> Boolean,

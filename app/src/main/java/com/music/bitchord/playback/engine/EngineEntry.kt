@@ -45,6 +45,24 @@ internal const val ENGINE_ENTRY_DIRECT_GRACE_MS = 250L
 
 internal fun directEntryAllowedAt(positionMs: Long): Boolean = positionMs < ENGINE_ENTRY_DIRECT_GRACE_MS
 
+/**
+ * The one direct-entry rule, used by the production verdict, the coordinator gate and the tests:
+ * - before the grace: direct entry is allowed unless Exo is sounding a song it already heard
+ *   past the grace in this load (a previous/restart seek back to the start must use the
+ *   prepared switch, not a cold start);
+ * - past the grace: direct entry only for a song Exo has not sounded since it was loaded and
+ *   that is paused (restored/loaded paused, then entered before first sound) — really-heard
+ *   songs stand down and retry via the mid-song switch when playing resumes.
+ */
+internal fun directEntryAllowed(
+    positionMs: Long,
+    isPlaying: Boolean,
+    playWhenReady: Boolean,
+    heardPastGrace: Boolean,
+): Boolean =
+    if (positionMs < ENGINE_ENTRY_DIRECT_GRACE_MS) !(isPlaying && heardPastGrace)
+    else !heardPastGrace && !isPlaying && !playWhenReady
+
 /** [reason] is null when entry is allowed. A [transient] refusal can clear within the same item (an
  * open source upgrade, a legacy phase winding down, a version swap finishing); the entry coordinator
  * re-asks when an event clears it. Non-transient refusals are not retried for this item. */
