@@ -4,6 +4,7 @@ import com.music.bitchord.djmix.core.contracts.PayoffKind
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -76,6 +77,57 @@ class CraftFeatureExtractorTest {
         assertTrue(frames.ssq.contentEquals(stored.ssq))
         assertTrue(frames.flux.contentEquals(stored.flux))
         assertEquals(computed, assertNotNull(extract(pcm, frames = stored)))
+    }
+
+    /** Third-difference groove envelope, replicated bit-for-bit from the extractor. */
+    private fun grooveEnvOf(pcm: FloatArray): FloatArray {
+        val block = CraftFeatureExtractor.grooveBlockSize(rate)
+        val count = pcm.size / block
+        val env = FloatArray(count)
+        var x1 = 0f; var x2 = 0f; var x3 = 0f
+        for (b in 0 until count) {
+            var acc = 0f
+            for (i in b * block until (b + 1) * block) {
+                val x = pcm[i]
+                val y = x - 3f * x1 + 3f * x2 - x3
+                acc += y * y
+                x3 = x2; x2 = x1; x1 = x
+            }
+            env[b] = sqrt(acc / block)
+        }
+        return env
+    }
+
+    @Test
+    fun storedRefreshEqualsFreshExtraction() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = if (bar >= 16) .6 else .1, hats = .2) }
+        val pcm = render(song)
+        val beatsMs = (0 until pcm.size / (rate / 2)).map { it * 500L }
+        val downs = (0 until pcm.size / barSamples).map { it * 2000L }
+        val computed = CraftFeatureExtractor.computeBandFrames(pcm, rate)
+        val frames = CraftFeatureExtractor.BandFrames(
+            computed.size, computed.ms, computed.ssq, computed.flux, grooveEnv = grooveEnvOf(pcm),
+        )
+        val chroma = PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs).map { it.toList() }
+        val fresh = assertNotNull(extract(pcm))
+        val stored = assertNotNull(
+            CraftFeatureExtractor.extractStored(
+                pcm.size * 1000L / rate, rate, beatsMs, downs, 4, chroma, FloatArray(0), emptyList(), frames,
+            )
+        )
+        assertEquals(fresh, stored)
+        // Missing stored inputs refuse (caller falls back to full re-analysis).
+        assertNull(
+            CraftFeatureExtractor.extractStored(
+                pcm.size * 1000L / rate, rate, beatsMs, downs, 4, chroma, FloatArray(0), emptyList(),
+                CraftFeatureExtractor.BandFrames(computed.size, computed.ms, computed.ssq, computed.flux),
+            )
+        )
+        assertNull(
+            CraftFeatureExtractor.extractStored(
+                pcm.size * 1000L / rate, rate, beatsMs, downs, 4, emptyList(), FloatArray(0), emptyList(), frames,
+            )
+        )
     }
 
     @Test
