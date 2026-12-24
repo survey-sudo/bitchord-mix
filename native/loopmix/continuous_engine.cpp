@@ -392,6 +392,10 @@ void ContinuousEngine::stopPreRenderWorker() {
   if (preWorker_.joinable()) preWorker_.join();
 }
 
+void ContinuousEngine::setCallbackPrepared(bool enabled) {
+  callbackSafe_.store(enabled, std::memory_order_release);
+}
+
 void ContinuousEngine::setPreRenderEnabled(bool enabled) {
   if (preRenderEnabled_.load(std::memory_order_acquire) == enabled) return;
   if (enabled) {
@@ -481,6 +485,21 @@ void ContinuousEngine::detachPreRender(PreparedScript* script) {
   preCv_.wait(lock, [this, script] { return preActive_ != script; });
 }
 
+bool ContinuousEngine::waitForCallbackPrebuffer(PreparedScript* raw) {
+  std::unique_lock<std::mutex> lock(preMutex_);
+  preCv_.wait(lock, [this, raw] {
+    if (preStop_.load(std::memory_order_acquire) || raw->preCancelled.load(std::memory_order_acquire)) return true;
+    if (preActive_ == raw) return false;
+    for (const auto* queued : preQueue_) if (queued == raw) return false;
+    return raw->preProducedLocal.load(std::memory_order_acquire) >=
+           raw->preLimitLocal.load(std::memory_order_relaxed);
+  });
+  return !preStop_.load(std::memory_order_acquire) &&
+         !raw->preCancelled.load(std::memory_order_acquire) &&
+         raw->preProducedLocal.load(std::memory_order_acquire) >=
+             raw->preLimitLocal.load(std::memory_order_relaxed);
+}
+
 void ContinuousEngine::resetPreRender(PreparedScript& script) {
   script.preNextLocal = script.primedHeadFrames;
   script.preProducedLocal.store(script.primedHeadFrames, std::memory_order_release);
@@ -503,11 +522,14 @@ bool ContinuousEngine::producePreRenderBlock(PreparedScript& script) {
   if (script.preNextLocal >= script.preLimitLocal.load(std::memory_order_relaxed)) return false;
   const int64_t published = script.prePublishedBlocks.load(std::memory_order_relaxed);
   const int64_t consumed = script.preConsumedBlocks.load(std::memory_order_acquire);
-  if (published - consumed >= PreparedScript::kPreRenderBlocks) return false;  // ring full
+  if (!script.prebufferWholeScript &&
+      published - consumed >= PreparedScript::kPreRenderBlocks) return false;  // ring full
   if (!script.renderer) return false;
   fillPrimedMeta(script);
   const int64_t local = script.preNextLocal;
-  auto& slot = script.preBlocks[static_cast<size_t>(published % PreparedScript::kPreRenderBlocks)];
+  auto& slot = script.prebufferWholeScript
+      ? script.callbackBlocks[static_cast<size_t>(published)]
+      : script.preBlocks[static_cast<size_t>(published % PreparedScript::kPreRenderBlocks)];
   // Identical call sequence to the synchronous path: sequential 256-frame
   // renders starting at primedHeadFrames (see renderFromPreparedScript).
   script.renderer->render(local, slot.pcm.data(), PreparedScript::kRenderChunkFrames);
@@ -545,7 +567,13 @@ void ContinuousEngine::consumePreRendered(PreparedScript& script, int64_t localF
   int64_t cur = localFrame;
   while (done < count) {
     if (cur < script.primedHeadFrames) {
-      if (!script.prePrimedMetaDone.load(std::memory_order_acquire)) producePreRenderBlock(script);
+      if (!script.prePrimedMetaDone.load(std::memory_order_acquire)) {
+        if (script.prebufferWholeScript) {
+          callbackViolations_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          producePreRenderBlock(script);
+        }
+      }
       const int take = static_cast<int>(std::min<int64_t>(count - done, script.primedHeadFrames - cur));
       std::memcpy(dst + static_cast<size_t>(done) * 2,
                   script.primedHead.data() + static_cast<size_t>(cur) * 2,
@@ -568,6 +596,20 @@ void ContinuousEngine::consumePreRendered(PreparedScript& script, int64_t localF
     const int64_t blockIdx = (cur - script.primedHeadFrames) / PreparedScript::kRenderChunkFrames;
     const int64_t within = (cur - script.primedHeadFrames) % PreparedScript::kRenderChunkFrames;
     int64_t published = script.prePublishedBlocks.load(std::memory_order_acquire);
+    if (published <= blockIdx && script.prebufferWholeScript) {
+      // A prepared transition is complete before it can be armed. Missing data is a
+      // contract failure, not permission to lock, render or spin on the callback.
+      if (callbackSafe_.load(std::memory_order_relaxed)) {
+        callbackViolations_.fetch_add(1, std::memory_order_relaxed);
+      }
+      preUnderruns_.fetch_add(1, std::memory_order_relaxed);
+      std::memset(dst + static_cast<size_t>(done) * 2, 0,
+                  static_cast<size_t>(count - done) * 2 * sizeof(float));
+      if (sourceFrames) std::fill_n(sourceFrames + done, count - done, int64_t(0));
+      if (incomingFrames) std::fill_n(incomingFrames + done, count - done, int64_t(-1));
+      script.preReadLocal = cur + (count - done);
+      return;
+    }
     if (published <= blockIdx) {
       preWaits_.fetch_add(1, std::memory_order_relaxed);
       int guard = 0;
@@ -610,8 +652,9 @@ void ContinuousEngine::consumePreRendered(PreparedScript& script, int64_t localF
         }
       }
     }
-    const auto& slot =
-        script.preBlocks[static_cast<size_t>(blockIdx % PreparedScript::kPreRenderBlocks)];
+    const auto& slot = script.prebufferWholeScript
+        ? script.callbackBlocks[static_cast<size_t>(blockIdx)]
+        : script.preBlocks[static_cast<size_t>(blockIdx % PreparedScript::kPreRenderBlocks)];
     const int take = static_cast<int>(
         std::min<int64_t>(count - done, PreparedScript::kRenderChunkFrames - within));
     std::memcpy(dst + static_cast<size_t>(done) * 2,
@@ -807,6 +850,7 @@ bool ContinuousEngine::consumeSoloFrame(int slot, const TapeSource* tape, int64_
     // The ring is only usable while the producer's epoch names this tape;
     // blocks carry no tape id, so a stale-tape epoch must never be read.
     if (tapePub != tape) {
+      if (callbackSafe_.load(std::memory_order_relaxed)) callbackMappedReads_.fetch_add(1, std::memory_order_relaxed);
       soloFallbacks_.fetch_add(1, std::memory_order_relaxed);
       return tape->readFrame(frame, outL, outR, starved);
     }
@@ -842,6 +886,7 @@ bool ContinuousEngine::consumeSoloFrame(int slot, const TapeSource* tape, int64_
       return true;
     }
   }
+  if (callbackSafe_.load(std::memory_order_relaxed)) callbackMappedReads_.fetch_add(1, std::memory_order_relaxed);
   soloFallbacks_.fetch_add(1, std::memory_order_relaxed);
   return tape->readFrame(frame, outL, outR, starved);
 }
@@ -914,17 +959,37 @@ bool ContinuousEngine::armScript(std::shared_ptr<PreparedScript> script) {
   script->nextRenderFrame = script->primedHeadFrames;
   script->chunkReadPos = 0;
   script->chunkValidFrames = 0;
+  std::shared_ptr<TapeSource> primeInTape = script->inTape;
+  const bool callbackPrepared = callbackSafe_.load(std::memory_order_acquire);
+  if (callbackPrepared) {
+    if (!preRenderEnabled_.load(std::memory_order_acquire) || preStop_.load(std::memory_order_acquire) ||
+        script->primedHeadFrames > script->handoverMixFrame + joinFadeFrames_) return false;
+    const int64_t limit = script->handoverMixFrame + joinFadeFrames_ + PreparedScript::kRenderChunkFrames;
+    script->prebufferWholeScript = true;
+    script->callbackBlocks.resize(static_cast<size_t>((limit + PreparedScript::kRenderChunkFrames - 1) /
+                                                     PreparedScript::kRenderChunkFrames) + 1);
+    callbackCachedBytes_.store(script->callbackBlocks.size() * sizeof(PreparedScript::PreRenderBlock),
+                               std::memory_order_release);
+  }
   // Arm-time reset before the worker can see the script: the worker then
   // pre-renders local blocks ahead of originEngineFrame from this moment,
   // so the first running block is already buffered when the origin arrives.
   resetPreRender(*script);
   PreparedScript* rawScript = script.get();
-  std::shared_ptr<TapeSource> primeInTape = script->inTape;
+  if (callbackPrepared) {
+    // Prototype admission: finish every transition block off the render thread before publishing ARM.
+    attachPreRender(rawScript);
+    if (!waitForCallbackPrebuffer(rawScript)) {
+      rawScript->preCancelled.store(true, std::memory_order_release);
+      detachPreRender(rawScript);
+      return false;
+    }
+  }
   const int64_t handoverInFrame = std::max<int64_t>(0, script->handoverInSourceFrame);
   auto* resource = retain({}, std::move(script));
   if (!resource) return false;
   if (commands_.push({Command::ARM, resource})) {
-    attachPreRender(rawScript);
+    if (!callbackPrepared) attachPreRender(rawScript);
     if (primeInTape) {
       prefetchWindow(primeInTape.get(), handoverInFrame,
                      handoverInFrame + int64_t(sampleRate_) * 48);
@@ -1702,9 +1767,14 @@ bool ContinuousEngine::renderBlock(float* outInterleaved, int frames, float* pre
         if (preEnabled) {
           int64_t endFrame = done->preTerminalOutEnd.load(std::memory_order_acquire);
           if (endFrame < 0) {
-            std::lock_guard<std::mutex> lock(done->preRenderMutex);
-            fillPrimedMeta(*done);
-            endFrame = done->preTerminalOutEnd.load(std::memory_order_acquire);
+            if (callbackSafe_.load(std::memory_order_relaxed)) {
+              callbackViolations_.fetch_add(1, std::memory_order_relaxed);
+              endFrame = 0;
+            } else {
+              std::lock_guard<std::mutex> lock(done->preRenderMutex);
+              fillPrimedMeta(*done);
+              endFrame = done->preTerminalOutEnd.load(std::memory_order_acquire);
+            }
           }
           term.outConsumedEndFrame = endFrame;
         } else {

@@ -233,6 +233,22 @@ JNIEXPORT jlong JNICALL ENGINE(releaseIdleTapes)(JNIEnv*, jobject, jlong h, jboo
 JNIEXPORT jboolean JNICALL ENGINE(tapeEvictUnmapped)(JNIEnv* env, jobject, jstring path) {
   return TapeSource::evictUnmappedFile(text(env, path));
 }
+// Host prototype admission, default off: call on the control worker before arming scripts.
+JNIEXPORT void JNICALL ENGINE(setCallbackPrepared)(JNIEnv*, jobject, jlong h, jboolean enabled) {
+  if (h != 0) stream(h).engine.setCallbackPrepared(enabled == JNI_TRUE);
+}
+// Control/QA thread only: enabled, contract violations, solo direct reads, last cache bytes.
+JNIEXPORT void JNICALL ENGINE(callbackContract)(JNIEnv* env, jobject, jlong h, jlongArray out) {
+  if (h == 0 || !out || env->GetArrayLength(out) < 4) return;
+  const auto& engine = stream(h).engine;
+  jlong data[4] = {
+      engine.callbackPrepared() ? 1 : 0,
+      jlong(engine.callbackContractViolations()),
+      jlong(engine.callbackMappedReads()),
+      jlong(engine.callbackCachedBytes()),
+  };
+  env->SetLongArrayRegion(out, 0, 4, data);
+}
 // QA/G4 diagnostics: render-callback duration histogram (p50/p95/p99/max us, count), event-queue
 // lostEvents, ERB unmasker timing (last/max/total us, calls), and (when out.length >= 14)
 // solo pre-reader / script pre-render counters (soloRingHits, soloDirectFallbacks,

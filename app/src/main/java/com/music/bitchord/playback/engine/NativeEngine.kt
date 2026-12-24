@@ -51,6 +51,10 @@ internal object NativeEngine {
     external fun tapeEvictUnmapped(path: String): Boolean
     /** Tightest render-ahead in ms since the last call (-1 if none); resets on read. */
     external fun lead(handle: Long): Int
+    /** Host prototype only, default off; the control worker opts in before arming any script. */
+    external fun setCallbackPrepared(handle: Long, enabled: Boolean)
+    /** Control/QA only: enabled, contract violations, solo direct reads, last cache bytes. */
+    external fun callbackContract(handle: Long, out: LongArray)
     /**
      * QA/G4 diagnostics on the control/QA thread. [out] length 10 preserves the legacy histogram,
      * lostEvents and ERB view; length >= 14 appends soloRingHits, soloDirectFallbacks,

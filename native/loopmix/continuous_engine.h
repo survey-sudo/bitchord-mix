@@ -308,6 +308,10 @@ struct PreparedScript {
   std::atomic<int64_t> preFirstInLocal{-1};
   std::atomic<int64_t> preFirstInSource{0};
   std::atomic<int64_t> preTerminalOutEnd{-1};
+  // Opt-in callback-safety prototype: whole transition is written once into this RAM cache
+  // before it can be armed; the render thread never produces, locks or waits for it.
+  bool prebufferWholeScript = false;
+  std::vector<PreRenderBlock> callbackBlocks;
 };
 
 /** The script's moments, read off its own fader and band lanes. */
@@ -408,6 +412,14 @@ class ContinuousEngine {
    */
   void setPreRenderEnabled(bool enabled);
   bool preRenderEnabled() const { return preRenderEnabled_.load(std::memory_order_acquire); }
+  // Host prototype only, default off. Admission must happen before scripts are armed.
+  void setCallbackPrepared(bool enabled);
+  bool callbackPrepared() const { return callbackSafe_.load(std::memory_order_acquire); }
+  uint64_t callbackContractViolations() const { return callbackViolations_.load(std::memory_order_relaxed); }
+  uint64_t callbackMappedReads() const { return callbackMappedReads_.load(std::memory_order_relaxed); }
+  size_t callbackCachedBytes() const {
+    return callbackCachedBytes_.load(std::memory_order_acquire);
+  }
   /** Blocks the audio thread had to render itself because the ring was empty. */
   uint64_t preRenderFallbackBlocks() const { return preFallback_.load(std::memory_order_relaxed); }
   /** Consume calls that found their block unpublished and had to wait/help. */
@@ -501,6 +513,7 @@ class ContinuousEngine {
   /** Cancel [script]'s production and wait until the worker no longer touches it. */
   void detachPreRender(PreparedScript* script);
   void resetPreRender(PreparedScript& script);
+  bool waitForCallbackPrebuffer(PreparedScript* script);
   /** Render one 256-frame block into the ring. False when done/cancelled/full. */
   bool producePreRenderBlock(PreparedScript& script);
   /** Audio-thread consume: copy [count] frames at [localFrame] from the ring. */
@@ -671,6 +684,9 @@ class ContinuousEngine {
   // worker's ring-full poll. The thread itself is joined in ~ContinuousEngine
   // before any member (scripts included) is destroyed.
   std::atomic<bool> preRenderEnabled_{true};
+  std::atomic<bool> callbackSafe_{false};
+  std::atomic<uint64_t> callbackViolations_{0}, callbackMappedReads_{0};
+  std::atomic<size_t> callbackCachedBytes_{0};
   std::atomic<bool> preStop_{false};
   std::thread preWorker_;
   std::mutex preMutex_;

@@ -81,6 +81,8 @@ struct Listener {
   unsigned seed;
   std::string trace;
   int failures = 0;
+  bool callbackPrepared = false;
+  uint64_t contractViolations = 0, directSoloReads = 0;
 
   int made = 0;
   uint64_t tokens = 0;  // one per deck load, as the player draws them
@@ -247,6 +249,7 @@ struct Listener {
   }
 
   void run(int ops) {
+    if (callbackPrepared) ring.engine.setCallbackPrepared(true);
     current = makeSong(made++, rng);
     current.token = ++tokens;
     ring.requestMove(current.tape, 0, false, 1.f, current.token);
@@ -595,6 +598,7 @@ void unheardStartIsSmooth() {
 int main(int argc, char** argv) {
   const int seeds = argc > 1 ? std::atoi(argv[1]) : 200;
   const unsigned first = argc > 2 ? unsigned(std::atoi(argv[2])) : 1;
+  const bool strict = std::getenv("BITCHORD_CALLBACK_PREPARED") != nullptr;
   duplicateDecksAreTokenIdentified();
   seekWithdrawsALateMix();
   takeoverFollowsFiltersAndStems();
@@ -602,13 +606,23 @@ int main(int argc, char** argv) {
   unheardStartIsSmooth();
   int failed = directedFailures;
   long mixes = 0, fades = 0, gaps = 0, checked = 0, late = 0;
+  uint64_t contractViolations = 0, directSoloReads = 0;
   for (unsigned s = first; s < first + unsigned(seeds); ++s) {
     auto listener = std::make_unique<Listener>(s);
+    listener->callbackPrepared = strict;
     listener->run(60);
+    listener->contractViolations = listener->ring.engine.callbackContractViolations();
+    listener->directSoloReads = listener->ring.engine.callbackMappedReads();
+    contractViolations += listener->contractViolations;
+    directSoloReads += listener->directSoloReads;
+    if (strict && listener->contractViolations > 0) listener->fail("callback contract violation");
     failed += listener->failures > 0;
     mixes += listener->mixes; fades += listener->fades; gaps += listener->gaps; checked += listener->checked; late += listener->late;
   }
   std::printf("seeds=%d failed=%d mixes=%ld fades=%ld joins=%ld positions=%ld late_edits=%ld\n", seeds, failed, mixes, fades, gaps, checked, late);
+  if (strict)
+    std::printf("callback_prepared=1 contract_violations=%llu solo_direct_reads=%llu\n",
+                (unsigned long long)contractViolations, (unsigned long long)directSoloReads);
   // A run in which nothing ever mixed proves nothing.
   return failed == 0 && mixes > 0 && fades > 0 && gaps > 0 && checked > 0 && late > 0 ? 0 : 1;
 }
