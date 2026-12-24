@@ -4,6 +4,7 @@ import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.EnvelopeLane
 import com.music.bitchord.djmix.core.contracts.GateFxParams
 import com.music.bitchord.djmix.core.contracts.ScriptFxParams
+import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.CraftBlend
 import com.music.bitchord.djmix.core.contracts.CraftFeaturesV1
 import com.music.bitchord.djmix.core.contracts.CraftMove
@@ -450,48 +451,56 @@ class ForbiddenFxGuardTest {
             "no drop move fires without a real B drop: ${candidates.map { it.choreography?.technique }}")
     }
 
+    /** Craft bars of 2 s with a shaped sub curve: [dip] quiet bars before each payoff, loud after. */
+    private fun ddCraft(bars: Int, vararg specs: Triple<Int, PayoffKind, Int>): CraftFeaturesV1 {
+        val sub = MutableList(bars) { -20f }
+        for ((bar, _, dip) in specs) {
+            for (i in (bar - dip) until bar) if (i in sub.indices) sub[i] = -35f
+            for (i in bar until minOf(bar + 4, bars)) sub[i] = -10f
+        }
+        return craft(bars = bars, payoffs = specs.map { (bar, kind, _) ->
+            PayoffBar(bar = bar, timeMs = bar * 2_000L, kind = kind, score = .8f, subRiseDb = 0f, buildTension = .8f)
+        }).copy(subDb = sub)
+    }
+
     @Test fun trueDoubleDropNeedsVerifiedDropsOnBothSides() {
-        // The owner's reference incoming drop: score .56 (below the single-drop floor)
-        // but a stored DROP with a 21 dB sub rise after a build. It must verify here.
-        val ownerLike = track("b", bpm = 122.0, durationMs = 200_000L, craft = craft(bars = 100, payoffs = listOf(
-            PayoffBar(bar = 20, timeMs = 42_000, kind = PayoffKind.DROP, score = .56f, subRiseDb = 21f, buildTension = .54f),
-            PayoffBar(bar = 30, timeMs = 62_000, kind = PayoffKind.CHORUS_PAYOFF, score = .95f, subRiseDb = 21f, buildTension = .9f),
-            PayoffBar(bar = 40, timeMs = 82_000, kind = PayoffKind.DROP, score = .9f, subRiseDb = 4f, buildTension = .9f),
-            PayoffBar(bar = 50, timeMs = 102_000, kind = PayoffKind.DROP, score = .9f, subRiseDb = 21f, buildTension = 0f),
-        )))
-        val verified = ForbiddenFxGuard.verifiedDoubleDrops(ownerLike, outgoingSide = false)
-        assertEquals(listOf(42_000L), verified.map { it.timeMs })
+        // Reach rule: recomputed sub rise >= 5.6 dB (a one-bar dip counts), DROP or
+        // CHORUS_PAYOFF, no score/tension floor. Bars are 2 s; B depth limit is 90 s.
+        val ownerLike = track("b", bpm = 122.0, durationMs = 200_000L, craft = ddCraft(100,
+            Triple(21, PayoffKind.DROP, 4),          // 42 s: verified (owner-reference shape, score irrelevant)
+            Triple(31, PayoffKind.CHORUS_PAYOFF, 1), // 62 s: verified (one-bar breakdown counts)
+            Triple(41, PayoffKind.DROP, 4),          // 82 s: verified
+            Triple(51, PayoffKind.DROP, 4),          // 102 s: excluded by B depth (>45%)
+            Triple(16, PayoffKind.DROP, 0),          // 32 s: excluded, no bass breakdown
+        ))
+        assertEquals(listOf(42_000L, 62_000L, 82_000L),
+            ForbiddenFxGuard.verifiedDoubleDrops(ownerLike, outgoingSide = false).map { it.timeMs })
         assertTrue(ForbiddenFxGuard.hasVerifiedDoubleDrop(ownerLike, 42_050L, outgoingSide = false))
-        assertFalse(ForbiddenFxGuard.hasVerifiedDoubleDrop(ownerLike, 62_000L, outgoingSide = false))
-        assertFalse(ForbiddenFxGuard.hasVerifiedDoubleDrop(ownerLike, 82_000L, outgoingSide = false))
+        assertFalse(ForbiddenFxGuard.hasVerifiedDoubleDrop(ownerLike, 32_000L, outgoingSide = false))
         assertFalse(ForbiddenFxGuard.hasVerifiedDoubleDrop(ownerLike, 102_000L, outgoingSide = false))
         // Deep incoming drops and short outgoing runways do not verify.
-        val deep = track("b", bpm = 120.0, durationMs = 100_000L, craft = craft(bars = 50, payoffs = listOf(
-            PayoffBar(bar = 35, timeMs = 70_000, kind = PayoffKind.DROP, score = .9f, subRiseDb = 21f, buildTension = .9f),
-        )))
+        val deep = track("b", bpm = 120.0, durationMs = 100_000L, craft = ddCraft(50, Triple(35, PayoffKind.DROP, 4)))
         assertTrue(ForbiddenFxGuard.verifiedDoubleDrops(deep, outgoingSide = false).isEmpty())
         assertTrue(ForbiddenFxGuard.verifiedDoubleDrops(deep, outgoingSide = true).isNotEmpty())
 
-        val outTrack = track("a", bpm = 129.0, durationMs = 200_000L, craft = craft(bars = 100, payoffs = listOf(
-            PayoffBar(bar = 70, timeMs = 143_000, kind = PayoffKind.DROP, score = .73f, subRiseDb = 34f, buildTension = .94f),
-        )))
+        val outTrack = track("a", bpm = 129.0, durationMs = 200_000L, craft = ddCraft(100, Triple(70, PayoffKind.DROP, 4)))
         assertTrue(ForbiddenFxGuard.doubleDropPairVerified(outTrack, ownerLike))
-        // Tempo gap beyond about 6% or a confident key clash ends the pair.
+        // Tempo gap beyond about 6% ends the pair.
         assertFalse(ForbiddenFxGuard.doubleDropPairVerified(outTrack, ownerLike.copy(bpm = 140.0)))
-        assertFalse(ForbiddenFxGuard.doubleDropPairVerified(outTrack, ownerLike.copy(keyCamelot = "2A")))
-        // Below the key-evidence floor the (unknown) keys do not block.
-        assertTrue(ForbiddenFxGuard.doubleDropPairVerified(outTrack,
+        // Keys are judged by name (stored confidences are ~0 everywhere): a clash refuses
+        // even at zero confidence; the diagonal neighbour at zero confidence still fits
+        // (s07>s02 shape: A minor -> G major).
+        assertFalse(ForbiddenFxGuard.doubleDropPairVerified(outTrack,
             ownerLike.copy(keyCamelot = "2A", keyConfidence = .1f)))
+        assertTrue(ForbiddenFxGuard.doubleDropPairVerified(
+            outTrack.copy(keyCamelot = "A minor", keyConfidence = 0f),
+            ownerLike.copy(keyCamelot = "G major", keyConfidence = 0f)))
         assertFalse(ForbiddenFxGuard.doubleDropPairVerified(ownerLike.copy(craft = craft(bars = 100)), ownerLike))
     }
 
     @Test fun doubleDropGuardRefusesUnstampedAndUnverifiedPlans() {
-        val outTrack = track("a", bpm = 120.0, durationMs = 200_000L, craft = craft(bars = 100, payoffs = listOf(
-            PayoffBar(bar = 70, timeMs = 140_000, kind = PayoffKind.DROP, score = .8f, subRiseDb = 20f, buildTension = .8f),
-        )))
-        val inTrack = track("b", bpm = 120.0, durationMs = 200_000L, craft = craft(bars = 100, payoffs = listOf(
-            PayoffBar(bar = 20, timeMs = 40_000, kind = PayoffKind.DROP, score = .56f, subRiseDb = 21f, buildTension = .54f),
-        )))
+        val outTrack = track("a", bpm = 120.0, durationMs = 200_000L, craft = ddCraft(100, Triple(70, PayoffKind.DROP, 4)))
+        val inTrack = track("b", bpm = 120.0, durationMs = 200_000L, craft = ddCraft(100, Triple(20, PayoffKind.DROP, 4)))
         val request = PlannerRequest(1, outTrack, inTrack, djLevel = DjLevel.FESTIVAL,
             positionMs = 0, preferNoStemVariant = true)
         val base = plan(DjTechnique.DOUBLE_DROP, level = DjLevel.FESTIVAL, recipeParams = mapOf(

@@ -192,7 +192,13 @@ class MoveExecutionSafetyTest {
             val craft = com.music.bitchord.djmix.core.contracts.CraftFeaturesV1(
                 barStartMs = downbeats, endMs = durationMs,
                 phraseOffset = 0, phraseOffset8 = 0, phraseConfidence = 1f,
-                subDb = List(downbeats.size) { -20f }, lowMidDb = List(downbeats.size) { -20f },
+                subDb = List(downbeats.size) { bar ->
+                    when {
+                        bar in (arrivalBarIndex - 4) until arrivalBarIndex -> -35f
+                        bar in arrivalBarIndex until arrivalBarIndex + 4 -> -10f
+                        else -> -20f
+                    }
+                }, lowMidDb = List(downbeats.size) { -20f },
                 midDb = List(downbeats.size) { -20f }, highDb = List(downbeats.size) { -24f },
                 rmsDb = List(downbeats.size) { -14f }, onsetRate = List(downbeats.size) { 4f },
                 vocal = List(downbeats.size) { 0f }, payoff = List(downbeats.size) { 0f },

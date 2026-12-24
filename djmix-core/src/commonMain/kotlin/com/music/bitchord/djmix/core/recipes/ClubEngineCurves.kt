@@ -91,6 +91,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     private val doubleDrop = technique == DjTechnique.DOUBLE_DROP
     /** Planner-stamped true double drop: verified stored drops on both decks (see ForbiddenFxGuard). */
     private val trueDD = doubleDrop && plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
+
+    // Clashing-keys variant (separate later commit, NOT stamped by any planner yet): when
+    // ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM is stamped, the trueDD branches below diverge —
+    // IN filter/fader pre-roll becomes hats-only (pass >~4.2 kHz, bass and mids shut) and the
+    // OUT filter after the strike keeps only the top end (>~1.7 kHz rising to ~5 kHz at bar 12).
+    // Reference: double-drop/build_general.py CL branch. Branch points: filterLane (!out and
+    // out doubleDrop arms), fader trueDD arm, rackLanes trueDD arm.
     /** Planner found B singing through a loop roll: keep B closed until the slam (ClubEnginePlanner). */
     val rollIncomingClosed = technique == DjTechnique.LOOP_ROLL_DROP_SLAM &&
         plan.recipeParams["rollIncomingClosed"] == 1.0

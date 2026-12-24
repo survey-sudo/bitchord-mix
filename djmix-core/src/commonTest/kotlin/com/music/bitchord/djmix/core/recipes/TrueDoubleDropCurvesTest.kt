@@ -31,6 +31,18 @@ class TrueDoubleDropCurvesTest {
 
     private fun at(lane: EnvelopeLane, t: Double): Float = ChoreoGuard.evaluateLaneAt(lane, t)
 
+    private fun rackAt(lane: Vc109AutomationLane, t: Double): Float {
+        if (t <= lane.timesSec.first()) return lane.values.first()
+        for (index in 1 until lane.timesSec.size) {
+            if (t <= lane.timesSec[index]) {
+                val u = ((t - lane.timesSec[index - 1]) /
+                    (lane.timesSec[index] - lane.timesSec[index - 1]).coerceAtLeast(1e-9)).toFloat()
+                return lane.values[index - 1] + (lane.values[index] - lane.values[index - 1]) * u
+            }
+        }
+        return lane.values.last()
+    }
+
     @Test fun scheduledGateChopsTwoBarsBeforeTheStrike() {
         val curves = curves(stamped = true)
         val gate = curves.creativeFxLanes().single { it.kind == EnvelopeKind.GATE_DEPTH && it.deck == DeckTarget.OUT }
@@ -84,13 +96,13 @@ class TrueDoubleDropCurvesTest {
         // Bass only from B at the drop.
         val outLow = curves.rackLanes(DeckTarget.OUT).single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
         val inLow = curves.rackLanes(DeckTarget.IN).single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
-        assertEquals(1f, at(outLow, curves.strike - curves.beat), 1e-4f)
-        assertEquals(0f, at(inLow, curves.strike - curves.beat), 1e-4f)
-        assertEquals(0f, at(outLow, curves.strike + curves.beat), 1e-4f)
-        assertEquals(1f, at(inLow, curves.strike + curves.beat), 1e-4f)
+        assertEquals(1f, rackAt(outLow, curves.strike - curves.beat), 1e-4f)
+        assertEquals(0f, rackAt(inLow, curves.strike - curves.beat), 1e-4f)
+        assertEquals(0f, rackAt(outLow, curves.strike + curves.beat), 1e-4f)
+        assertEquals(1f, rackAt(inLow, curves.strike + curves.beat), 1e-4f)
         // A leads the mids for 4 bars, B leads the next 4.
         fun mid(deck: DeckTarget, kind: Vc109LaneKind, t: Double): Float =
-            at(curves.rackLanes(deck).single { it.kind == kind }, t)
+            rackAt(curves.rackLanes(deck).single { it.kind == kind }, t)
         assertEquals(1f, mid(DeckTarget.OUT, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 2 * bar), 1e-3f)
         assertEquals(.45f, mid(DeckTarget.IN, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 2 * bar), 1e-3f)
         assertTrue(mid(DeckTarget.OUT, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 8 * bar) in .50f.. .60f)

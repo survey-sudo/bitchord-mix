@@ -170,7 +170,14 @@ class UnifiedMixEnergyTest {
             fun craft(arrival: Long) = com.music.bitchord.djmix.core.contracts.CraftFeaturesV1(
                 barStartMs = (0 until 110).map { it * 2_000L }, endMs = 220_000L,
                 phraseOffset = 0, phraseOffset8 = 0, phraseConfidence = 1f,
-                subDb = List(110) { -20f }, lowMidDb = List(110) { -20f }, midDb = List(110) { -20f },
+                subDb = List(110) { bar ->
+                    val at = (arrival / 2_000).toInt()
+                    when {
+                        bar in (at - 4) until at -> -35f
+                        bar in at until at + 4 -> -10f
+                        else -> -20f
+                    }
+                }, lowMidDb = List(110) { -20f }, midDb = List(110) { -20f },
                 highDb = List(110) { -24f }, rmsDb = List(110) { -14f }, onsetRate = List(110) { 4f },
                 vocal = List(110) { 0f }, payoff = List(110) { 0f }, coreRmsDb = -14f,
                 payoffs = listOf(com.music.bitchord.djmix.core.contracts.PayoffBar(

@@ -36,6 +36,8 @@ import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /**
@@ -93,8 +95,8 @@ object ForbiddenFxGuard {
     /** Planner stamp: this DOUBLE_DROP lands both already-verified stored drops (see below). */
     const val TRUE_DOUBLE_DROP_PARAM: String = "trueDoubleDrop"
 
-    /** Folded tempo gap a true double drop must beat-match inside (about 6%). */
-    const val DOUBLE_DROP_MAX_TEMPO_GAP_LOG: Double = 0.0582689081239758 // ln(1.06)
+    /** Folded tempo gap a true double drop must beat-match inside (about 6%, octave-folded). */
+    const val DOUBLE_DROP_MAX_TEMPO_GAP: Double = 0.06
 
     /** Deepest B drop (share of B's duration) a true double drop may land on. */
     const val DOUBLE_DROP_MAX_IN_DEPTH: Double = 0.45
@@ -102,8 +104,21 @@ object ForbiddenFxGuard {
     /** Bars of A that must remain after its drop for the shared-drop carry-out. */
     const val DOUBLE_DROP_MIN_OUT_BARS_AFTER: Int = 12
 
-    /** Sub-bass rise (next 4 bars vs previous 4) that proves a bass breakdown before a drop. */
+    /**
+     * Sub-bass rise that proves a bass breakdown before a drop, recomputed from the stored
+     * per-bar sub curve: mean of the 4 bars from the payoff minus the smallest mean of the
+     * last 1, 2, or 4 bars before it. A one-bar bass dip therefore counts (s07's breakdown
+     * before its drop is a single bar); the stored subRiseDb field alone misses those.
+     */
     const val DOUBLE_DROP_MIN_SUB_RISE_DB: Float = 5.6f
+
+    /**
+     * Reserved (not yet stamped by any planner): the clashing-keys shape. When the lead
+     * confirms it by ear, a stamped plan carries this at 1.0 and the true-double-drop curves
+     * branch: incoming teases hats/percussion only (high-pass about 4.2 kHz) before the drop,
+     * outgoing keeps only its top end (high-pass about 1.7 kHz rising to 5 kHz) after it.
+     */
+    const val DOUBLE_DROP_CLASH_PARAM: String = "doubleDropClashShape"
 
     /** Today's GATE_DEPTH swell peak ceiling: tension*(.35+.20*tension) at tension=1. */
     const val GATE_SWELL_MAX_PEAK: Float = 0.55f
@@ -527,12 +542,26 @@ object ForbiddenFxGuard {
 
     // ---- True double drop: both landings are stored, breakdown-backed drops -------------------
     //
-    // A verified double-drop drop is a stored craft payoff of kind DROP whose sub-bass rises at
-    // least [DOUBLE_DROP_MIN_SUB_RISE_DB] dB from the four bars before it to the four after it
-    // (the bass breakdown before the drop, CraftContracts.PayoffBar.subRiseDb) after a build
-    // (buildTension > 0). This is the hook landing's rising-build definition without its
-    // score/tension floors: the owner's reference incoming drop scores .56, below
-    // REAL_DROP_MIN_SCORE, so the score floor would exclude exactly the pair the move exists for.
+    // The lead's reach census definition (double-drop/reach.py, HOOK-GENERAL R3): a stored
+    // payoff — DROP or CHORUS_PAYOFF — whose sub-bass rises at least
+    // [DOUBLE_DROP_MIN_SUB_RISE_DB] dB from its bass breakdown (recomputed from craft.subDb:
+    // next-4-bar mean minus the smallest of the last 1/2/4-bar means, so a one-bar dip
+    // counts) to the four bars after it. No score or tension floor: the reference incoming
+    // drop scores .56, below REAL_DROP_MIN_SCORE, and s07's drop has a one-bar breakdown
+    // the stored subRiseDb field (4-bar window) understates.
+
+    /** Recomputed sub-bass rise at [payoff], or null when the stored bars cannot say. */
+    fun doubleDropSubRiseDb(track: TrackAnalysisV3, payoff: PayoffBar): Float? {
+        val sub = track.craft?.subDb ?: return null
+        val bar = payoff.bar
+        if (bar !in 1 until sub.size) return null
+        val now = sub.subList(bar, minOf(bar + 4, sub.size)).average().toFloat()
+        val before = listOf(1, 2, 4).minOf { q ->
+            val from = maxOf(0, bar - q)
+            sub.subList(from, bar).average().toFloat()
+        }
+        return now - before
+    }
 
     /** Stored drops on [track] that can anchor one side of a true double drop. */
     fun verifiedDoubleDrops(track: TrackAnalysisV3, outgoingSide: Boolean): List<PayoffBar> {
@@ -540,8 +569,7 @@ object ForbiddenFxGuard {
         if (track.bpm <= 1.0 || track.durationMs <= 0L) return emptyList()
         val barMs = 240_000.0 / track.bpm
         return craft.payoffs.filter { payoff ->
-            payoff.kind == PayoffKind.DROP &&
-                payoff.subRiseDb >= DOUBLE_DROP_MIN_SUB_RISE_DB && payoff.buildTension > 0f &&
+            (doubleDropSubRiseDb(track, payoff) ?: 0f) >= DOUBLE_DROP_MIN_SUB_RISE_DB &&
                 track.beatsMs.count { it < payoff.timeMs } >= 32 &&
                 if (outgoingSide) track.durationMs - payoff.timeMs >= DOUBLE_DROP_MIN_OUT_BARS_AFTER * barMs
                 else payoff.timeMs <= DOUBLE_DROP_MAX_IN_DEPTH * track.durationMs
@@ -553,28 +581,27 @@ object ForbiddenFxGuard {
         toleranceMs: Long = PAYOFF_TOLERANCE_MS): Boolean =
         verifiedDoubleDrops(track, outgoingSide).any { abs(it.timeMs - landingMs) <= toleranceMs }
 
-    /** Folded tempo gap between the tracks, in log ratio (0 = identical after octave fold). */
-    fun foldedTempoGapLog(outBpm: Double, inBpm: Double): Double {
+    /** Octave-folded tempo gap (0 = identical after folding by powers of two). */
+    fun foldedTempoGap(outBpm: Double, inBpm: Double): Double {
         if (!outBpm.isFinite() || !inBpm.isFinite() || minOf(outBpm, inBpm) <= 1.0) return Double.MAX_VALUE
-        return listOf(1.0, 2.0, .5).minOf { fold -> abs(ln(inBpm * fold / outBpm)) }
+        val r = ln(inBpm / outBpm) / ln(2.0)
+        return abs(2.0.pow(r - r.roundToInt()) - 1.0)
     }
 
     /**
      * Whether this pair can produce a true double drop at all: a verified drop with runway on
      * both sides, beat-matchable tempo (folded gap about 6% or less, both grids steady), and
-     * keys that do not clash where both keys are actually evidenced (at or above
-     * [CamelotKey.MIN_KEY_CONFIDENCE]; below that the keys are unknown and do not block).
+     * fitting keys by name. Stored keyConfidence is near zero everywhere, so no confidence
+     * floor is applied (it would zero the census); instead both parsed key names must sit
+     * within one step on the Camelot wheel (circular distance, relative major/minor and the
+     * diagonal neighbours included). Unparseable keys do not verify.
      */
     fun doubleDropPairVerified(out: TrackAnalysisV3, incoming: TrackAnalysisV3): Boolean {
         if (minOf(out.gridConfidence, incoming.gridConfidence) < .65f) return false
-        if (foldedTempoGapLog(out.bpm, incoming.bpm) > DOUBLE_DROP_MAX_TEMPO_GAP_LOG) return false
-        if (out.keyConfidence >= CamelotKey.MIN_KEY_CONFIDENCE &&
-            incoming.keyConfidence >= CamelotKey.MIN_KEY_CONFIDENCE
-        ) {
-            val outKey = CamelotKey.parse(out.keyCamelot) ?: return false
-            val inKey = CamelotKey.parse(incoming.keyCamelot) ?: return false
-            if (!outKey.isCompatible(inKey)) return false
-        }
+        if (foldedTempoGap(out.bpm, incoming.bpm) > DOUBLE_DROP_MAX_TEMPO_GAP) return false
+        val outKey = CamelotKey.parse(out.keyCamelot) ?: return false
+        val inKey = CamelotKey.parse(incoming.keyCamelot) ?: return false
+        if (outKey.circularDistance(inKey) > 1) return false
         return verifiedDoubleDrops(out, outgoingSide = true).isNotEmpty() &&
             verifiedDoubleDrops(incoming, outgoingSide = false).isNotEmpty()
     }

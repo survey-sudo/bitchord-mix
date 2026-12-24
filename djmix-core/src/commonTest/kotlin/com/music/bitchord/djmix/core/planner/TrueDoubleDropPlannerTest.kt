@@ -14,7 +14,7 @@ class TrueDoubleDropPlannerTest {
 
     private fun track(
         id: String, bpm: Double, payoffBar: Int, payoffKind: PayoffKind = PayoffKind.DROP,
-        key: String = "8A", keyConfidence: Float = .9f,
+        key: String = "8A", keyConfidence: Float = .9f, breakdown: Boolean = true,
     ): TrackAnalysisV3 {
         val duration = 240_000L
         val beatMs = 60_000.0 / bpm
@@ -25,7 +25,13 @@ class TrueDoubleDropPlannerTest {
         val craft = CraftFeaturesV1(
             barStartMs = downbeats, endMs = duration,
             phraseOffset = 0, phraseOffset8 = 0, phraseConfidence = 1f,
-            subDb = List(bars) { -20f }, lowMidDb = List(bars) { -20f }, midDb = List(bars) { -20f },
+            subDb = List(bars) { bar ->
+                when {
+                    breakdown && bar in (payoffBar - 4) until payoffBar -> -35f
+                    breakdown && bar in payoffBar until payoffBar + 4 -> -10f
+                    else -> -20f
+                }
+            }, lowMidDb = List(bars) { -20f }, midDb = List(bars) { -20f },
             highDb = List(bars) { -24f }, rmsDb = List(bars) { -14f }, onsetRate = List(bars) { 4f },
             vocal = List(bars) { 0f }, payoff = List(bars) { 0f }, coreRmsDb = -14f,
             payoffs = listOf(PayoffBar(
@@ -97,9 +103,12 @@ class TrueDoubleDropPlannerTest {
         assertNull(doubleDrop(wide), "tempo gap beyond 6% folds no true double drop")
         val clashing = request(incoming = track("b", 126.0, payoffBar = 20, key = "2A"))
         assertNull(doubleDrop(clashing), "confident key clash folds no true double drop")
-        val chorusOnly = request(incoming = track("b", 126.0, payoffBar = 20, payoffKind = PayoffKind.CHORUS_PAYOFF))
-        assertNull(doubleDrop(chorusOnly), "a chorus payoff is not a drop")
-        for (req in listOf(wide, clashing, chorusOnly)) {
+        val noBreakdown = request(incoming = track("b", 126.0, payoffBar = 20, breakdown = false))
+        assertNull(doubleDrop(noBreakdown), "no bass breakdown before the drop: no true double drop")
+        // A CHORUS_PAYOFF with a bass breakdown counts as a real landing (reach rule).
+        val chorus = request(incoming = track("b", 126.0, payoffBar = 20, payoffKind = PayoffKind.CHORUS_PAYOFF))
+        assertNotNull(doubleDrop(chorus), "chorus payoff with a sub-bass breakdown verifies")
+        for (req in listOf(wide, clashing, noBreakdown)) {
             assertTrue(ClubEnginePlanner.generateCandidates(req, BuiltInRecipeCatalog.entries)
                 .candidates.isNotEmpty(), "other moves still serve the pair")
         }
