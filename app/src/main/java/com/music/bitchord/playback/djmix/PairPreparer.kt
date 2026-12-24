@@ -517,6 +517,11 @@ class PairPreparer(
     private val recentRecipeIds = ArrayDeque<String>()
     private var transitionsSinceLastAbrupt: Int = 999
     private var lastRecordedDoneGen: Long = -1L
+    // The craft loop move of the armed plan, until its completion is recorded. Next-pair
+    // planning snapshots history while the armed transition is still playing (its DONE
+    // recording happens at handover/release), so without this the snapshot misses the
+    // bold move in flight and CraftPlanner.spaced cannot pace the following transition.
+    private var pendingCraftMove: Pair<Long, String>? = null
 
     @Volatile private var mixExecutor: MixExecutor? = null
     @Volatile private var inLevelProvider: (String, String) -> Float = { _, _ -> 1f }
@@ -558,6 +563,7 @@ class PairPreparer(
         val plan = pair.transitionPlanV1 ?: return
         val current = mixExecutor?.currentState() ?: return
         if (current.generation != pair.generation || current.plan?.planId != plan.planId) return
+        noteArmedCraftMove(plan)
         retainedMixOwner?.retainPreparedPairAsync(pair, retainedPlayerEpoch)
     }
 
@@ -767,7 +773,26 @@ class PairPreparer(
         }
     }
 
-    private fun recentRecipeIdsSnapshot(): List<String> = synchronized(historyLock) { recentRecipeIds.toList() }
+    internal fun recentRecipeIdsSnapshot(): List<String> = synchronized(historyLock) {
+        val done = recentRecipeIds.toList()
+        val pending = pendingCraftMove
+        if (pending != null && pending.first > lastRecordedDoneGen) done + pending.second else done
+    }
+
+    /** Remembers the armed plan's craft loop move (if any) for history snapshots until it is recorded done. */
+    internal fun noteArmedCraftMove(plan: TransitionPlanV1?) {
+        val name = craftLoopMoveName(plan)
+        synchronized(historyLock) {
+            pendingCraftMove = if (name != null && plan != null) plan.generation to name else null
+        }
+    }
+
+    private fun craftLoopMoveName(plan: TransitionPlanV1?): String? = when (plan?.choreography?.craft?.move) {
+        com.music.bitchord.djmix.core.contracts.CraftMove.PHRASE_LOOP_CARRY,
+        com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP ->
+            plan.choreography?.craft?.move?.name
+        else -> null
+    }
 
     private fun currentTransitionsSinceLastAbrupt(): Int = synchronized(historyLock) { transitionsSinceLastAbrupt }
 
@@ -1514,15 +1539,13 @@ class PairPreparer(
         recordCompletedPlan(updated.generation, updated.transitionPlanV1, updated.script?.recipeId)
     }
 
-    private fun recordCompletedPlan(generation: Long, plan: TransitionPlanV1?, fallbackRecipeId: String? = null) {
+    internal fun recordCompletedPlan(generation: Long, plan: TransitionPlanV1?, fallbackRecipeId: String? = null) {
         if (generation == lastRecordedDoneGen) return
         lastRecordedDoneGen = generation
-        val craft = plan?.choreography?.craft?.move
-        recordCompletedRecipe(when (craft) {
-            com.music.bitchord.djmix.core.contracts.CraftMove.PHRASE_LOOP_CARRY,
-            com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP -> craft.name
-            else -> plan?.recipeId ?: fallbackRecipeId
-        })
+        synchronized(historyLock) {
+            if (pendingCraftMove != null && pendingCraftMove!!.first <= generation) pendingCraftMove = null
+        }
+        recordCompletedRecipe(craftLoopMoveName(plan) ?: plan?.recipeId ?: fallbackRecipeId)
     }
 
     fun recordTiming(
@@ -2216,6 +2239,7 @@ class PairPreparer(
      */
     internal fun retainEngineMix(pair: PreparedPair) {
         if (released) return
+        noteArmedCraftMove(pair.transitionPlanV1)
         retainedMixOwner?.retainPreparedPairAsync(pair.copy(state = PrepState.ARMED), retainedPlayerEpoch)
         // The engine never drives [_state], so the Inspector would keep showing the pair the legacy
         // path was preparing when the engine took over, and its flag/thumbs would match no retained
