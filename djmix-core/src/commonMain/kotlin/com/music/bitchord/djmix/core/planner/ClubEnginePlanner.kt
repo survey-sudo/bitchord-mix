@@ -2301,9 +2301,11 @@ internal object ClubEnginePlanner {
                 if (safe) eventPlan.copy(recipeParams = eventPlan.recipeParams + ("beatRollSafe" to 1.0) +
                     if (closeIncoming) mapOf("rollIncomingClosed" to 1.0) else emptyMap()) else eventPlan
             } else eventPlan
-            val placed = harmonicAndBass(request, safePlan, localMove, swap, planRelease)
+            val placed0 = harmonicAndBass(request, safePlan, localMove, swap, planRelease)
                 ?.let { arrangeMuffle(it, context) }
-                ?.let { stampAudibleExposure(it, request, baseInFloor, incomingBar) } ?: continue
+                ?.let { stampAudibleExposure(it, request, baseInFloor, incomingBar) }
+            if (trueDD) println("DDDEBUG2 placedNull=${placed0 == null} landing=${ForbiddenFxGuard.planLandingMs(request, placed0 ?: safePlan)} verified=${placed0?.let { ForbiddenFxGuard.hasVerifiedDoubleDrop(incoming, ForbiddenFxGuard.planLandingMs(request, it), outgoingSide = false) }} cue=$cue exit=$exit bed=$bed")
+            val placed = placed0 ?: continue
             // A long native hold may span a real outgoing breakdown or fade.
             // Try the next shorter phrase here, rather than spending every
             // placement attempt on eight bars that cannot carry their energy.
