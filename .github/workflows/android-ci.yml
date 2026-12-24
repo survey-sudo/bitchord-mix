@@ -164,6 +164,13 @@ jobs:
               native/loopmix/handover_solo_regression_test.cpp \
               -o /tmp/handover_solo_regression_test
           /tmp/handover_solo_regression_test
+          echo "--- QA render probe (sorted slowest blocks + runway windows) ---"
+          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -DBITCHORD_RENDER_PROBE=1 -I native -I native/third_party \
+              native/loopmix/loop_mix_renderer.cpp \
+              native/loopmix/continuous_engine.cpp \
+              native/loopmix/render_probe_test.cpp \
+              -o /tmp/render_probe_test
+          /tmp/render_probe_test
 
       # Batch 8B: 24-band ERB vocal unmasker unit checks + callback budget
       # (master plan: ERB callback delta <= 0.6 ms; host gate uses budget / 2.5).

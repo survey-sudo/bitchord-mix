@@ -423,6 +423,10 @@ internal class EngineOutput(
             // read by a controller-facing reader returns head, source and incoming from this
             // pass alone, plus when the pass read the device head.
             presentation = AudioPresentation(played, own, next, sampledAt, if (running && !dead) cursor - played else 0L)
+            // QA render-probe runway: frames still in flight in the AudioTrack, sampled by the
+            // render thread at each block start. Only while running: a priming or paused device
+            // legitimately holds near-zero and must not become the window minimum. No-op in prod.
+            if (running && !dead) NativeEngine.noteAudioTrackInflight(handle, cursor - played)
         }
         // Wait at most one block, and at most a quarter of the queued device audio
         // (48 frames/ms). While priming a stopped device nothing is draining, so only yield briefly

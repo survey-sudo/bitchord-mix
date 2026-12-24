@@ -185,6 +185,18 @@ internal class EngineMixVisuals(
         AppSettings.mixVisual.update { if (!it.inProgress && it.blend == null) it else MixVisualState() }
     }
 
+    /**
+     * Playback is going away (CrossfadeController.release): drop everything this showed and reset
+     * both mix flags unconditionally, through this owner. Unlike [stopGlow] this does not wait for
+     * [mixing] — legacy writers may have raised the flags without this instance publishing, and no
+     * tick runs after release to clear them. The cover feed itself is left to clearAutoMixVisual.
+     */
+    fun release() {
+        blend = null
+        forget()
+        AppSettings.mixVisual.update { MixVisualState() }
+    }
+
     private fun end(cancel: Boolean) {
         if (shownRun == null && !mixing) return
         // Landed: B is right whoever asks, and completing twice does nothing.
