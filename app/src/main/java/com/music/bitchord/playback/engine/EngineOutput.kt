@@ -181,6 +181,14 @@ internal class EngineOutput(
     /** [head]/[source]/[incoming] as one atomic reading with the wall instant the writer read the head; see [ShownPositionClock]. */
     @Volatile var presentation: AudioPresentation = AudioPresentation(0L, 0L, -1L, 0L, 0L)
         private set
+    /** Device frames actually heard (timestamp- or latency-compensated head, as Media3 reports it),
+     *  published just before [presentation] in the same writer pass. Alignment reads this, never [head]. */
+    @Volatile var heardPlayed: Long = 0L
+        private set
+    /** Reused timestamp probe for [heardPlayed]; touched only on the writer thread (account()). */
+    private val timestampProbe = android.media.AudioTimestamp()
+    /** HAL pipeline estimate for the no-timestamp fallback in account(); set per track in newTrack(). */
+    @Volatile private var latencyFallbackFrames: Long = OutputBuffering.DEFAULT_HAL_FRAMES.toLong()
     /** Underruns of the engine's AudioTrack, counted once however many writer threads have come and gone. */
     val underruns: Int get() = ledger.total
     /** What the writer saw the last time it found a new underrun: ms since its previous pass, and ms of audio the
@@ -277,6 +285,7 @@ internal class EngineOutput(
     private fun startOutput(start: Long, frame: Long): Long {
         idleTapes.reset()
         head = start
+        heardPlayed = start
         source = frame
         presentation = AudioPresentation(start, frame, -1L, SystemClock.elapsedRealtimeNanos(), 0L)
         written = start
@@ -320,6 +329,7 @@ internal class EngineOutput(
         val format = AudioFormat.ENCODING_PCM_FLOAT
         val routeKind = AudioOutputStatus.current.value.routeKind
         val halFrames = queryHalFrames()
+        latencyFallbackFrames = halFrames.toLong()
         val profile = OutputBuffering.trackProfileFor(
             routeKind,
             AudioTrack.getMinBufferSize(48000, mask, format),
@@ -415,6 +425,17 @@ internal class EngineOutput(
             val played = (base + low).coerceIn(head, cursor)
             val own = NativeEngine.advance(handle, played)
             val next = NativeEngine.incoming(handle)
+            // Heard position, the way Media3's AudioTrackPositionTracker reports it: the
+            // AudioTrack timestamp when it reports a sane reading, else the raw head minus
+            // the output latency. Published before the presentation commit point below.
+            val tsOk = runCatching { device.getTimestamp(timestampProbe) }.getOrDefault(false)
+            heardPlayed = if (tsOk && timestampProbe.nanoTime > 0L) {
+                (played - (low - timestampProbe.framePosition)).coerceIn(head, played)
+            } else {
+                // No sane timestamp: estimate heard as the raw head minus one HAL buffer of
+                // pipeline latency (Media3 measures an equivalent latency reflectively).
+                (played - latencyFallbackFrames).coerceAtLeast(head)
+            }
             // Together: a reader must not pair the next song's frame with a head still before the boundary.
             source = own
             incoming = next

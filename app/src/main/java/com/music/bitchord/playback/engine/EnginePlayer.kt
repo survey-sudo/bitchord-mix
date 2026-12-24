@@ -531,6 +531,21 @@ internal class EnginePlayer(
     /** Heard source position without the controller-facing wall-clock extrapolation, for switch alignment. */
     internal val rawPositionMs: Long get() = position()
 
+    /**
+     * Heard source position: [position] shifted back by the device frames still in flight
+     * (raw head minus heard head, as Media3 reports ExoPlayer's position). For mid-song
+     * alignment only, where the other clock is ExoPlayer's heard position: comparing raw
+     * head to heard position would repeat the output latency at every takeover.
+     */
+    internal val heardPositionMs: Long
+        get() {
+            if (state != Player.STATE_READY || inPlaceSeeking) return targetMs
+            val out = output ?: return targetMs
+            val p = out.presentation
+            val delta = (p.headFrames - out.heardPlayed).coerceAtLeast(0L)
+            return ((ownSource(p.sourceFrames, p.headFrames) - delta).coerceAtLeast(0L)) / 48
+        }
+
     /** The platform audio session of every AudioTrack the engine opens: what a system equalizer or an
      * OEM sound-effect app attaches to. Reported as [Player.getAudioSessionId], which the service
      * advertises while the engine plays. */

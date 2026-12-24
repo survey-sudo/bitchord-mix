@@ -3,6 +3,7 @@ package com.music.bitchord.playback.engine
 import android.media.AudioDeviceInfo
 import android.media.AudioRouting
 import android.media.AudioTrack
+import android.media.AudioTimestamp
 import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.Player
@@ -34,8 +35,18 @@ internal object Speaker {
     @Volatile var stalled = false
     /** Per-write start-up delay (ms), slept outside the lock: models a writer that needs real time to prime the device buffer before play(). */
     @Volatile var writeDelayMs: Long = 0
+    /** Output latency in frames: heard position trails the raw playback head by this much. */
+    @Volatile var latencyFrames: Long = 0
+    /** When false, getTimestamp reports no valid timestamp and callers must use the latency fallback. */
+    @Volatile var timestampValid = true
 
-    @Synchronized fun reset() { queued = 0; read = 0; played = 0; playing = false; stalled = false; heard = { _, _ -> }; writeDelayMs = 0 }
+    @Synchronized fun reset() {
+        queued = 0; read = 0; played = 0; playing = false; stalled = false; heard = { _, _ -> }
+        writeDelayMs = 0; latencyFrames = 0; timestampValid = true
+    }
+
+    /** Heard frame position (what Media3's AudioTrackPositionTracker reports): raw head minus output latency. */
+    @Synchronized fun heardPosition(): Long = maxOf(0L, played - latencyFrames)
     @Synchronized fun write(data: FloatArray, offset: Int, floats: Int): Int {
         writer = Thread.currentThread()
         val frames = minOf(floats / 2, CAPACITY - queued)
@@ -111,6 +122,12 @@ internal class FakeSpeakerTrack {
     @Implementation fun pause() = Speaker.pause()
     @Implementation fun flush() = Speaker.flush()
     @Implementation fun getPlaybackHeadPosition(): Int = Speaker.head()
+    @Implementation fun getTimestamp(out: AudioTimestamp): Boolean {
+        val heard = Speaker.heardPosition()
+        out.framePosition = heard
+        out.nanoTime = if (Speaker.timestampValid && heard > 0) System.nanoTime() else 0L
+        return Speaker.timestampValid && heard > 0
+    }
     @Implementation fun getBufferSizeInFrames(): Int = 48_000
     @Implementation fun getBufferCapacityInFrames(): Int = 48_000
     @Implementation fun getStartThresholdInFrames(): Int = 480

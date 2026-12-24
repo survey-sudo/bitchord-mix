@@ -672,6 +672,52 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    @Test fun midSongAlignmentCompensatesOutputLatency() {
+        val rig = Rig()
+        try {
+            rig.trackHeardPcm = true
+            Speaker.latencyFrames = 4_800 // 100 ms of mixer/HAL latency (speaker-like; Bluetooth is worse)
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over", maxTicks = 900) { rig.activeEngine != null }
+            rig.pumpUntil("post-commit PCM heard", maxTicks = 200) { rig.heardFramesAfterCommit() >= 8_000L }
+            // Heard positions were aligned, so the engine RAW head must lead Exo's heard
+            // position by roughly the output latency. Aligning raw-to-heard would repeat
+            // that much music at the takeover.
+            assertTrue("raw commit diff ${rig.commitPosDiffMs}ms does not lead by the 100ms output latency",
+                rig.commitPosDiffMs in 80L..120L)
+            val exoPos = rig.exoPosAtCommitMs!!
+            val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), rig.heardFrameIndexAtCommit, (exoPos * 48L).toLong(), 9_600)
+            val pcmJumpMs = bestFrame / 48.0 - exoPos
+            assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms (repeat)".format(pcmJumpMs), abs(pcmJumpMs) <= 15.0)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun midSongAlignmentFallsBackToHalLatencyWhenNoTimestamp() {
+        val rig = Rig()
+        try {
+            rig.trackHeardPcm = true
+            Speaker.timestampValid = false
+            Speaker.latencyFrames = 1_920 // one HAL buffer (40 ms): the fallback estimate
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over", maxTicks = 900) { rig.activeEngine != null }
+            rig.pumpUntil("post-commit PCM heard", maxTicks = 200) { rig.heardFramesAfterCommit() >= 8_000L }
+            assertTrue("raw commit diff ${rig.commitPosDiffMs}ms does not lead by the ~40ms HAL fallback latency",
+                rig.commitPosDiffMs in 25L..55L)
+            val exoPos = rig.exoPosAtCommitMs!!
+            val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), rig.heardFrameIndexAtCommit, (exoPos * 48L).toLong(), 9_600)
+            val pcmJumpMs = bestFrame / 48.0 - exoPos
+            assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms (repeat)".format(pcmJumpMs), abs(pcmJumpMs) <= 15.0)
+        } finally {
+            rig.close()
+        }
+    }
+
     // ---- Q3: order near planned mix / end of song ----
 
     @Test fun nearSongEndNeverStartsMidSongTakeoverAndLeavesExoBoundaryIntact() {

@@ -143,7 +143,10 @@ internal class EngineMidSongSwitch(
                 if (!valid(exo, item, startSeekEpoch) || prewarmFailed || !next.isPlaying) break
                 if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
                 val exoBefore = exo.currentPosition
-                val offset = next.rawPositionMs - exoBefore
+                // Heard vs heard: ExoPlayer reports the heard position (timestamp/latency
+                // compensated), so the engine side must too, or every takeover repeats the
+                // output latency.
+                val offset = next.heardPositionMs - exoBefore
                 if (clockMoving && abs(offset) <= alignTightToleranceMs) { aligned = true; break }
                 val target = (exoBefore + predictedSeekAdvanceMs).coerceAtLeast(0L)
                 next.seekTo(next.currentMediaItemIndex, target)
@@ -162,7 +165,7 @@ internal class EngineMidSongSwitch(
                 }
             }
             if (!aligned && clockMoving && !prewarmFailed && next.playWhenReady &&
-                abs(next.rawPositionMs - exo.currentPosition) <= positionToleranceMs
+                abs(next.heardPositionMs - exo.currentPosition) <= positionToleranceMs
             ) {
                 aligned = true
             }
