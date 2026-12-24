@@ -683,7 +683,7 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc110Deck(
   deck.riserImpactEnabled = riserImpactEnabled == JNI_TRUE;
   deck.riserImpactFrame = riserImpactFrame;
   deck.muffleWarmth = std::isfinite(muffleWarmth) ? std::clamp(muffleWarmth, 0.f, 1.f) : 1.f;
-  deck.microCrossfadeMs = std::isfinite(microCrossfadeMs) ? std::clamp(microCrossfadeMs, 4.0, 32.0) : 5.0;
+  deck.microCrossfadeMs = std::isfinite(microCrossfadeMs) ? std::clamp(microCrossfadeMs, 4.0, 500.0) : 5.0;
   deck.loopStartFrame = loopStartFrame;
   deck.loopEndFrame = loopEndFrame;
   deck.loopReleaseFrame = loopReleaseFrame;

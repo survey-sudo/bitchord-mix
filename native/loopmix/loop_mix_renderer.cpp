@@ -22,7 +22,7 @@ constexpr float kClubHeadroom = .6683439f;
 /** The incoming deck's last fade, to its own player: identical audio crossed this fast is heard as one. */
 constexpr double kFadeSeconds = 0.025;
 constexpr double kLoopSeamSeconds = 0.012;  // PR-5 minimum/default clickless seam
-constexpr double kMaxLoopSeamSeconds = 0.032;
+constexpr double kMaxLoopSeamSeconds = 0.5;
 constexpr double kWetHpfQ = 0.7071067811865476;
 constexpr double kPi = 3.14159265358979323846;
 /** Bounded fallback wet-retirement window when no send/gain geometry exists. Ends at stopAt, so it adds no handoff delay. */
@@ -688,10 +688,33 @@ void Deck::read(int64_t unwrapped, int seamSamples, float& leftOut, float& right
   const int64_t tail = loopEnd + pos;
   if (tail < 0 || tail >= int64_t(frames())) return;
   const float t = float(pos) / float(seamEff);
-  const float intoLoop = std::sin(t * float(kPi / 2.0));
+  const bool asym = clubMicroSeam && microSeamMs > 32.0;
+  const int64_t entryEff = std::max<int64_t>(1, std::min<int64_t>(seamEff, int64_t(seamEff * 10.0 / std::max(1.0, microSeamMs))));
+  const float intoLoop = asym
+      ? std::sin(float(std::min<int64_t>(pos, entryEff)) / float(entryEff) * float(kPi / 2.0))
+      : std::sin(t * float(kPi / 2.0));
   const float fromTail = std::cos(t * float(kPi / 2.0));
-  leftOut = sample(index, 0) * intoLoop + sample(tail, 0) * fromTail;
-  rightOut = sample(index, 1) * intoLoop + sample(tail, 1) * fromTail;
+  float tL = sample(tail, 0), tR = sample(tail, 1);
+  if (asym) {
+    // Lows stay single-owner across a long seam: the tail tap's low band (binomial
+    // extractor) ducks out as the head enters, so coincident kicks cannot sum.
+    auto tailLow = [&](int64_t idx, int ch) {
+      static const float w[9] = {1, 8, 28, 56, 70, 56, 28, 8, 1};
+      float acc = 0.f;
+      for (int i = 0; i < 9; ++i) {
+        int64_t j = idx + (i - 4) * 32;
+        j = j < 0 ? 0 : (j >= (int64_t)frames() ? (int64_t)frames() - 1 : j);
+        acc += w[i] * sample(j, ch);
+      }
+      return acc / 256.f;
+    };
+    const float duck = 1.f - intoLoop;
+    const float lL = tailLow(tail, 0), lR = tailLow(tail, 1);
+    tL = (tL - lL) + lL * duck;
+    tR = (tR - lR) + lR * duck;
+  }
+  leftOut = sample(index, 0) * intoLoop + tL * fromTail;
+  rightOut = sample(index, 1) * intoLoop + tR * fromTail;
 }
 
 double Deck::trackSecondsAt(double unwrapped, double sampleRate) const {
@@ -860,7 +883,7 @@ bool Vc108RackSettings::valid() const {
         !within(deck.pitchSemitones, -2, 2) ||
         !within(int(deck.filterMode), 0, 4) || !within(deck.filterStartHz, 20, 18000) ||
         !within(deck.filterEndHz, 20, 18000) || !within(deck.filterResonance, .5, 3) ||
-        !within(deck.muffleWarmth, 0, 1) || !within(deck.microCrossfadeMs, 4, 32) ||
+        !within(deck.muffleWarmth, 0, 1) || !within(deck.microCrossfadeMs, 4, 500) ||
         deck.filterStartFrame < -maxFrame || deck.filterEndFrame > maxFrame || deck.filterEndFrame < deck.filterStartFrame ||
         !within(deck.echoSend, 0, 1) || !within(deck.echoReturn, 0, 1) || !within(deck.echoBeats, .125, 2) ||
         !within(deck.echoFeedback, 0, .94f) || !within(deck.hallSend, 0, 1) || !within(deck.hallReturn, 0, 1) ||
@@ -1059,7 +1082,7 @@ void Renderer::prepareVc108() {
       deck.releaseAt = config.loopReleaseFrame >= 0 ? double(config.loopReleaseFrame) : 1e18;
     }
     deck.clubMicroSeam = vc108Active_ && deck.loopEnd > deck.loopStart && config.microCrossfadeMs > 0;
-    if (deck.clubMicroSeam) deck.microSeamMs = std::clamp(config.microCrossfadeMs, 4.0, 32.0);
+    if (deck.clubMicroSeam) deck.microSeamMs = std::clamp(config.microCrossfadeMs, 4.0, 500.0);
     deck.approachRamp = config.tempoRamp;
     if (deck.finished || deck.approachRamp.rampStartFrame < deck.activeStartFrame ||
         deck.approachRamp.rampEndFrame > deck.knotTimes.back()) deck.approachRamp = {};
@@ -2953,7 +2976,12 @@ bool Deck::tapsPlain(int64_t unwrapped, int seamSamples, int64_t& index, int64_t
   const int64_t t = loopEnd + pos;
   if (t < 0 || t >= int64_t(frames())) return true;
   const float u = float(pos) / float(seamEff);
-  wIndex = std::sin(u * float(kPi / 2.0));
+  // Long micro seams (>32ms) join asymmetrically: head enters in ~10ms (attack intact),
+  // tail rings across the whole seam. Short seams keep the symmetric blend bit-identical.
+  const bool asym = clubMicroSeam && microSeamMs > 32.0;
+  const int64_t entryEff = std::max<int64_t>(1, std::min<int64_t>(seamEff, int64_t(seamEff * 10.0 / std::max(1.0, microSeamMs))));
+  wIndex = asym ? std::sin(float(std::min<int64_t>(pos, entryEff)) / float(entryEff) * float(kPi / 2.0))
+                : std::sin(u * float(kPi / 2.0));
   wTail = std::cos(u * float(kPi / 2.0));
   tail = t;
   return true;
