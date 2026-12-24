@@ -955,7 +955,19 @@ object AcousticMixVerifier {
         // spurious constant lag at the boundary only.
         val loopReleaseMs = move.outgoingLoopReleaseMixSec?.times(1000)
         val bound = minOf(plan.overlapDurationMs.toDouble(), loopReleaseMs ?: Double.MAX_VALUE)
-        return observations.takeWhile { it <= bound && (loopReleaseMs == null || it < loopReleaseMs) }.mapNotNull { time ->
+        // Scheduled repeats: the final open beat continues the source past the last
+        // repeat's end, so its kicks sit half a beat off the shared grid by design.
+        // Lag evidence covers the scheduled repeats; the strike itself is event-checked.
+        val scheduledEndMs = if (!move.loopRepeatLensSec.isNullOrEmpty() && tempoClock != null) {
+            val startSec = move.outgoingLoopStartSec
+            if (startSec != null) tempoClock.mixTimeAtAdvance(DeckTarget.OUT,
+                (startSec - plan.frozenExitMs / 1000.0) + move.loopRepeatLensSec.sum()) * 1000.0
+            else null
+        } else null
+        return observations.takeWhile { time ->
+            time <= bound && (loopReleaseMs == null || time < loopReleaseMs) &&
+                (scheduledEndMs == null || time < scheduledEndMs)
+        }.mapNotNull { time ->
             val a = plan.outgoingRhythmAt(time)
             val b = plan.incomingAt(time)
             val beatA = MusicalEventAlignment.detectedBeatAt(out, a.toDouble(), request.outTrack.bpm) ?: return@mapNotNull null

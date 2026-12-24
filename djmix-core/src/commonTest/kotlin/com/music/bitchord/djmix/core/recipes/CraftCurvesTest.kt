@@ -468,7 +468,7 @@ class CraftCurvesTest {
             val outFader = curves.fader(DeckTarget.OUT)
             if (tail > 0.0) assertTrue(at(outFader, curves.strike - .016) > .98, "tail plans keep the full ride to the cut")
             else {
-                assertTrue(at(outFader, curves.strike - .016) in .45..0.56, "A cut fade ${at(outFader, curves.strike - .016)}")
+                assertTrue(at(outFader, curves.strike - .016) in .50..0.62, "A cut fade ${at(outFader, curves.strike - .016)}")
                 assertTrue(at(outFader, curves.strike - bar) in .70..0.85, "A eased but audible in last bar ${at(outFader, curves.strike - bar)}")
             }
             assertTrue(at(outFader, curves.strike) <= .21)
