@@ -312,6 +312,8 @@ object CraftFeatureExtractor {
         /** Strongest spectral flux in the first beat of the bar: the hit on the downbeat. */
         val hit = FloatArray(bars)
         val chroma = Array(bars) { FloatArray(PerBeatFeatures.CHROMA_BINS) }
+        /** Per-beat chroma rows (normalized), aligned with the beats list; filled by barChroma. */
+        val beatChroma = ArrayList<FloatArray>()
         val vec = FloatArray(bars * DIM)
         val payoff = FloatArray(bars); val subTerm = FloatArray(bars); val tension = FloatArray(bars); val subRise = FloatArray(bars)
         var core = 0f
@@ -571,6 +573,13 @@ object CraftFeatureExtractor {
                 }
                 PerBeatFeatures.normalizeChromaInPlace(crow)
             }
+            s.beatChroma.clear()
+            for (row in given) {
+                val copy = FloatArray(PerBeatFeatures.CHROMA_BINS)
+                for (k in 0 until min(PerBeatFeatures.CHROMA_BINS, row.size)) copy[k] = row[k]
+                PerBeatFeatures.normalizeChromaInPlace(copy)
+                s.beatChroma += copy
+            }
             return
         }
         val perBeat = PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs)
@@ -586,6 +595,13 @@ object CraftFeatureExtractor {
                 i++
             }
             PerBeatFeatures.normalizeChromaInPlace(crow)
+        }
+        s.beatChroma.clear()
+        for (row in perBeat) {
+            val copy = FloatArray(PerBeatFeatures.CHROMA_BINS)
+            for (k in 0 until min(PerBeatFeatures.CHROMA_BINS, row.size)) copy[k] = row[k]
+            PerBeatFeatures.normalizeChromaInPlace(copy)
+            s.beatChroma += copy
         }
     }
 
@@ -832,7 +848,9 @@ object CraftFeatureExtractor {
             // not sung straight through. Adlib hooks sit there; cuts out of continuous singing do
             // not. Recorded beside the candidate for the reserved slot below.
             val isolation = isolationOf(vocal50, from, until, end, peak)
-            if (isolation >= .35f) isolated += isolation to loop
+            // Slot rank: isolation times how exactly the phrase repeats a bar later, per bar of
+            // length — short complete phrases that loop cleanly beat long or loose ones.
+            if (isolation >= .35f && peak >= .35f) isolated += (isolation * repetition / len) to loop
         }
         // Beat-offset candidates: whole bars starting on a pickup beat inside a bar. An adlib
         // phrase often begins on the last beat of a bar (its attack landing just before the
@@ -861,7 +879,19 @@ object CraftFeatureExtractor {
                 }
                 if (closure < .65f) continue
                 val iso = isolationOf(vocal50, from, until, end, peak)
-                if (iso < .35f) continue
+                if (iso < .35f || peak < .35f) continue
+                // Beat-level repetition: mean per-beat chroma cosine against the same-offset
+                // beats one bar later/earlier — an adlib that repeats identically scores ~1.
+                fun beatCos(i: Int, j: Int): Float {
+                    if (i !in s.beatChroma.indices || j !in s.beatChroma.indices) return 0f
+                    var dot = 0f
+                    for (k in s.beatChroma[i].indices) dot += s.beatChroma[i][k] * s.beatChroma[j][k]
+                    return dot
+                }
+                val beatRep = max(
+                    (0 until lenBeats).map { beatCos(bi + it, bi + 4 + it) }.average().toFloat(),
+                    (0 until lenBeats).map { beatCos(bi + it, bi - 4 + it) }.average().toFloat(),
+                )
                 val repetition = max(
                     (0 until spanBars).map { i -> if (b + 1 + i < s.bars) sims[(b + i) * bars + b + 1 + i].coerceIn(0f, 1f) else 0f }.average().toFloat(),
                     (0 until spanBars).map { i -> if (b - 1 + i >= 0) sims[(b + i) * bars + b - 1 + i].coerceIn(0f, 1f) else 0f }.average().toFloat(),
@@ -875,7 +905,7 @@ object CraftFeatureExtractor {
                 val salience = clamp01(matches / 4f) * loud
                 val score = .35f * repetition + .25f * seam + .20f * closure + .20f * salience
                 if (score < .65f) continue
-                isolated += iso to HookLoop(b, lenBeats / 4, from, until, r2(score), r2(closure), r2(salience),
+                isolated += (iso * beatRep / (lenBeats / 4)) to HookLoop(b, lenBeats / 4, from, until, r2(score), r2(closure), r2(salience),
                     r2(mean(s.vocal, b, b + spanBars)), offset)
             }
         }
