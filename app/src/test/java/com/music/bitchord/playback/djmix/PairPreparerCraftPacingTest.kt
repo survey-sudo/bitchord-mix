@@ -321,14 +321,42 @@ class PairPreparerCraftPacingTest {
     @Test
     fun abandonPreparationKeepsStillArmedPairPendingCraftMove() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val preparer = newPreparer(scope)
+        val inlineExecutor = object : java.util.concurrent.AbstractExecutorService() {
+            private var shut = false
+            override fun execute(command: Runnable) = command.run()
+            override fun shutdown() { shut = true }
+            override fun shutdownNow(): MutableList<Runnable> { shut = true; return mutableListOf() }
+            override fun isShutdown(): Boolean = shut
+            override fun isTerminated(): Boolean = shut
+            override fun awaitTermination(timeout: Long, unit: java.util.concurrent.TimeUnit): Boolean = true
+        }
+        val preparer = PairPreparer(
+            scope = scope,
+            analysisFor = { TrackAnalysis(trackId = it) },
+            analysisUpdates = MutableSharedFlow(),
+            analysisRunningFor = { true },
+            requestAnalysis = {},
+            fullStructureWaitMs = 60_000L,
+            analysisWaitTimeoutMs = 600_000L,
+            canUseStems = { false },
+            planSelector = TransitionPlanSelector { null },
+            capabilities = { 0 },
+            decodeRegion = { _, _, _, _ -> null },
+            separateStems = { _, _, _, _, _, _ -> null },
+            mainDispatcher = Dispatchers.Unconfined,
+            executor = inlineExecutor,
+        )
         try {
-            val req = PrepRequest(PrepTrack("A", 200.0), PrepTrack("B", 200.0), CoreDjLevel.CLUB, 10.0, 8_000)
+            val req = PrepRequest(
+                PrepTrack("A", 200.0), PrepTrack("B", 200.0),
+                com.music.bitchord.playback.smart.choreo.DjLevel.CLUB, 10.0, 8_000,
+            )
             preparer.trigger(req, force = true)
             val gen = preparer.state.value!!.generation
-            // While still preparing (not armed/running), abandoning drops its unplayed move.
+            // While not armed/running, an abandon that takes effect drops its unplayed move.
             preparer.noteArmedCraftMove(craftPlan(gen, CraftMove.HOOK_BUILD_DROP))
-            preparer.abandonPreparation(gen, req, RefusalReason.THERMAL_THROTTLED, "test_abandon")
+            preparer.abandonPreparation(gen, req, RefusalReason.THERMAL_THROTTLED, "test_abandon", allowPrepared = true)
+            assertEquals(PrepState.IDLE, preparer.state.value?.state)
             assertEquals(emptyList<String>(), preparer.recentRecipeIdsSnapshot(gen + 1))
 
             // Once ARMED for playback, an abandon attempt that leaves it ARMED must keep its move.
