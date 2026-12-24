@@ -96,8 +96,12 @@ fun automixChipLabel(
 fun automixStatusPillLabel(status: AutomixStatus?): String? =
     automixStatusPill(status?.verdict)?.label
 
-/** The caption shown while a mix runs: its headline and its tempo/detail line. */
-internal data class AutomixCaptionHeld(val headline: String?, val detail: String?)
+/** The caption shown while a mix runs: its headline and tempo line, tied to that mix's inspector key. */
+internal data class AutomixCaptionHeld(
+    val headline: String?,
+    val detail: String?,
+    val mixKey: com.music.bitchord.playback.smart.MixInspectorKey? = null,
+)
 
 /**
  * What the player caption shows, and the snapshot to hold.
@@ -105,21 +109,27 @@ internal data class AutomixCaptionHeld(val headline: String?, val detail: String
  * At the hand-over the live status already describes the *next* pair, while
  * the mix just landed is still ending. The caption keeps describing the mix
  * being heard — captured while it was mixing — until that mix is no longer
- * running, and only then follows the live (next) pair.
+ * running, and only then follows the live (next) pair. The hold is tied to
+ * the mix's inspector key: a skip, seek or queue change publishes a new key
+ * (or no RUNNING phase for it), which clears the hold even if some earlier
+ * generation still reads RUNNING.
  */
 internal fun automixCaptionDisplay(
     statusState: String?,
     inspectorPhase: MixInspectorPhase?,
+    liveMixKey: com.music.bitchord.playback.smart.MixInspectorKey?,
     liveHeadline: String?,
     liveDetail: String?,
     held: AutomixCaptionHeld?,
 ): Pair<AutomixCaptionHeld, AutomixCaptionHeld?> {
     val mixingNow = statusState == "mixing" || statusState == "echo"
     if (mixingNow) {
-        val captured = AutomixCaptionHeld(liveHeadline, liveDetail)
+        val captured = AutomixCaptionHeld(liveHeadline, liveDetail, liveMixKey)
         return captured to captured
     }
-    if (held != null && inspectorPhase == MixInspectorPhase.RUNNING) return held to held
+    if (held != null && held.mixKey != null && held.mixKey == liveMixKey &&
+        inspectorPhase == MixInspectorPhase.RUNNING
+    ) return held to held
     return AutomixCaptionHeld(liveHeadline, liveDetail) to null
 }
 

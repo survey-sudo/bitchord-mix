@@ -17,17 +17,32 @@ class MixViewTruthfulUxTest {
     }
 
     @Test fun captionHoldsTheMixBeingHeardUntilItEnds() {
-        val heard = AutomixCaptionHeld("Seamless Mix", "164 → 130 BPM")
-        // While mixing, the caption is captured.
-        val (shownMixing, held) = automixCaptionDisplay("mixing", MixInspectorPhase.RUNNING, heard.headline, heard.detail, null)
+        val key = MixInspectorKey(7, "a", "b")
+        val heard = AutomixCaptionHeld("Seamless Mix", "164 → 130 BPM", key)
+        // While mixing, the caption is captured under that mix's key.
+        val (shownMixing, held) = automixCaptionDisplay("mixing", MixInspectorPhase.RUNNING, key, heard.headline, heard.detail, null)
         assertEquals(heard, shownMixing); assertEquals(heard, held)
         // At the hand-over the live status is already the next pair, but the
-        // heard mix is still running: its numbers stay.
-        val (shownTail, heldTail) = automixCaptionDisplay("ready", MixInspectorPhase.RUNNING, "Seamless Mix", "130 → 100 BPM", held)
+        // heard mix is still running under the same key: its numbers stay.
+        val (shownTail, heldTail) = automixCaptionDisplay("ready", MixInspectorPhase.RUNNING, key, "Seamless Mix", "130 → 100 BPM", held)
         assertEquals(heard, shownTail); assertEquals(heard, heldTail)
         // Once that mix has ended, the next pair's caption takes over.
-        val (shownNext, heldNext) = automixCaptionDisplay("ready", MixInspectorPhase.ARMED, "Seamless Mix", "130 → 100 BPM", heldTail)
+        val (shownNext, heldNext) = automixCaptionDisplay("ready", MixInspectorPhase.ARMED, key, "Seamless Mix", "130 → 100 BPM", heldTail)
         assertEquals("130 → 100 BPM", shownNext.detail); assertNull(heldNext)
+    }
+
+    @Test fun captionCannotStickToAnEarlierGenerationStillReadingRunning() {
+        val heardKey = MixInspectorKey(7, "a", "b")
+        val held = AutomixCaptionHeld("Seamless Mix", "164 → 130 BPM", heardKey)
+        // Skip/seek/queue change: a new generation still reads RUNNING, but
+        // under a different key — the held caption must not survive it.
+        val (shown, nextHeld) = automixCaptionDisplay(
+            "ready", MixInspectorPhase.RUNNING, MixInspectorKey(8, "b", "c"), "Seamless Mix", "130 → 100 BPM", held,
+        )
+        assertEquals("130 → 100 BPM", shown.detail); assertNull(nextHeld)
+        // And with no inspector at all (skip before the next pair publishes).
+        val (shownSkip, heldSkip) = automixCaptionDisplay("ready", null, null, "Seamless Mix", "130 → 100 BPM", held)
+        assertEquals("130 → 100 BPM", shownSkip.detail); assertNull(heldSkip)
     }
 
     @Test fun popupReasonKeepsTechnicalTokensOutOfMusicalCopy() {

@@ -434,6 +434,7 @@ internal fun AutomixStatusLine(
     val (caption, nextHeld) = automixCaptionDisplay(
         statusState = status?.state,
         inspectorPhase = inspector?.phase,
+        liveMixKey = inspector?.key,
         liveHeadline = liveChip ?: status?.headline ?: fallback,
         liveDetail = liveDetail,
         held = heldCaption,
