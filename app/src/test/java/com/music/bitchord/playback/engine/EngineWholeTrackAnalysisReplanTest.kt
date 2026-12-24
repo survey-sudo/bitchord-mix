@@ -171,15 +171,17 @@ class EngineWholeTrackAnalysisReplanTest {
 
     private fun assertCallbackContract(label: String, r: Result, scriptCount: Int) {
         val detail = brief(r)
-        assertEquals("$label strict opt-in $detail", 1L, r.contract[0])
-        assertEquals("$label callback contract violations $detail", 0L, r.contract[1])
-        assertEquals("$label solo direct reads (fallback or mapped) $detail", 0L, r.contract[2])
-        assertEquals("$label solo direct fallback counter $detail", 0L, r.stats[11])
-        assertEquals("$label audio-thread pre-render fallbacks $detail", 0L, r.stats[12])
-        assertEquals("$label audio-thread pre-render waits $detail", 0L, r.stats[13])
-        assertTrue("$label whole-transition cache allocated $detail", r.contract[3] > 0L)
         println("CALLBACK_HOST label=$label scripts=$scriptCount cachedBytes=${r.contract[3]} " +
             "violations=${r.contract[1]} soloDirect=${r.contract[2]} preFallbacks=${r.stats[12]} preWaits=${r.stats[13]} frames=${r.frames}")
+        val problems = mutableListOf<String>()
+        if (r.contract[0] != 1L) problems += "strict opt-in not enabled"
+        if (r.contract[1] != 0L) problems += "callback contract violations"
+        if (r.contract[2] != 0L) problems += "solo direct reads (fallback or mapped)"
+        if (r.stats[11] != 0L) problems += "solo direct fallback counter"
+        if (r.stats[12] != 0L) problems += "audio-thread pre-render fallbacks"
+        if (r.stats[13] != 0L) problems += "audio-thread pre-render waits"
+        if (r.contract[3] <= 0L) problems += "whole-transition cache not allocated"
+        assertTrue("$label strict contract $detail problems=$problems", problems.isEmpty())
     }
 
     private fun assertSameHandoff(label: String, base: Result, other: Result, plan: String) {
@@ -255,16 +257,24 @@ class EngineWholeTrackAnalysisReplanTest {
 
         // Prototype only, explicitly opted in: prebuffer the entire transition on the worker before ARM.
         // Compare raw heard samples and native event frames with the same script rendered by default-off.
+        // Run every check even if the strict contract fails, so the residual path cannot hide PCM parity.
         val prepared = run(Arrival.NEVER, callbackPrepared = true)
-        assertCallbackContract("initial handover", prepared, scriptCount = 1)
-        assertSameHandoff("callback-prepared initial handover", base, prepared, plan)
         val preparedControl = run(Arrival.EARLY_CONTROL, callbackPrepared = true)
-        assertCallbackContract("accepted replan control", preparedControl, scriptCount = 2)
-        assertSameHandoff("callback-prepared accepted control", early, preparedControl, "replan-${base.gen}")
-        var preparedDiffers = base.pcm.count != preparedControl.pcm.count
-        if (!preparedDiffers) for (i in 0 until base.pcm.count) if (base.pcm.samples[i].toRawBits() != preparedControl.pcm.samples[i].toRawBits()) {
-            preparedDiffers = true; break
+        val strictProblems = mutableListOf<String>()
+        fun strictCheck(name: String, check: () -> Unit) {
+            try { check() } catch (e: AssertionError) { strictProblems += "$name: ${e.message}" }
         }
-        assertTrue("callback-prepared control must differ from the no-replan baseline", preparedDiffers)
+        strictCheck("initial contract") { assertCallbackContract("initial handover", prepared, scriptCount = 1) }
+        strictCheck("initial parity") { assertSameHandoff("callback-prepared initial handover", base, prepared, plan) }
+        strictCheck("control contract") { assertCallbackContract("accepted replan control", preparedControl, scriptCount = 2) }
+        strictCheck("control parity") { assertSameHandoff("callback-prepared accepted control", early, preparedControl, "replan-${base.gen}") }
+        strictCheck("control changes audio") {
+            var preparedDiffers = base.pcm.count != preparedControl.pcm.count
+            if (!preparedDiffers) for (i in 0 until base.pcm.count) if (base.pcm.samples[i].toRawBits() != preparedControl.pcm.samples[i].toRawBits()) {
+                preparedDiffers = true; break
+            }
+            assertTrue("callback-prepared control must differ from the no-replan baseline", preparedDiffers)
+        }
+        assertTrue("strict prototype problems:\n${strictProblems.joinToString("\n")}", strictProblems.isEmpty())
     }
 }
