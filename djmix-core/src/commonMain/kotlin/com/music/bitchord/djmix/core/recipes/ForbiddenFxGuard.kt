@@ -528,8 +528,19 @@ object ForbiddenFxGuard {
         else "forbidden_unearned_riser:${technique?.name}"
     }
 
+    /**
+     * The craft detector's DROP label at [landingMs], or null when the track carries no craft
+     * features. The label already encodes the sustained sub-bass return and bass continuity (at
+     * the composite threshold, or at the section-hinted floor for a drop that cuts in); the craft
+     * HOOK_BUILD_DROP landing gate accepts that label with the spec's sub-rise and positive-build
+     * floors, so its flanger earns from the same label instead of re-gating the composite score.
+     */
+    fun hasCraftDropLabel(incoming: TrackAnalysisV3, landingMs: Long, toleranceMs: Long = PAYOFF_TOLERANCE_MS): Boolean? =
+        incoming.craft?.payoffs?.any { it.kind == PayoffKind.DROP && abs(it.timeMs - landingMs) <= toleranceMs }
+
     fun flangerRefusal(incoming: TrackAnalysisV3, landingMs: Long): String? =
-        if (hasRealDrop(incoming, landingMs)) null else "forbidden_unearned_flanger"
+        if (hasCraftDropLabel(incoming, landingMs) ?: hasRealDrop(incoming, landingMs)) null
+        else "forbidden_unearned_flanger"
 
     fun planLandsOnRealDrop(request: PlannerRequest, plan: TransitionPlanV1): Boolean =
         hasRealDrop(request.inTrack, planLandingMs(request, plan))
@@ -622,7 +633,10 @@ object ForbiddenFxGuard {
             )
         }
         if (technique in DROP_PAYOFF_EFFECT_TECHNIQUES || move?.craft?.move == CraftMove.HOOK_BUILD_DROP) {
-            val realDrop = hasRealDrop(request.inTrack, planLandingMs(request, plan))
+            val landingMs = planLandingMs(request, plan)
+            val realDrop = if (move?.craft?.move == CraftMove.HOOK_BUILD_DROP) {
+                hasCraftDropLabel(request.inTrack, landingMs) ?: hasRealDrop(request.inTrack, landingMs)
+            } else hasRealDrop(request.inTrack, landingMs)
             params = params + (DROP_PAYOFF_VERIFIED_PARAM to if (realDrop) 1.0 else 0.0)
         }
         return if (params == plan.recipeParams) plan else plan.copy(recipeParams = params)

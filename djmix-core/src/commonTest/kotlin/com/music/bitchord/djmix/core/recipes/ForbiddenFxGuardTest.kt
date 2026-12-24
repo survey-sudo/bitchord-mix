@@ -517,15 +517,19 @@ class ForbiddenFxGuardTest {
     }
 
     @Test fun hookBuildDropLandingNeedsRealDropScoreAndBuild() {
+        // The detector's DROP label is the verified-drop verdict (composite threshold, or the
+        // section-hinted floor for a drop that cuts in); the landing gate keeps the spec's
+        // sub-bass return floor and a positive build, not a second composite-score gate.
         val anchor = CraftAnchors.Anchor(4, 8_000, 1.0)
         fun landing(payoff: PayoffBar) = CraftPlanner.landing(
             track("b", craft = craft(payoffs = listOf(payoff))), anchor, CraftMove.HOOK_BUILD_DROP,
         )
         val good = PayoffBar(4, 8_000, PayoffKind.DROP, .80f, 8f, .8f)
         assertTrue(landing(good))
-        assertFalse(landing(good.copy(score = .69f)))
+        assertTrue(landing(good.copy(score = .47f)))
         assertFalse(landing(good.copy(kind = PayoffKind.CHORUS_PAYOFF)))
-        assertFalse(landing(good.copy(buildTension = .3f)))
+        assertFalse(landing(good.copy(buildTension = 0f)))
+        assertFalse(landing(good.copy(subRiseDb = 5.5f)))
     }
 
     // ---- Rule 6: loops -------------------------------------------------------------------------
