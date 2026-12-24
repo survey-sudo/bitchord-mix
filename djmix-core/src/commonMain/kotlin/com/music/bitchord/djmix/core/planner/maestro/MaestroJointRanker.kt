@@ -784,7 +784,7 @@ internal object MaestroJointRanker {
         val landsOnDrop = incomingArrivals.any { abs(it - inStrike) <= 40 }
         // Stamped true double drop: both landings are verified stored drops by construction
         // (guard re-verifies), so its cue is payoff-derived, not a deep-skip opening gamble.
-        val trueDD = move == DjTechnique.DOUBLE_DROP &&
+        val trueDD = plan.choreography?.technique?.signatureMove == DjTechnique.DOUBLE_DROP &&
             plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
         val resolvesBuild = outgoingBuildEnds.any { abs(TrackSignalOps.musicalArrivalAt(out, it) - outStrike) <= 40 }
         val strikePhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 }
