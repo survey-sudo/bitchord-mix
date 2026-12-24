@@ -112,7 +112,7 @@ internal object CraftPlanner {
      * with; used only to prefer such loops for HOOK_BUILD_DROP, never to admit new ones.
      */
     fun loopIsolation(track: TrackAnalysisV3, startMs: Long, endMs: Long): Float {
-        val v = track.vocalPresence50fps
+        val v = track.vocalPresence50fps.toFloatArray()
         if (v.isEmpty() || endMs <= startMs) return 0f
         fun meanMs(a: Long, b: Long): Float {
             val lo = (a / 20).toInt().coerceIn(0, v.size); val hi = (b / 20).toInt().coerceIn(lo, v.size)
