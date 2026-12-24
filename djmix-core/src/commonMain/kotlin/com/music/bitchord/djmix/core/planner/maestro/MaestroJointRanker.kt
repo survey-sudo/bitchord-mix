@@ -492,17 +492,27 @@ internal object MaestroJointRanker {
             best == null || best.first.outgoingRhythmAt(best.first.overlapDurationMs.toDouble()) > fadeStartMs) }
         val safe = cleanFloors.filter { aligned(it.first) }.let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) } +
             cleanFloors.filterNot { aligned(it.first) }.let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) }
+        // When no floor is fully clean, a sustained married floor (eight bars heard together)
+        // still stands in for an unearned short swap: its measured clash costs already rank
+        // it against earned moves and other blends, but a 0.4-bar swap measuring clean over
+        // half a second must not outrank the blend the spec guarantees. With no such floor
+        // admitted, or a best move that is earned or sustained, the ordering is unchanged.
+        val sustainedFloors = floors.filter { (it.second.parts["bothAudibleBars"] ?: 0.0) >= 8.0 }
+            .let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) }
+        val bestIsShortOrStitch = best == null ||
+            (best.second.parts["bothAudibleBars"] ?: 0.0) < 2.0 || best.second.parts["stitch"] == 1.0
+        val floorPool = safe.ifEmpty { if (bestIsShortOrStitch) sustainedFloors else emptyList() }
         var hookDropCode: String? = null
         // First hook rejection from the upgrades gate below, captured as that gate evaluates; used only if no hook is kept.
         var firstHookRejection: String? = null
-        val result: List<Pair<TransitionPlanV1, CandidateScore>> = if (safe.isEmpty()) {
+        val result: List<Pair<TransitionPlanV1, CandidateScore>> = if (floorPool.isEmpty()) {
             hookDropCode = "no-safe-floor"
             ordinary + floors
-        } else if (best != null && !replaceable(best.first, best.second, safe.first().first)) {
+        } else if (best != null && !replaceable(best.first, best.second, floorPool.first().first)) {
             hookDropCode = "best-not-replaceable"
             ordinary + floors
         } else {
-            val replacement = safe.first()
+            val replacement = floorPool.first()
             val spaced = CraftPlanner.spaced(request)
             val tolerance = SessionPacer.policyForEnergy(request.mixEnergy).scoreTolerance
             // A verified arrival or prepared stem move within the existing variety margin
@@ -547,8 +557,8 @@ internal object MaestroJointRanker {
                 }
                 rejection == null
             }.sortedByDescending { (plan, score) -> score.total + craftBonus(plan) }
-            upgrades.sortedByDescending { aligned(it.first) } + earned + safe +
-                ordinary.filter { it !in earned } + floors.filter { it !in safe }
+            upgrades.sortedByDescending { aligned(it.first) } + earned + floorPool +
+                ordinary.filter { it !in earned } + floors.filter { it !in floorPool }
         }
         if (trace != null && ranked.indexOfFirst {
                 it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP
@@ -600,6 +610,24 @@ internal object MaestroJointRanker {
             (score.parts["bothAudibleBars"] ?: 0.0) >= MARRIED_AUDIBLE_SHARE * (craft.teaseBars + craft.carryBars)
     }
 
+    /**
+     * A swap both songs are barely heard together in needs a musical reason to stand in for
+     * the sustained blend: a verified drop it lands on (payoff-gated techniques only reach
+     * scoring with one, and arrival moves earn it by landing on the drop as A's build
+     * resolves), a measured natural fade, a hook build, or prepared stems. Anything else
+     * with under two shared audible bars is an abrupt cut by default, however clean its
+     * few hundred milliseconds measure.
+     */
+    private fun earnedShortSwap(plan: TransitionPlanV1, score: CandidateScore): Boolean {
+        if (plan.recipeParams["naturalFadeOut"] == 1.0) return true
+        if (plan.requiredStems.isNotEmpty()) return true
+        val move = plan.choreography ?: return false
+        return move.craft?.move == CraftMove.HOOK_BUILD_DROP ||
+            (move.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES &&
+                (score.parts["payoffScore"] ?: 0.0) >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE) ||
+            (move.technique in ARRIVAL_MOVES && (score.parts["song"] ?: 0.0) >= .04)
+    }
+
     private fun replaceable(plan: TransitionPlanV1, score: CandidateScore,
         replacement: TransitionPlanV1? = null): Boolean {
         val move = plan.choreography ?: return false
@@ -617,7 +645,14 @@ internal object MaestroJointRanker {
         val muffleVsMaskedFloor = move.technique == DjTechnique.MUFFLE_FILTER_OPEN &&
             replacement?.choreography?.craft?.move == CraftMove.MARRIED &&
             replacement.choreography?.craft?.mask?.vocalClash == true
-        val replaceable = move.longSweep || muffleVsMaskedFloor || plainBlend &&
+        // A short swap (under two bars both audible) with no earned reason does not replace
+        // the married floor the spec guarantees whenever the grids can be shared. The floor
+        // already carries the key/groove/vocal masks for its window; if no floor was
+        // admitted the swap stands unopposed, grids being the remaining excuse.
+        val shortSwapVsFloor = (score.parts["bothAudibleBars"] ?: 0.0) < 2.0 &&
+            replacement?.choreography?.craft?.move == CraftMove.MARRIED &&
+            !earnedShortSwap(plan, score)
+        val replaceable = move.longSweep || muffleVsMaskedFloor || shortSwapVsFloor || plainBlend &&
             (score.parts["stitch"] == 1.0 || move.outgoingLoopStartSec != null || !sixteen)
         if (!replaceable) return false
         // A full-length clean blend is not given up for a shorter arrangement that collapses the overlap.

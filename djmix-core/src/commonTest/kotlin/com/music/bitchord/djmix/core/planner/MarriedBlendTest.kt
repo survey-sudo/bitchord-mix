@@ -17,6 +17,7 @@ import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
@@ -96,6 +97,41 @@ class MarriedBlendTest {
             }
         }
         assertTrue(8 to 8 in seen && (8 to 4 in seen || 4 to 4 in seen), "$seen")
+    }
+
+    /**
+     * The reported pair's geometry (164.04 -> 130.03 BPM, WIDE): both grids are one steady
+     * line (every 80th-percentile jitter within 20 ms) with isolated stray detected beats
+     * (+55 ms on ~2% of non-downbeat beats). The married floor must still generate: a
+     * single stray beat in a 16-bar window once vetoed every anchor, leaving a 0.6 s swap
+     * as the only clean-scoring candidate.
+     */
+    @Test fun wideTempoMarriedSurvivesIsolatedStrayBeats() {
+        fun strayed(id: String, bpm: Double): TrackAnalysisV3 {
+            val t = track(id, bpm)
+            val beats = t.beatsMs.mapIndexed { i, ms -> if (i % 41 == 3 && i % 4 != 0) ms + 55 else ms }
+            return t.copy(beatsMs = beats)
+        }
+        val plans = married(strayed("a", 164.04), strayed("b", 130.03))
+        assertTrue(plans.isNotEmpty(),
+            "WIDE pair with a steady line and isolated stray beats must generate MARRIED")
+        assertTrue(plans.all {
+            val craft = assertNotNull(it.choreography?.craft)
+            craft.move == CraftMove.MARRIED && craft.teaseBars == 8 && craft.carryBars == 8
+        }, plans.map { it.planId }.toString())
+    }
+
+    @Test fun lyricSpansCountAsSingingForTheVocalMask() {
+        // Presence is silent on both fixtures, but both songs sing throughout: the ranker
+        // and verifier count lyric spans as active voices, so Tier 2 must resolve here too
+        // or the floor blends two lead vocals with no dip.
+        val spans = listOf(LyricPhraseSpan(0, 220_000))
+        val out = track("a", 100.0).copy(lyricSpans = spans)
+        val incoming = track("b", 130.03).copy(lyricSpans = spans)
+        val plans = married(out, incoming)
+        assertTrue(plans.isNotEmpty(), "vocal-masked married floor must still generate")
+        assertTrue(plans.all { assertNotNull(it.choreography?.craft).mask.vocalClash },
+            plans.map { it.planId }.toString())
     }
 
     @Test fun wideGapsOnlyGetTheLongestBlend() {

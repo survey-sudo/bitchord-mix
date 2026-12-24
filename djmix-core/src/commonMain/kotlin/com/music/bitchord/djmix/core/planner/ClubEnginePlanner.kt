@@ -749,9 +749,16 @@ internal object ClubEnginePlanner {
             val move = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true, deckBAutoTrimDb = trim,
                 craft = blend)
             val runway = (1000 * maxOf(8 * inBeatSec, move.trimRecoverySeconds(inBeatSec))).roundToLong()
-            // A held grid can still contain isolated bad beats. Require max jitter within spec over
-            // the full overlap (<= 15 ms looped, <= 20 ms unlooped) BEFORE soft floor/fade preferences
-            // so a clean phrase is never dropped in favour of a late phrase with a stray beat.
+            // Anchor evidence over the full overlap (<= 15 ms looped, <= 20 ms unlooped) BEFORE
+            // soft floor/fade preferences so a clean phrase is never dropped in favour of a late
+            // phrase with a stray beat. For unlooped blends the evidence is the robust pair
+            // SongPulse already defines: HELD (>= 80% of beats within 30 ms of one line) and
+            // jitterMs, the stray 80% of beats stay within, at most the limit. A single stray
+            // detected beat in a 16-bar window (peakJitter) must not veto every anchor of a
+            // steady-line song: an unlooped blend plays each beat once, and the long sweep's
+            // generation already admits HELD anchors on this evidence. Looped moves keep the
+            // peak check below because the same slice beats repeat every cycle. The rendered
+            // beat-lock evidence downstream (grid kick lags, verifier) is unchanged.
             val limit = if (looping) 15.0 else MARRIED_MAX_JITTER_MS
             fun SongPulse.At.usable(requirePeak: Boolean = true) =
                 evidence == SongPulse.Evidence.HELD && jitterMs <= limit && (!requirePeak || peakJitterMs <= limit)
@@ -795,7 +802,7 @@ internal object ClubEnginePlanner {
                     .filter { it.startMs - typical.outLeadMs >= exitFloor }
                     .mapNotNull { a ->
                         songA.at(a.startMs, a.startMs - typical.outLeadMs, a.startMs + carry * context.outBar)
-                            .takeIf { it.usable() }?.let { a to it }
+                            .takeIf { it.usable(requirePeak = false) }?.let { a to it }
                     }
                     .let { all -> all.filter { it.first.startMs >= landingFloor - carry * context.outBar }.ifEmpty { all } }
                     .let { all -> all.filter { it.first.startMs >= routineFloor }.ifEmpty { all } }
@@ -820,7 +827,7 @@ internal object ClubEnginePlanner {
                 .filter { CraftPlanner.landing(incoming, it, kind, trace) }
                 .mapNotNull { b ->
                     songB.at(b.startMs, b.startMs - typical.inLeadMs, b.startMs + carry * context.incomingBar)
-                        .takeIf { it.usable() }?.let { b to it }
+                        .takeIf { it.usable(requirePeak = false) }?.let { b to it }
                 }.take(MARRIED_ANCHORS)
             if (isHook && pulsesIn.isEmpty()) {
                 ht?.hit(if (inFloored.isEmpty()) "landings-below-floor" else "landings-pulse")
@@ -898,8 +905,17 @@ internal object ClubEnginePlanner {
                             CandidateGenerator.ENTRY_GROOVE_TAG.takeIf { groove != null && abs(pulseB.beatAtMs - groove) <= 40 }))
                     // Same key, vocal and bass handling as every other blend.
                     val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
-                    val worstBeatLag = AcousticMixVerifier.gridKickLags(request, frozen).maxOfOrNull { abs(it) }
-                    if (worstBeatLag != null && worstBeatLag > limit) {
+                    // Placement evidence, mirroring SongPulse.jitterMs: the lag 80% of the
+                    // coincidences stay within. The maximum over ~64 coincidences is set by
+                    // single stray detected beats in either grid, which the anchor evidence
+                    // above already tolerates at the same share. The rendered beat-lock
+                    // measurement (verifier kick lags, ranker alignment) is unchanged, and
+                    // looped moves keep the maximum below.
+                    val beatLags = AcousticMixVerifier.gridKickLags(request, frozen).map { abs(it) }.sorted()
+                    // Looped moves keep the maximum: the same slice beats repeat every cycle.
+                    val beatLagGate = if (looping) beatLags.maxOrNull()
+                        else beatLags.getOrNull(((beatLags.size - 1) * .8).toInt())
+                    if (beatLagGate != null && beatLagGate > limit) {
                         if (isHook) ht?.hit("pair-beat-lag")
                         continue
                     }

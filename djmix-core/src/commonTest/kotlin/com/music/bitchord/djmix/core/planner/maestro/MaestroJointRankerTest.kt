@@ -82,6 +82,67 @@ class MaestroJointRankerTest {
         assertEquals("muffle-in", plain.first().first.planId)
     }
 
+    /**
+     * The reported wide-tempo pair (164.04 -> 130.03 BPM, FESTIVAL): a 0.41-bar split-mid
+     * swap scored 0.62 while the 16-bar married floor, generated on the same grids, scored
+     * below zero on envelope-simulated clash costs. The swap has no earned reason, so the
+     * sustained floor stands in for it even though the floor is not fully clean.
+     */
+    @Test
+    fun wideGapShortSwapYieldsToSustainedMarriedFloor() {
+        val request = request()
+        val swap = entry("split-mid-swap", overlapMs = 6_314, total = .619,
+            technique = DjTechnique.SPLIT_MID_SWEEP, recipeId = "C2",
+            parts = mapOf("bothAudibleBars" to 0.41, "beforeBars" to 0.17, "afterBars" to 0.24,
+                "stitch" to 1.0))
+        val married = entry("married-8-8", overlapMs = 26_000, total = -.39,
+            craft = CraftBlend(CraftMove.MARRIED, 8, 8, TeaseMask(vocalClash = true)),
+            parts = mapOf("bothAudibleBars" to 15.93, "beforeBars" to 7.54, "afterBars" to 8.39,
+                "incomingLandingFit" to .72, "dualVocalCost" to -0.55,
+                "simulatedEnergyCost" to -0.45, "stitch" to 0.0))
+        val ordered = MaestroJointRanker.craftOrder(request, listOf(swap, married), null)
+        assertEquals("married-8-8", ordered.first().first.planId)
+    }
+
+    @Test
+    fun earnedDropNaturalFadeAndLoopRollKeepLeadOverSustainedFloor() {
+        val request = request()
+        fun marriedFloor() = entry("married-8-8", overlapMs = 26_000, total = -.39,
+            craft = CraftBlend(CraftMove.MARRIED, 8, 8, TeaseMask(vocalClash = true)),
+            parts = mapOf("bothAudibleBars" to 15.93, "beforeBars" to 7.54, "afterBars" to 8.39,
+                "incomingLandingFit" to .72, "dualVocalCost" to -0.55,
+                "simulatedEnergyCost" to -0.45, "stitch" to 0.0))
+        // Earned drop: a loop-roll slam landing on B's drop as A's build resolves.
+        val loopRoll = entry("loop-roll-drop", overlapMs = 6_314, total = .62,
+            technique = DjTechnique.LOOP_ROLL_DROP_SLAM, recipeId = "C2",
+            parts = mapOf("bothAudibleBars" to 0.41, "stitch" to 1.0, "song" to .04))
+        assertEquals("loop-roll-drop",
+            MaestroJointRanker.craftOrder(request, listOf(loopRoll, marriedFloor()), null)
+                .first().first.planId)
+        // Earned drop: a payoff-gated swap whose landing carries a verified payoff score.
+        val dropSwap = entry("drop-swap", overlapMs = 6_314, total = .62,
+            technique = DjTechnique.DROP_SWAP, recipeId = "S2",
+            parts = mapOf("bothAudibleBars" to 0.41, "stitch" to 1.0, "payoffScore" to .9))
+        assertEquals("drop-swap",
+            MaestroJointRanker.craftOrder(request, listOf(dropSwap, marriedFloor()), null)
+                .first().first.planId)
+        // A measured natural fade is the song's own ending, never replaced by the floor.
+        val naturalFade = entry("natural-fade", overlapMs = 6_314, total = .62,
+            recipeParams = mapOf("naturalFadeOut" to 1.0),
+            parts = mapOf("bothAudibleBars" to 0.41, "stitch" to 1.0))
+        assertEquals("natural-fade",
+            MaestroJointRanker.craftOrder(request, listOf(naturalFade, marriedFloor()), null)
+                .first().first.planId)
+        // Owner-approved ap4 shape: a loop-roll hype move heard together for 2.44 bars is
+        // not a short swap at all and keeps its lead without needing an earned signal.
+        val ap4Like = entry("loop-roll-ap4", overlapMs = 9_000, total = .62,
+            technique = DjTechnique.LOOP_ROLL_DROP_SLAM, recipeId = "C2",
+            parts = mapOf("bothAudibleBars" to 2.44, "stitch" to 1.0))
+        assertEquals("loop-roll-ap4",
+            MaestroJointRanker.craftOrder(request, listOf(ap4Like, marriedFloor()), null)
+                .first().first.planId)
+    }
+
     @Test
     fun cleanMarriedBlendsPreferLongerWithinTightScoreMargin() {
         val request = request()
