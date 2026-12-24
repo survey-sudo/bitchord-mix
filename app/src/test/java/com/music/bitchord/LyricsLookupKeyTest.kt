@@ -26,11 +26,20 @@ class LyricsLookupKeyTest {
         val cache = LyricsResultCache(capacity = 2)
         val lines = listOf(LyricLine(0L, "words"))
         cache[key()] = lines to LyricsSource.LRCLIB
-        cache[lyricsLookupKey("other", sources, order, false)] = null to null
+        cache[lyricsLookupKey("other", sources, order, false)] = lines to LyricsSource.GENIUS
         assertEquals(lines to LyricsSource.LRCLIB, cache[key()])
         // Touching key() above made "other" the eldest; a third entry evicts it.
-        cache[lyricsLookupKey("third", sources, order, false)] = null to null
+        cache[lyricsLookupKey("third", sources, order, false)] = lines to null
         assertEquals(lines to LyricsSource.LRCLIB, cache[key()])
+        org.junit.Assert.assertNull(cache[lyricsLookupKey("other", sources, order, false)])
+    }
+
+    @Test
+    fun `an empty result is never cached, so a failed moment cannot hide the lyrics`() {
+        val cache = LyricsResultCache()
+        cache[key()] = null to null
+        cache[lyricsLookupKey("other", sources, order, false)] = emptyList<LyricLine>() to LyricsSource.LRCLIB
+        org.junit.Assert.assertNull(cache[key()])
         org.junit.Assert.assertNull(cache[lyricsLookupKey("other", sources, order, false)])
     }
 

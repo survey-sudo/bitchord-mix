@@ -448,8 +448,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             manualLyricsJobs.values.forEach(Job::cancel)
             manualLyricsJobs.clear()
             lyricsProviderResults.clear()
-            _lyricsProviderStates.value =
-                LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
+            // As after a normal load, the picker finds the shown source in
+            // memory (FOUND, with its result) and every other source untouched
+            // (NOT_FETCHED, fetched online only if picked). The generation bump
+            // above already invalidates any in-flight manual choice for the
+            // previous track, exactly as a fresh lookup would.
+            _lyricsProviderStates.value = LyricsSource.entries.associateWith {
+                if (it == source) LyricsProviderState.FOUND else LyricsProviderState.NOT_FETCHED
+            }
+            if (source != null && lines != null) {
+                lyricsProviderResults[source] = LyricsRepository.Result(source, lines)
+            }
             lyricsJob?.cancel()
             _lyrics.value = lines
             _lyricsSource.value = source
@@ -4211,8 +4220,10 @@ internal fun lyricsLookupKey(
 
 /**
  * Completed lyrics lookups by [lyricsLookupKey], least-recently-used first
- * out. A null-lines entry is a finished miss under those settings, kept so a
- * preloaded track with no lyrics does not pay the round trips again either.
+ * out. Only results that have lines are kept: a lookup that came back empty
+ * may mean offline, a timeout or a rate-limited provider rather than
+ * "no lyrics", and caching that miss would hide the song's lyrics until
+ * eviction from both preload and the normal load path.
  */
 internal class LyricsResultCache(private val capacity: Int = 30) {
     private val entries = LinkedHashMap<List<Any>, Pair<List<LyricLine>?, LyricsSource?>>(16, 0.75f, true)
@@ -4220,6 +4231,7 @@ internal class LyricsResultCache(private val capacity: Int = 30) {
     operator fun get(key: List<Any>): Pair<List<LyricLine>?, LyricsSource?>? = entries[key]
 
     operator fun set(key: List<Any>, value: Pair<List<LyricLine>?, LyricsSource?>) {
+        if (value.first.isNullOrEmpty()) return
         entries[key] = value
         while (entries.size > capacity) entries.remove(entries.entries.first().key)
     }
