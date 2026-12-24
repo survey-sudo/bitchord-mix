@@ -15,14 +15,18 @@ object TeaseMaskResolver {
     private const val GROOVE_CLASH_THRESHOLD = .38
     private const val VOCAL_ACTIVE = .45f
     private const val VOCAL_CLASH_MAX_SEC = 1.2
+    private const val VOCAL_CLEAN_MAX_SEC = .8
+    private const val VOCAL_TRADE_MIN_EACH_SEC = 2.0
     private const val VOCAL_STEP_MS = 20.0
 
     fun resolve(out: TrackAnalysisV3, incoming: TrackAnalysisV3, plan: TransitionPlanV1): TeaseMask {
         if (plan.overlapDurationMs <= 0L) return TeaseMask()
+        val vocal = vocalTiers(out, incoming, plan)
         return TeaseMask(
             keyClash = keyClash(out, incoming, plan),
             grooveClash = grooveClash(out.craft, incoming.craft),
-            vocalClash = vocalClash(out, incoming, plan),
+            vocalClash = vocal.first,
+            vocalTrading = vocal.second,
         )
     }
 
@@ -101,18 +105,27 @@ object TeaseMaskResolver {
         return g >= GROOVE_CLASH_THRESHOLD
     }
 
-    private fun vocalClash(out: TrackAnalysisV3, incoming: TrackAnalysisV3, plan: TransitionPlanV1): Boolean {
+    /** Spec three-tier vocal policy: (submerged, trading) from one pass over the overlap. */
+    private fun vocalTiers(out: TrackAnalysisV3, incoming: TrackAnalysisV3, plan: TransitionPlanV1): Pair<Boolean, Boolean> {
         val duration = plan.overlapDurationMs.toDouble()
-        if (duration <= 0.0 || out.vocalPresence50fps.isEmpty() || incoming.vocalPresence50fps.isEmpty()) return false
+        if (duration <= 0.0 || out.vocalPresence50fps.isEmpty() || incoming.vocalPresence50fps.isEmpty()) return false to false
         var bothSec = 0.0
+        var outSec = 0.0
+        var inSec = 0.0
         var t = 0.0
         while (t < duration) {
             val a = TrackSignalOps.vocalAtMs(out, plan.outgoingRhythmAt(t)) ?: 0f
             val b = TrackSignalOps.vocalAtMs(incoming, plan.incomingAt(t)) ?: 0f
+            val step = VOCAL_STEP_MS / 1000.0
+            if (a > VOCAL_ACTIVE) outSec += step
+            if (b > VOCAL_ACTIVE) inSec += step
             // Alternating phrases never put both voices in the same frame/window.
-            if (a > VOCAL_ACTIVE && b > VOCAL_ACTIVE) bothSec += VOCAL_STEP_MS / 1000.0
+            if (a > VOCAL_ACTIVE && b > VOCAL_ACTIVE) bothSec += step
             t += VOCAL_STEP_MS
         }
-        return bothSec > VOCAL_CLASH_MAX_SEC
+        val submerged = bothSec > VOCAL_CLASH_MAX_SEC
+        val trading = !submerged && bothSec > VOCAL_CLEAN_MAX_SEC &&
+            outSec >= VOCAL_TRADE_MIN_EACH_SEC && inSec >= VOCAL_TRADE_MIN_EACH_SEC
+        return submerged to trading
     }
 }
