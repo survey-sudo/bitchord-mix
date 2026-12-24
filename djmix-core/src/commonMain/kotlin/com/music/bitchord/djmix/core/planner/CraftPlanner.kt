@@ -2,12 +2,16 @@ package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.*
 import com.music.bitchord.djmix.core.planner.maestro.SessionPacer
+import com.music.bitchord.djmix.core.analysis.CraftFeatureExtractor
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.abs
 
 /** Optional moves share the floor's phrase search and only enter the portfolio alongside a floor. */
 internal object CraftPlanner {
     private val loops = setOf(CraftMove.PHRASE_LOOP_CARRY, CraftMove.HOOK_BUILD_DROP)
+
+    /** The name playback history stores for a craft loop move (PairPreparer.recordCompletedPlan), or null for any other mix. */
+    fun loopMoveName(plan: TransitionPlanV1): String? = plan.choreography?.craft?.move?.takeIf { it in loops }?.name
 
     fun upgrades(request: PlannerRequest, gap: Double, trace: PlanTrace? = null): List<CraftBlend> {
         val hook = trace?.hookDrop
@@ -79,8 +83,23 @@ internal object CraftPlanner {
                     refusal == "forbidden_loop_low_hook_salience"
                 ) trace.hookDrop.noteLoop(loop)
             }
-            loop.bars in 1..2 && a.isPhraseStart(loop.startBar) && loop.startMs == a.barStartMs.getOrNull(loop.startBar) &&
-                loop.endMs == (a.barStartMs.getOrNull(end) ?: a.endMs) && loop.endMs > loop.startMs &&
+            // Beat-offset loops (pickup-beat starts) are hook-and-drop only: phrase alignment is
+            // replaced by beat alignment, verified against the track's measured beats. Loop-carry
+            // keeps the bar-aligned phrase rule untouched.
+            loop.bars in 1..2 &&
+                if (loop.startBeatInBar == 0) {
+                    a.isPhraseStart(loop.startBar) && loop.startMs == a.barStartMs.getOrNull(loop.startBar) &&
+                        loop.endMs == (a.barStartMs.getOrNull(end) ?: a.endMs)
+                } else {
+                    // Beat-offset cuts sit on their beat, moved at most two 20 ms frames plus a
+                    // half frame to a vocal valley at the beat itself (detector micro-adjust);
+                    // a valley hunted up to half a beat into the bar is refused here as before.
+                    drop && out.beatsMs.any {
+                        val d = loop.startMs - it
+                        abs(d) <= 50L
+                    }
+                } &&
+                loop.endMs > loop.startMs &&
                 loop.vocalClosure >= ForbiddenFxGuard.LOOP_MIN_VOCAL_CLOSURE &&
                 refusal == null &&
                 loop.score >= (if (drop) .75f else .72f) &&
@@ -88,6 +107,40 @@ internal object CraftPlanner {
                 abs(loop.endMs - loop.startMs - 240000.0 * loop.bars / out.bpm) <= 15
         }
     }
+
+    /**
+     * Phrase isolation of a loop span: a complete short phrase decays to near-silence at its end
+     * and is not sung straight into from the beat before, while a bar cut out of continuous
+     * singing stays loud at both edges. Same measure the detector reserves its isolated slot
+     * with; used only to prefer such loops for HOOK_BUILD_DROP, never to admit new ones.
+     */
+    fun loopIsolation(track: TrackAnalysisV3, startMs: Long, endMs: Long): Float {
+        val v = track.vocalPresence50fps.toFloatArray()
+        if (v.isEmpty() || endMs <= startMs) return 0f
+        fun meanMs(a: Long, b: Long): Float {
+            val lo = (a / 20).toInt().coerceIn(0, v.size); val hi = (b / 20).toInt().coerceIn(lo, v.size)
+            if (hi <= lo) return 0f
+            var sum = 0f; for (i in lo until hi) sum += v[i]
+            return sum / (hi - lo)
+        }
+        val end = meanMs(endMs - 150, endMs)
+        val beatMs = (endMs - startMs) / 4
+        val start150 = meanMs(startMs, startMs + 150)
+        var peak = 0f; var prePeak = 0f
+        val lo = (startMs / 20).toInt().coerceIn(0, v.size); val hi = (endMs / 20).toInt().coerceIn(lo, v.size)
+        for (i in lo until hi) if (v[i] > peak) peak = v[i]
+        val plo = ((startMs - beatMs) / 20).toInt().coerceIn(0, v.size)
+        for (i in plo until lo) if (v[i] > prePeak) prePeak = v[i]
+        fun clamp01(x: Float) = x.coerceIn(0f, 1f)
+        // Same entry rule as the detector: a start on a new voice attack (clear valley, then
+        // rise) is not held material from the louder syllable before it.
+        val entry = if (CraftFeatureExtractor.voiceAttackBoundary(v, startMs, beatMs.toLong())) 1f
+            else clamp01(1f - start150 / maxOf(prePeak, .30f))
+        return clamp01(1f - end / .35f) * clamp01(peak / .30f) * entry
+    }
+
+    fun loopIsolation(track: TrackAnalysisV3, loop: HookLoop): Float =
+        loopIsolation(track, loop.startMs, loop.endMs)
 
     fun landing(track: TrackAnalysisV3, anchor: CraftAnchors.Anchor, move: CraftMove,
         trace: PlanTrace? = null): Boolean {
@@ -101,14 +154,18 @@ internal object CraftPlanner {
         val payoff = b.payoffs.firstOrNull { it.bar == i }
         return when (move) {
             CraftMove.HOOK_BUILD_DROP -> {
-                // One stepwise evaluation in the original conjunct order; negated comparisons keep
-                // NaN scores/tensions/rises rejecting exactly as the original predicate did.
+                // The detector's DROP label is the verified-drop verdict: it already requires the
+                // sustained sub-bass return and bass continuity, at the composite threshold for a
+                // built drop or at the section-hinted floor for one that cuts in. Re-gating the
+                // composite score here refused every hinted drop by construction, and a .5 tension
+                // floor contradicted the spec's positive-build requirement for this move. What stays
+                // is the spec's own pair: the sub-bass return (5.6 dB = the detector's sub-term
+                // floor) and a build that actually rises. Negated comparisons keep NaN rejecting.
                 val rejection = when {
                     payoff == null -> "landing-missing"
                     payoff?.kind != PayoffKind.DROP -> "landing-kind"
-                    !((payoff?.score ?: 0f) >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE) -> "landing-score"
-                    !((payoff?.buildTension ?: 0f) >= .5f) -> "landing-tension"
                     !((payoff?.subRiseDb ?: 0f) >= 5.6f) -> "landing-subrise"
+                    !((payoff?.buildTension ?: 0f) > 0f) -> "landing-tension"
                     else -> null
                 }
                 if (trace != null) {

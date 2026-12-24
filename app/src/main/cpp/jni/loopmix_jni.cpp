@@ -683,11 +683,35 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetVc110Deck(
   deck.riserImpactEnabled = riserImpactEnabled == JNI_TRUE;
   deck.riserImpactFrame = riserImpactFrame;
   deck.muffleWarmth = std::isfinite(muffleWarmth) ? std::clamp(muffleWarmth, 0.f, 1.f) : 1.f;
-  deck.microCrossfadeMs = std::isfinite(microCrossfadeMs) ? std::clamp(microCrossfadeMs, 4.0, 32.0) : 5.0;
+  deck.microCrossfadeMs = std::isfinite(microCrossfadeMs) ? std::clamp(microCrossfadeMs, 4.0, 500.0) : 5.0;
   deck.loopStartFrame = loopStartFrame;
   deck.loopEndFrame = loopEndFrame;
   deck.loopReleaseFrame = loopReleaseFrame;
   deck.lowCutSkirt = lowCutSkirt == JNI_TRUE;
+  return renderer->setVc108Rack(config) ? JNI_TRUE : JNI_FALSE;
+}
+
+// Riser-chop scheduled repeats: additive setter alongside vc110 sound design.
+// Empty arrays clear the schedule (steady whole-loop repeats, legacy playback).
+JNIEXPORT jboolean JNICALL
+Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetLoopSchedule(
+    JNIEnv* env, jclass, jlong handle, jint index, jlongArray ends, jlongArray seams) {
+  if (handle == 0 || index < 0 || index > 1) return JNI_FALSE;
+  auto* renderer = From(handle);
+  auto config = renderer->vc108RackSettings();
+  auto& deck = config.decks[index];
+  auto read = [&](jlongArray arr, std::vector<int64_t>& out) {
+    out.clear();
+    if (!arr) return;
+    const jsize n = env->GetArrayLength(arr);
+    if (n <= 0) return;
+    std::vector<jlong> buf;
+    buf.resize(static_cast<size_t>(n));
+    env->GetLongArrayRegion(arr, 0, n, buf.data());
+    for (jlong v : buf) out.push_back(int64_t(v));
+  };
+  read(ends, deck.loopScheduleEnds);
+  read(seams, deck.loopScheduleSeams);
   return renderer->setVc108Rack(config) ? JNI_TRUE : JNI_FALSE;
 }
 

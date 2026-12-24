@@ -305,10 +305,15 @@ jobs:
                       /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
           df -h /
 
-      - uses: actions/setup-java@v4
-        with:
-          java-version: '21'
-          distribution: temurin
+      # The runner image ships Temurin 21; downloading it again broke every build on 24 Dec when
+      # the download host answered with an HTML error page. Fail loudly if the image ever drops it.
+      - name: Use the runner's own Java 21
+        run: |
+          set -euo pipefail
+          test -x "${JAVA_HOME_21_X64:?no preinstalled JDK 21 on this runner}/bin/javac"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          "$JAVA_HOME_21_X64/bin/java" -version
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -352,15 +357,27 @@ jobs:
           DIR="$RUNNER_TEMP/robolectric-deps"
           mkdir -p "$DIR"
           JAR="$DIR/android-all-instrumented-14-robolectric-10818077-i7.jar"
-          URL="https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented/14-robolectric-10818077-i7/android-all-instrumented-14-robolectric-10818077-i7.jar"
+          # Google's Maven Central mirror first: repo1.maven.org answers 429 to busy callers, and
+          # the old retry loop could then sit here for over an hour. Same pinned checksum for both.
+          JAR_PATH="org/robolectric/android-all-instrumented/14-robolectric-10818077-i7/android-all-instrumented-14-robolectric-10818077-i7.jar"
+          MIRRORS="https://maven-central.storage-download.googleapis.com/maven2 https://repo1.maven.org/maven2"
           SHA512="7cdc0b1306e7865f1acd25a363073149654caee5b8e278c5ae37ff4724185724eff39f0b0111800b521e640bb28698d9d2e655134a801569a0f07470e7b5f455"
           if [ -f "$JAR" ] && echo "$SHA512  $JAR" | sha512sum -c - >/dev/null 2>&1; then
             echo "Robolectric SDK 34 jar already present and checksum-verified (cache hit)."
           else
-            rm -f "$JAR.tmp"
-            curl -fL --retry 8 --retry-all-errors --retry-delay 5 --connect-timeout 30 --speed-limit 100000 --speed-time 30 --max-time 600 -o "$JAR.tmp" "$URL"
-            echo "$SHA512  $JAR.tmp" | sha512sum -c -
-            mv "$JAR.tmp" "$JAR"
+            for attempt in 1 2 3; do
+              for mirror in $MIRRORS; do
+                rm -f "$JAR.tmp"
+                if curl -fL --connect-timeout 20 --speed-limit 200000 --speed-time 20 --max-time 240 -o "$JAR.tmp" "$mirror/$JAR_PATH" \
+                    && echo "$SHA512  $JAR.tmp" | sha512sum -c -; then
+                  mv "$JAR.tmp" "$JAR"
+                  break 2
+                fi
+                echo "Attempt $attempt from $mirror failed; trying the next source."
+                sleep 5
+              done
+            done
+            [ -f "$JAR" ] || { echo "::error::Robolectric SDK 34 jar could not be fetched from any source."; exit 1; }
           fi
           echo "ROBOLECTRIC_OFFLINE_DIR=$DIR" >> "$GITHUB_ENV"
           ls -l "$JAR"
@@ -533,10 +550,15 @@ jobs:
                       /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
           df -h /
 
-      - uses: actions/setup-java@v4
-        with:
-          java-version: '21'
-          distribution: temurin
+      # The runner image ships Temurin 21; downloading it again broke every build on 24 Dec when
+      # the download host answered with an HTML error page. Fail loudly if the image ever drops it.
+      - name: Use the runner's own Java 21
+        run: |
+          set -euo pipefail
+          test -x "${JAVA_HOME_21_X64:?no preinstalled JDK 21 on this runner}/bin/javac"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          "$JAVA_HOME_21_X64/bin/java" -version
 
       - uses: gradle/actions/setup-gradle@v4
         with:
