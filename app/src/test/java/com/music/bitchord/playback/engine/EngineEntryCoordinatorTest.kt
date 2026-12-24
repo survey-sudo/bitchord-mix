@@ -25,6 +25,7 @@ import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalyzer
+import io.mockk.clearAllMocks
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -135,6 +136,12 @@ class EngineEntryCoordinatorTest {
         shadowOf(Looper.getMainLooper()).idle()
         Thread.sleep(30)
         Speaker.reset()
+        // MockK's registry holds answers lambdas (capturing Rig -> this instance -> the
+        // 34.6 MB sourceLeft arrays) with strong values: every test instance stays reachable
+        // for the whole shared transport JVM unless the registry is cleared here.
+        clearAllMocks()
+        sourceLeft.clear()
+        songs.clear()
         unmockkAll()
         dir.deleteRecursively()
     }
