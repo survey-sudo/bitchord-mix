@@ -448,8 +448,9 @@ class OrtStemEngine(
 
         /**
          * SCNet workers. A caller still passing the old hard cap of 2 is raised to the device
-         * ceiling (2..4) so an 8-core phone is not stuck on the outdated 2-thread limit.
-         * An explicit request above 2 is kept and clamped to 4.
+         * ceiling (2..4, derived from the available processors) so an 8-core phone is not stuck on
+         * the outdated 2-thread limit. An explicit request above 2 is kept and clamped to 4 and to
+         * that ceiling.
          * (Honoring AutomixPerformanceMode exactly is staged on test/stem-thread-modes
          * pending a phone A/B; Balanced must not silently drop 4→2 threads here.)
          */
@@ -472,7 +473,7 @@ class OrtStemEngine(
         ): Int {
             val ceiling = processors.coerceIn(2, 4)
             val asked = if (requested <= 2) ceiling else requested
-            return asked.coerceIn(2, 4)
+            return asked.coerceIn(2, 4).coerceAtMost(ceiling)
         }
     }
 }
