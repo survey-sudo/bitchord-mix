@@ -10,6 +10,9 @@ import kotlin.math.abs
 internal object CraftPlanner {
     private val loops = setOf(CraftMove.PHRASE_LOOP_CARRY, CraftMove.HOOK_BUILD_DROP)
 
+    /** The name playback history stores for a craft loop move (PairPreparer.recordCompletedPlan), or null for any other mix. */
+    fun loopMoveName(plan: TransitionPlanV1): String? = plan.choreography?.craft?.move?.takeIf { it in loops }?.name
+
     fun upgrades(request: PlannerRequest, gap: Double, trace: PlanTrace? = null): List<CraftBlend> {
         val hook = trace?.hookDrop
         hook?.stage = "craft"
