@@ -625,7 +625,9 @@ internal object MaestroJointRanker {
         return move.craft?.move == CraftMove.HOOK_BUILD_DROP ||
             (move.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES &&
                 (score.parts["payoffScore"] ?: 0.0) >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE) ||
-            (move.technique in ARRIVAL_MOVES && (score.parts["song"] ?: 0.0) >= .04)
+            // Arrival moves earn the song credit only by landing on B's drop (DOUBLE_DROP
+            // scores .05 x tempoFit there, so any positive credit counts, not a fixed bar).
+            (move.technique in ARRIVAL_MOVES && (score.parts["song"] ?: 0.0) > 0.0)
     }
 
     private fun replaceable(plan: TransitionPlanV1, score: CandidateScore,

@@ -126,6 +126,14 @@ class MaestroJointRankerTest {
         assertEquals("drop-swap",
             MaestroJointRanker.craftOrder(request, listOf(dropSwap, marriedFloor()), null)
                 .first().first.planId)
+        // Earned drop: DOUBLE_DROP landing on the drop scores .05 x tempoFit (< .04 when
+        // the tempo fit is stretched); any positive credit still proves the landing.
+        val doubleDrop = entry("double-drop", overlapMs = 6_314, total = .62,
+            technique = DjTechnique.DOUBLE_DROP, recipeId = "S2",
+            parts = mapOf("bothAudibleBars" to 1.73, "stitch" to 1.0, "song" to .0373))
+        assertEquals("double-drop",
+            MaestroJointRanker.craftOrder(request, listOf(doubleDrop, marriedFloor()), null)
+                .first().first.planId)
         // A measured natural fade is the song's own ending, never replaced by the floor.
         val naturalFade = entry("natural-fade", overlapMs = 6_314, total = .62,
             recipeParams = mapOf("naturalFadeOut" to 1.0),
