@@ -165,7 +165,22 @@ class UnifiedMixEnergyTest {
 
     @Test
     fun doubleDropSolvesBothArrivalsAtStrikeAndRollRequiresAnExecutableWindow() {
-        val base = request()
+        val base = request().let { req ->
+            // A true double drop needs stored, breakdown-backed drops on both songs.
+            fun craft(arrival: Long) = com.music.bitchord.djmix.core.contracts.CraftFeaturesV1(
+                barStartMs = (0 until 110).map { it * 2_000L }, endMs = 220_000L,
+                phraseOffset = 0, phraseOffset8 = 0, phraseConfidence = 1f,
+                subDb = List(110) { -20f }, lowMidDb = List(110) { -20f }, midDb = List(110) { -20f },
+                highDb = List(110) { -24f }, rmsDb = List(110) { -14f }, onsetRate = List(110) { 4f },
+                vocal = List(110) { 0f }, payoff = List(110) { 0f }, coreRmsDb = -14f,
+                payoffs = listOf(com.music.bitchord.djmix.core.contracts.PayoffBar(
+                    bar = (arrival / 2_000).toInt(), timeMs = arrival,
+                    kind = com.music.bitchord.djmix.core.contracts.PayoffKind.DROP,
+                    score = .8f, subRiseDb = 20f, buildTension = .8f)),
+            )
+            req.copy(outTrack = req.outTrack.copy(craft = craft(192_000L)),
+                inTrack = req.inTrack.copy(craft = craft(32_000L)))
+        }
         val plan = assertNotNull(ClubEnginePlanner.generateCandidates(base, catalog).candidates.firstOrNull {
             it.choreography?.technique == DjTechnique.DOUBLE_DROP
         })

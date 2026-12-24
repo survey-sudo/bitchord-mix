@@ -1,0 +1,134 @@
+package com.music.bitchord.djmix.core.planner
+
+import com.music.bitchord.djmix.core.contracts.*
+import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
+import kotlin.math.abs
+import kotlin.math.roundToLong
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class TrueDoubleDropPlannerTest {
+
+    private fun track(
+        id: String, bpm: Double, payoffBar: Int, payoffKind: PayoffKind = PayoffKind.DROP,
+        key: String = "8A", keyConfidence: Float = .9f,
+    ): TrackAnalysisV3 {
+        val duration = 240_000L
+        val beatMs = 60_000.0 / bpm
+        val beats = (0 until (duration / beatMs).toInt()).map { (it * beatMs).roundToLong() }
+        val downbeats = beats.filterIndexed { index, _ -> index % 4 == 0 }
+        val payoffMs = downbeats[payoffBar]
+        val bars = downbeats.size
+        val craft = CraftFeaturesV1(
+            barStartMs = downbeats, endMs = duration,
+            phraseOffset = 0, phraseOffset8 = 0, phraseConfidence = 1f,
+            subDb = List(bars) { -20f }, lowMidDb = List(bars) { -20f }, midDb = List(bars) { -20f },
+            highDb = List(bars) { -24f }, rmsDb = List(bars) { -14f }, onsetRate = List(bars) { 4f },
+            vocal = List(bars) { 0f }, payoff = List(bars) { 0f }, coreRmsDb = -14f,
+            payoffs = listOf(PayoffBar(
+                bar = payoffBar, timeMs = payoffMs, kind = payoffKind,
+                score = .8f, subRiseDb = 20f, buildTension = .8f)),
+        )
+        return TrackAnalysisV3(
+            trackId = id, durationMs = duration, analysisLevel = AnalysisLevel.FULL, bpm = bpm,
+            gridConfidence = .95f, beatsMs = beats, downbeatsMs = downbeats, audibleEndMs = duration,
+            vocalPresence50fps = List((duration / 20).toInt()) { 0f },
+            keyCamelot = key, keyConfidence = keyConfidence,
+            perBeatSubBassRmsDb = List(beats.size) { -18f },
+            energyCurve = List(128) { .75f },
+            craft = craft,
+            structure = SongStructureV3(
+                phrases = downbeats.filterIndexed { index, _ -> index % 8 == 0 }
+                    .mapIndexed { index, ms -> PhraseBoundaryV3(ms, index * 8, confidence = .95f) },
+                drops = listOf(DropEventV3(payoffMs, barIndex = payoffBar, strength = .9f)),
+                sections = listOf(
+                    StructureSectionV3(0, payoffMs, type = SectionType.BUILD, energy = .7f, loopable = true),
+                    StructureSectionV3(payoffMs, duration, type = SectionType.DROP, energy = .9f),
+                ),
+            ),
+        )
+    }
+
+    private fun request(
+        out: TrackAnalysisV3 = track("a", 120.0, payoffBar = 80),
+        incoming: TrackAnalysisV3 = track("b", 126.0, payoffBar = 20),
+    ) = PlannerRequest(1, out, incoming, djLevel = DjLevel.FESTIVAL, positionMs = 20_000,
+        preferNoStemVariant = true, mixEnergy = 85)
+
+    private fun doubleDrop(request: PlannerRequest) =
+        ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+            .firstOrNull { it.choreography?.technique == DjTechnique.DOUBLE_DROP }
+
+    @Test fun verifiedPairProducesTheSharedDropShape() {
+        val request = request()
+        val outPayoff = 160_000L
+        val inPayoff = request.inTrack.downbeatsMs[20]
+        val plan = assertNotNull(doubleDrop(request), "true double drop offered for a verified pair")
+        assertEquals(1.0, plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM])
+        // 8 bars of muffled pre-roll + 12 bars of carry-out at A's native bar length (2 s).
+        assertEquals(40_000L, plan.overlapDurationMs)
+        assertEquals(2_000L, plan.barDurationMs)
+        val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
+        assertEquals(16_000.0, strike, 1.0)
+        assertTrue(abs(plan.outgoingAt(strike) - outPayoff) <= 40.0,
+            "A drop at strike: ${plan.outgoingAt(strike)}")
+        assertTrue(abs(plan.incomingAt(strike) - inPayoff) <= 40.0,
+            "B drop at strike: ${plan.incomingAt(strike)} vs $inPayoff")
+        assertTrue(abs(plan.frozenExitMs - (outPayoff - 16_000)) <= 100L, "exit ${plan.frozenExitMs}")
+        val expectedCue = inPayoff - (16_000.0 * 120.0 / 126.0).roundToLong()
+        assertTrue(abs(plan.frozenEntryMs - expectedCue) <= 100L,
+            "cue ${plan.frozenEntryMs} vs $expectedCue")
+        val move = assertNotNull(plan.choreography)
+        val glide = assertNotNull(move.tempoGlide)
+        assertEquals(1.0, glide.outgoingRate, 1e-9)
+        assertEquals(120.0 / 126.0, glide.incomingRate, 1e-9)
+        assertEquals(24.0, glide.settleSeconds, 1e-6)
+        assertEquals(1.0, move.outgoingRate, 1e-9)
+        assertEquals(120.0 / 126.0, move.incomingRate, 1e-9)
+        assertNotNull(ForbiddenFxGuard.guardPlan(request, plan))
+    }
+
+    @Test fun unverifiedPairsGetNoDoubleDropButKeepOtherMoves() {
+        val verified = request()
+        val wide = request(incoming = track("b", 140.0, payoffBar = 20))
+        assertNull(doubleDrop(wide), "tempo gap beyond 6% folds no true double drop")
+        val clashing = request(incoming = track("b", 126.0, payoffBar = 20, key = "2A"))
+        assertNull(doubleDrop(clashing), "confident key clash folds no true double drop")
+        val chorusOnly = request(incoming = track("b", 126.0, payoffBar = 20, payoffKind = PayoffKind.CHORUS_PAYOFF))
+        assertNull(doubleDrop(chorusOnly), "a chorus payoff is not a drop")
+        for (req in listOf(wide, clashing, chorusOnly)) {
+            assertTrue(ClubEnginePlanner.generateCandidates(req, BuiltInRecipeCatalog.entries)
+                .candidates.isNotEmpty(), "other moves still serve the pair")
+        }
+        assertNotNull(doubleDrop(verified))
+    }
+
+    @Test fun nonGlideRefusalStillGuardsFrozenLegacyPlans() {
+        val request = request()
+        val plan = assertNotNull(doubleDrop(request))
+        val legacy = plan.copy(choreography = requireNotNull(plan.choreography).copy(tempoGlide = null))
+        assertNull(MusicalEventAlignment.nonGlideDoubleDropRefusal(request, legacy, requireTransient = false))
+        assertEquals("double-drop-transient-evidence-unavailable",
+            MusicalEventAlignment.nonGlideDoubleDropRefusal(request, legacy, requireTransient = true))
+
+        fun measured(lagMs: Double) = legacy.copy(acousticVerification = AcousticVerificationReport(
+            gates = AcousticGate.entries.associateWith { true },
+            metrics = mapOf("doubleDropStrikeTransientLagMs" to lagMs, "doubleDropStrikeTransientObservations" to 1.0),
+            source = AcousticProbeSource.NATIVE_PCM, verdict = AcousticVerdict.PASSED))
+
+        assertNull(MusicalEventAlignment.nonGlideDoubleDropRefusal(request, measured(5.0), requireTransient = true))
+        assertEquals("double-drop-transient-misalignment",
+            MusicalEventAlignment.nonGlideDoubleDropRefusal(request, measured(35.0), requireTransient = true))
+        assertEquals("double-drop-transient-evidence-unavailable",
+            MusicalEventAlignment.nonGlideDoubleDropRefusal(request,
+                measured(5.0).let { it.copy(acousticVerification = it.acousticVerification!!.copy(source = AcousticProbeSource.ENVELOPE_SIMULATION)) },
+                requireTransient = true))
+        val offBeat = measured(5.0).copy(recipeParams = plan.recipeParams +
+            (MusicalEventAlignment.IN_SOURCE_MS to 13_000.0))
+        assertEquals("double-drop-downbeat-landing",
+            MusicalEventAlignment.nonGlideDoubleDropRefusal(request, offBeat, requireTransient = true))
+    }
+}

@@ -1,6 +1,9 @@
 package com.music.bitchord.djmix.core.recipes
 
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
+import com.music.bitchord.djmix.core.contracts.EnvelopeLane
+import com.music.bitchord.djmix.core.contracts.GateFxParams
+import com.music.bitchord.djmix.core.contracts.ScriptFxParams
 import com.music.bitchord.djmix.core.contracts.CraftBlend
 import com.music.bitchord.djmix.core.contracts.CraftFeaturesV1
 import com.music.bitchord.djmix.core.contracts.CraftMove
@@ -445,6 +448,96 @@ class ForbiddenFxGuardTest {
         assertTrue(candidates.isNotEmpty(), "other moves still planned")
         assertTrue(candidates.none { it.choreography?.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES },
             "no drop move fires without a real B drop: ${candidates.map { it.choreography?.technique }}")
+    }
+
+    @Test fun trueDoubleDropNeedsVerifiedDropsOnBothSides() {
+        // The owner's reference incoming drop: score .56 (below the single-drop floor)
+        // but a stored DROP with a 21 dB sub rise after a build. It must verify here.
+        val ownerLike = track("b", bpm = 122.0, durationMs = 200_000L, craft = craft(bars = 100, payoffs = listOf(
+            PayoffBar(bar = 20, timeMs = 42_000, kind = PayoffKind.DROP, score = .56f, subRiseDb = 21f, buildTension = .54f),
+            PayoffBar(bar = 30, timeMs = 62_000, kind = PayoffKind.CHORUS_PAYOFF, score = .95f, subRiseDb = 21f, buildTension = .9f),
+            PayoffBar(bar = 40, timeMs = 82_000, kind = PayoffKind.DROP, score = .9f, subRiseDb = 4f, buildTension = .9f),
+            PayoffBar(bar = 50, timeMs = 102_000, kind = PayoffKind.DROP, score = .9f, subRiseDb = 21f, buildTension = 0f),
+        )))
+        val verified = ForbiddenFxGuard.verifiedDoubleDrops(ownerLike, outgoingSide = false)
+        assertEquals(listOf(42_000L), verified.map { it.timeMs })
+        assertTrue(ForbiddenFxGuard.hasVerifiedDoubleDrop(ownerLike, 42_050L, outgoingSide = false))
+        assertFalse(ForbiddenFxGuard.hasVerifiedDoubleDrop(ownerLike, 62_000L, outgoingSide = false))
+        assertFalse(ForbiddenFxGuard.hasVerifiedDoubleDrop(ownerLike, 82_000L, outgoingSide = false))
+        assertFalse(ForbiddenFxGuard.hasVerifiedDoubleDrop(ownerLike, 102_000L, outgoingSide = false))
+        // Deep incoming drops and short outgoing runways do not verify.
+        val deep = track("b", bpm = 120.0, durationMs = 100_000L, craft = craft(bars = 50, payoffs = listOf(
+            PayoffBar(bar = 35, timeMs = 70_000, kind = PayoffKind.DROP, score = .9f, subRiseDb = 21f, buildTension = .9f),
+        )))
+        assertTrue(ForbiddenFxGuard.verifiedDoubleDrops(deep, outgoingSide = false).isEmpty())
+        assertTrue(ForbiddenFxGuard.verifiedDoubleDrops(deep, outgoingSide = true).isNotEmpty())
+
+        val outTrack = track("a", bpm = 129.0, durationMs = 200_000L, craft = craft(bars = 100, payoffs = listOf(
+            PayoffBar(bar = 70, timeMs = 143_000, kind = PayoffKind.DROP, score = .73f, subRiseDb = 34f, buildTension = .94f),
+        )))
+        assertTrue(ForbiddenFxGuard.doubleDropPairVerified(outTrack, ownerLike))
+        // Tempo gap beyond about 6% or a confident key clash ends the pair.
+        assertFalse(ForbiddenFxGuard.doubleDropPairVerified(outTrack, ownerLike.copy(bpm = 140.0)))
+        assertFalse(ForbiddenFxGuard.doubleDropPairVerified(outTrack, ownerLike.copy(keyCamelot = "2A")))
+        // Below the key-evidence floor the (unknown) keys do not block.
+        assertTrue(ForbiddenFxGuard.doubleDropPairVerified(outTrack,
+            ownerLike.copy(keyCamelot = "2A", keyConfidence = .1f)))
+        assertFalse(ForbiddenFxGuard.doubleDropPairVerified(ownerLike.copy(craft = craft(bars = 100)), ownerLike))
+    }
+
+    @Test fun doubleDropGuardRefusesUnstampedAndUnverifiedPlans() {
+        val outTrack = track("a", bpm = 120.0, durationMs = 200_000L, craft = craft(bars = 100, payoffs = listOf(
+            PayoffBar(bar = 70, timeMs = 140_000, kind = PayoffKind.DROP, score = .8f, subRiseDb = 20f, buildTension = .8f),
+        )))
+        val inTrack = track("b", bpm = 120.0, durationMs = 200_000L, craft = craft(bars = 100, payoffs = listOf(
+            PayoffBar(bar = 20, timeMs = 40_000, kind = PayoffKind.DROP, score = .56f, subRiseDb = 21f, buildTension = .54f),
+        )))
+        val request = PlannerRequest(1, outTrack, inTrack, djLevel = DjLevel.FESTIVAL,
+            positionMs = 0, preferNoStemVariant = true)
+        val base = plan(DjTechnique.DOUBLE_DROP, level = DjLevel.FESTIVAL, recipeParams = mapOf(
+            com.music.bitchord.djmix.core.planner.MusicalEventAlignment.OUT_SOURCE_MS to 140_000.0,
+            com.music.bitchord.djmix.core.planner.MusicalEventAlignment.IN_SOURCE_MS to 40_000.0,
+        ))
+        assertNull(ForbiddenFxGuard.guardPlan(request, base), "unstamped double drop is refused")
+        val stamped = base.copy(recipeParams = base.recipeParams + (ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM to 1.0))
+        val admitted = assertNotNull(ForbiddenFxGuard.guardPlan(request, stamped))
+        assertEquals(1.0, admitted.recipeParams[ForbiddenFxGuard.DROP_PAYOFF_VERIFIED_PARAM])
+        val wrongLanding = stamped.copy(recipeParams = stamped.recipeParams +
+            (com.music.bitchord.djmix.core.planner.MusicalEventAlignment.IN_SOURCE_MS to 60_000.0))
+        assertNull(ForbiddenFxGuard.guardPlan(request, wrongLanding), "stamped but unverified landing is refused")
+        val noOutDrop = request.copy(outTrack = outTrack.copy(craft = craft(bars = 100)))
+        assertNull(ForbiddenFxGuard.guardPlan(noOutDrop, stamped), "both sides must verify")
+    }
+
+    @Test fun scheduledGateChopIsAllowedOnlyOnStampedTrueDoubleDrops() {
+        fun script(peak: Float, first: Double, last: Double, division: Float = 2f, stutter: Boolean = false,
+            laneDeck: DeckTarget = DeckTarget.OUT) = TransitionScriptV1(
+            planId = "gate-test", generation = 1, sampleRateHz = 48_000,
+            outRegion = com.music.bitchord.djmix.core.contracts.AudioRegionRef(DeckTarget.OUT, "a", 0, 200_000, 48_000),
+            inRegion = com.music.bitchord.djmix.core.contracts.AudioRegionRef(DeckTarget.IN, "b", 0, 200_000, 48_000),
+            envelopes = listOf(EnvelopeLane(laneDeck, EnvelopeKind.GATE_DEPTH,
+                listOf(0.0, first, (first + last) / 2, last, 20.0), listOf(0f, peak * .5f, peak, peak * .5f, 0f))),
+            fxParams = ScriptFxParams(gate = GateFxParams(enabled = true, deck = laneDeck, beatSec = .5,
+                divisionStepsPerBeat = division, isStutter = stutter, depthPeak = peak, rampBars = 2.0)),
+        )
+        val stamped = plan(DjTechnique.DOUBLE_DROP, level = DjLevel.FESTIVAL, recipeParams = mapOf(
+            ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM to 1.0,
+        ), overlapMs = 40_000, swapMs = 16_000)
+        // Strike at 16 s, bar 2 s: the scheduled window is [10 s, 14 s].
+        assertNull(ForbiddenFxGuard.scheduledGateRefusal(stamped, script(.95f, 10.0, 14.0)))
+        assertEquals("forbidden_unearned_gate_chop",
+            ForbiddenFxGuard.scheduledGateRefusal(stamped.copy(recipeParams = emptyMap()), script(.95f, 10.0, 14.0)))
+        assertEquals("forbidden_unearned_gate_chop",
+            ForbiddenFxGuard.scheduledGateRefusal(stamped, script(.95f, 8.0, 14.0)))
+        assertEquals("forbidden_unearned_gate_chop",
+            ForbiddenFxGuard.scheduledGateRefusal(stamped, script(.95f, 10.0, 15.5)))
+        assertEquals("forbidden_unearned_gate_chop",
+            ForbiddenFxGuard.scheduledGateRefusal(stamped, script(.95f, 10.0, 14.0, stutter = true)))
+        assertEquals("forbidden_unearned_gate_chop",
+            ForbiddenFxGuard.scheduledGateRefusal(stamped, script(.95f, 10.0, 14.0, division = 4f)))
+        // Today's swell gate (peak at most .55) is untouched, stamped or not.
+        assertNull(ForbiddenFxGuard.scheduledGateRefusal(stamped.copy(recipeParams = emptyMap()), script(.5f, 8.0, 15.9)))
+        assertNull(ForbiddenFxGuard.scheduledGateRefusal(stamped, script(.5f, 8.0, 15.9)))
     }
 
     @Test fun scoredDropMovesScaleTotalByTheRealPayoffAtLanding() {

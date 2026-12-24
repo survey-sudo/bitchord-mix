@@ -103,15 +103,15 @@ class SoftAdmissionRegressionTest {
             assertTrue(pool.all { it.frozenEntryMs in 24_000..windowEdge }, "energy=$energy: " +
                 pool.map { it.recipeName to it.frozenEntryMs })
         }
-        // Festival keeps its paired-arrival reach to B's drop, through the same soft pass.
+        // Festival paired-arrival reach now belongs only to a verified true double drop
+        // (stored drops on both songs); this pair has none, so no DOUBLE_DROP is placed
+        // and the opening ceiling holds for every technique through the soft pass.
         val festival = PlannerRequest(1, outgoingWithDrop(), incoming, djLevel = DjLevel.FESTIVAL,
             positionMs = 30_000, preferNoStemVariant = true, mixEnergy = 85, inDecodeRangeMs = range)
         val pool = ClubEnginePlanner.generateCandidates(festival, BuiltInRecipeCatalog.entries).candidates
-        val others = pool.filter { it.choreography?.technique != DjTechnique.DOUBLE_DROP }
-        assertTrue(others.all { it.frozenEntryMs <= windowEdge }, others.map { it.recipeName to it.frozenEntryMs }.toString())
-        val paired = pool.filter { it.choreography?.technique == DjTechnique.DOUBLE_DROP }
-        assertTrue(paired.isNotEmpty() && paired.any { it.frozenEntryMs > windowEdge } &&
-            paired.all { it.frozenEntryMs <= 24_000L + 64_000L }, paired.map { it.frozenEntryMs }.toString())
+        assertTrue(pool.all { it.frozenEntryMs <= windowEdge }, pool.map { it.recipeName to it.frozenEntryMs }.toString())
+        assertTrue(pool.none { it.choreography?.technique == DjTechnique.DOUBLE_DROP },
+            "unverified pair must not land a fake double drop")
     }
 
     private fun plan(report: AcousticVerificationReport) = TransitionPlanV1(
