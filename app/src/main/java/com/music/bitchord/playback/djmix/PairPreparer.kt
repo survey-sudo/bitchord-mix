@@ -795,6 +795,17 @@ class PairPreparer(
         }
     }
 
+    /**
+     * Drops the pending armed move for [generation] (cancelled, invalidated, skipped, or
+     * fallen back before it ever played). A stale clear for an older generation is a no-op
+     * and never removes a newer pending move.
+     */
+    internal fun clearPendingCraftMove(generation: Long) {
+        synchronized(historyLock) {
+            if (pendingCraftMove?.first == generation) pendingCraftMove = null
+        }
+    }
+
     private fun craftLoopMoveName(plan: TransitionPlanV1?): String? = when (plan?.choreography?.craft?.move) {
         com.music.bitchord.djmix.core.contracts.CraftMove.PHRASE_LOOP_CARRY,
         com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP ->
@@ -1647,6 +1658,7 @@ class PairPreparer(
 
     /** Cancels machine work while retaining only an eligible planless refusal's upgrade subscription. */
     fun cancelPreparation(gen: Long) {
+        clearPendingCraftMove(gen)
         if (_state.value?.generation != gen) return
         val failed = (mixExecutor?.currentState() as? MixState.Failed)?.takeIf { it.generation == gen }
         val retainUpgrade = failed?.plan == null && failed?.reason in setOf(
@@ -1658,6 +1670,12 @@ class PairPreparer(
     }
 
     fun invalidate(reason: String = "", keepAnalysis: Boolean = false) {
+        val invalidatedGen = _state.value?.generation ?: generation.get()
+        if (invalidatedGen > 0L) {
+            clearPendingCraftMove(invalidatedGen)
+        } else {
+            synchronized(historyLock) { pendingCraftMove = null }
+        }
         refusedRequest = null
         generation.set(-1L)
         stemWindowPlanner.cancel()
@@ -1691,6 +1709,7 @@ class PairPreparer(
     fun release() {
         clearVerifiedPortfolio()
         released = true
+        synchronized(historyLock) { pendingCraftMove = null }
         retainedMixOwner = null
         generation.set(-1L)
         stemWindowPlanner.cancel()
@@ -2263,7 +2282,12 @@ class PairPreparer(
     /** The engine reached the handover (or fell back after arming): the retained mix becomes the last completed one. */
     internal fun completeEngineMix(plan: TransitionPlanV1, outcome: String = "DONE", receipt: EngineMixReceipt? = null) {
         if (released) return
-        if (outcome == "DONE" && receipt?.safetyNet != true) recordCompletedPlan(plan.generation, plan)
+        if (outcome == "DONE" && receipt?.safetyNet != true) {
+            recordCompletedPlan(plan.generation, plan)
+        } else {
+            // Fallback (or safety-net) played instead of the armed plan: its move never sounded.
+            clearPendingCraftMove(plan.generation)
+        }
         if (receipt != null) {
             synchronized(heardReceipts) {
                 heardReceipts[plan.planId to plan.generation] = receipt
@@ -2299,6 +2323,7 @@ class PairPreparer(
          */
         keepAnalysis: Boolean = false,
     ) {
+        clearPendingCraftMove(gen)
         var abandoned = false
         publishIfCurrent(gen) { cur ->
             abandoned = cur.preparedSession == null && cur.state !in ACTIVE_EXECUTION_STATES && cur.state != PrepState.DONE &&
