@@ -140,6 +140,39 @@ class ArrivalBuildTest {
     }
 
     @Test
+    fun loopRollWithSingingIncomingKeepsBClosedUntilTheSlam() {
+        val move = Vc108Choreography(DjTechnique.LOOP_ROLL_DROP_SLAM, beatMatched = true, nativeDrop = false)
+        val base = plan(DjTechnique.LOOP_ROLL_DROP_SLAM, null, move)
+        val open = curves(base)
+        val closedPlan = base.copy(recipeParams = base.recipeParams +
+            mapOf("beatRollSafe" to 1.0, "rollIncomingClosed" to 1.0))
+        val closed = curves(closedPlan)
+        assertTrue(closed.rollIncomingClosed)
+        val b = closed.fader(DeckTarget.IN)
+        // Closed: B is silent through the whole roll and lands at the strike.
+        assertEquals(0f, at(b, closed.rollStart), 1e-6f)
+        assertEquals(0f, at(b, closed.gapStart), 1e-6f)
+        assertTrue(at(b, closed.strike) >= .79f, "B slams in at the strike: ${at(b, closed.strike)}")
+        // Open (unchanged execution): B is already audible before the strike.
+        assertTrue(at(open.fader(DeckTarget.IN), open.gapStart) > .1f,
+            "open execution ${at(open.fader(DeckTarget.IN), open.gapStart)}")
+        val filter = assertNotNull(closed.filterLane(DeckTarget.IN))
+        assertEquals(2000f, at(filter, closed.gapStart), 1f)
+        assertEquals(2000f, at(filter, closed.strike), 1f)
+        // The closed stamp means nothing to other techniques.
+        val swapBase = plan(DjTechnique.DROP_SWAP, null)
+        val swap = curves(swapBase.copy(recipeParams = swapBase.recipeParams + mapOf("rollIncomingClosed" to 1.0)))
+        assertTrue(!swap.rollIncomingClosed)
+        assertSameCurves(curves(swapBase), swap, "DROP_SWAP ignores rollIncomingClosed")
+        // And the closed roll still compiles and validates as a frozen script.
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(closedPlan, fixture.geometry, fixture.sr)
+        val compiled = RecipeInterpreter.compileFrozen(recipe(DjTechnique.LOOP_ROLL_DROP_SLAM), closedPlan, geometry,
+            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry), useNoStemVariant = true)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$compiled").value
+        assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, closedPlan), "closed roll validates")
+    }
+
+    @Test
     fun theBuildGrowsWithTheLiftAndSaturates() {
         val gains = listOf(3.0, 6.0, 9.0, 12.0, 30.0).map { lift ->
             val landing = curves(plan(DjTechnique.DROP_SWAP, lift))
