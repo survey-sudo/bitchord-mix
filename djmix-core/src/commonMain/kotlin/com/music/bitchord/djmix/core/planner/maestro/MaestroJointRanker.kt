@@ -539,7 +539,11 @@ internal object MaestroJointRanker {
             // earlier ones pass, so the rhythm lookup keeps its short-circuit position.
             fun upgradeRejection(plan: TransitionPlanV1, score: CandidateScore): String? {
                 val kind = plan.choreography?.craft?.move
-                if (kind == null || kind == CraftMove.MARRIED) return "not-upgrade"
+                // A stamped true double drop (both landings verified by the guard) is an
+                // earned peak like a hook build: it takes the same upgrade gate below.
+                val stampedDD = plan.choreography?.technique?.signatureMove == DjTechnique.DOUBLE_DROP &&
+                    plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
+                if ((kind == null && !stampedDD) || kind == CraftMove.MARRIED) return "not-upgrade"
                 if (!(spaced || kind == CraftMove.CROSSING_FILTERS)) return "not-spaced"
                 if (!(cleanBest == null || !collapsesLongBlend(plan, cleanBest.first) ||
                         score.total >= scoreFloor - tolerance)) return "collapse-long-blend"
@@ -614,10 +618,14 @@ internal object MaestroJointRanker {
         return heardBars < 2.0 && score.total < married.second.total && !earnedShortSwap(plan, score.parts)
     }
 
-    private fun craftBonus(plan: TransitionPlanV1): Double = when (plan.choreography?.craft?.move) {
-        CraftMove.HOOK_BUILD_DROP -> .17
-        CraftMove.PHRASE_LOOP_CARRY -> .145
-        else -> .125
+    private fun craftBonus(plan: TransitionPlanV1): Double {
+        if (plan.choreography?.technique?.signatureMove == DjTechnique.DOUBLE_DROP &&
+            plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0) return .17
+        return when (plan.choreography?.craft?.move) {
+            CraftMove.HOOK_BUILD_DROP -> .17
+            CraftMove.PHRASE_LOOP_CARRY -> .145
+            else -> .125
+        }
     }
 
     /** Clean married arrangements keep their alignment order, then prefer a longer blend when scores are close. */
