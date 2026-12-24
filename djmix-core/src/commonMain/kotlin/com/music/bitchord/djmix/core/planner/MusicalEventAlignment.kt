@@ -313,7 +313,7 @@ object MusicalEventAlignment {
         val length = deck.loopEndFrame - deck.loopStartFrame
         val release = deck.releaseAtFrame
         val physical = if (length <= 0 || unwrapped < deck.loopStartFrame) unwrapped else if (!scheduledLensSec.isNullOrEmpty() &&
-            (release == null || unwrapped < release)) {
+            (release == null || unwrapped <= release + 0.5)) {
             // Scheduled riser-chop repeats: walk segment lengths in frames; past the last
             // segment the source continues naturally through the open final beat.
             var elapsed = unwrapped - deck.loopStartFrame
