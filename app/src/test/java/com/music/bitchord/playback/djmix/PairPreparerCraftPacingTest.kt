@@ -19,7 +19,9 @@ import org.junit.Test
 /**
  * Next-pair planning snapshots recipe history before the armed transition records DONE
  * (legacy markDone at release, engine completeEngineMix at handover). The armed craft
- * loop move must already appear in the snapshot or CraftPlanner.spaced cannot pace it.
+ * loop move must appear in a LATER pair's snapshot or CraftPlanner.spaced cannot pace it,
+ * but never in its own pair's replanning snapshot (remix probe, refined re-plan, engine
+ * UPGRADE/retake all replan the same generation after arming).
  */
 class PairPreparerCraftPacingTest {
 
@@ -50,22 +52,26 @@ class PairPreparerCraftPacingTest {
             fullStructureWaitMs = 0L,
         )
         try {
-            assertEquals(emptyList<String>(), preparer.recentRecipeIdsSnapshot())
+            assertEquals(emptyList<String>(), preparer.recentRecipeIdsSnapshot(8L))
 
             val hook = craftPlan(7L, CraftMove.HOOK_BUILD_DROP)
             preparer.noteArmedCraftMove(hook)
-            // Planned before the armed move records done: the snapshot must still carry it last.
-            assertEquals(listOf("HOOK_BUILD_DROP"), preparer.recentRecipeIdsSnapshot())
+            // Same pair replanning (generation 7): its own armed move must not block itself.
+            assertEquals(emptyList<String>(), preparer.recentRecipeIdsSnapshot(7L))
+            // Next pair (generation 8) planned before the armed move records done: carry it last.
+            assertEquals(listOf("HOOK_BUILD_DROP"), preparer.recentRecipeIdsSnapshot(8L))
 
             preparer.recordCompletedPlan(7L, hook)
             // Recorded once at done: no duplicate entry.
-            assertEquals(listOf("HOOK_BUILD_DROP"), preparer.recentRecipeIdsSnapshot())
+            assertEquals(listOf("HOOK_BUILD_DROP"), preparer.recentRecipeIdsSnapshot(8L))
+            assertEquals(listOf("HOOK_BUILD_DROP"), preparer.recentRecipeIdsSnapshot(7L))
 
             // A plain floor arm supersedes the pending move; a loop arm replaces it.
             preparer.noteArmedCraftMove(craftPlan(8L, CraftMove.MARRIED))
-            assertEquals(listOf("HOOK_BUILD_DROP"), preparer.recentRecipeIdsSnapshot())
+            assertEquals(listOf("HOOK_BUILD_DROP"), preparer.recentRecipeIdsSnapshot(9L))
             preparer.noteArmedCraftMove(craftPlan(9L, CraftMove.PHRASE_LOOP_CARRY))
-            assertEquals(listOf("HOOK_BUILD_DROP", "PHRASE_LOOP_CARRY"), preparer.recentRecipeIdsSnapshot())
+            assertEquals(listOf("HOOK_BUILD_DROP"), preparer.recentRecipeIdsSnapshot(9L))
+            assertEquals(listOf("HOOK_BUILD_DROP", "PHRASE_LOOP_CARRY"), preparer.recentRecipeIdsSnapshot(10L))
         } finally {
             preparer.release()
             scope.cancel()

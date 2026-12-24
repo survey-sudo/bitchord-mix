@@ -635,7 +635,8 @@ class PairPreparer(
         override fun freshStemDeferReason(plan: TransitionPlanV1?, positionSec: Double): String? =
             this@PairPreparer.freshStemDeferReason(plan, positionSec)
         override fun capabilities(): Int = this@PairPreparer.capabilities()
-        override fun recentRecipeIdsSnapshot(): List<String> = this@PairPreparer.recentRecipeIdsSnapshot()
+        override fun recentRecipeIdsSnapshot(planningGeneration: Long): List<String> =
+            this@PairPreparer.recentRecipeIdsSnapshot(planningGeneration)
         override fun currentTransitionsSinceLastAbrupt(): Int = this@PairPreparer.currentTransitionsSinceLastAbrupt()
         override fun tasteWeights(
             outTrackId: String,
@@ -773,10 +774,17 @@ class PairPreparer(
         }
     }
 
-    internal fun recentRecipeIdsSnapshot(): List<String> = synchronized(historyLock) {
+    /**
+     * Completed-recipe history for planning [planningGeneration]. The armed craft loop move is
+     * appended only for a later pair: replanning this same pair (remix probe, refined re-plan,
+     * engine UPGRADE/retake) must not see its own bold move as the previous transition.
+     */
+    internal fun recentRecipeIdsSnapshot(planningGeneration: Long): List<String> = synchronized(historyLock) {
         val done = recentRecipeIds.toList()
         val pending = pendingCraftMove
-        if (pending != null && pending.first > lastRecordedDoneGen) done + pending.second else done
+        if (pending != null && pending.first < planningGeneration && pending.first > lastRecordedDoneGen) {
+            done + pending.second
+        } else done
     }
 
     /** Remembers the armed plan's craft loop move (if any) for history snapshots until it is recorded done. */
@@ -1141,7 +1149,7 @@ class PairPreparer(
                     mixEnergy = request.mixEnergy,
                     positionMs = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong().coerceAtLeast(0L),
                     minExitMs = request.minExitMs,
-                    recentRecipeIds = recentRecipeIdsSnapshot(),
+                    recentRecipeIds = recentRecipeIdsSnapshot(current.generation),
                     transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
                     excludedRecipeIds = excludedCodes,
                     preferNoStemVariant = !liveStemsExpected(request),
@@ -1374,7 +1382,7 @@ class PairPreparer(
                     mixEnergy = request.mixEnergy,
                     positionMs = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong().coerceAtLeast(0L),
                     minExitMs = request.minExitMs,
-                    recentRecipeIds = recentRecipeIdsSnapshot(),
+                    recentRecipeIds = recentRecipeIdsSnapshot(pair.generation),
                     transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
                     excludedRecipeIds = request.excludedRecipeIds + request.excludedRecipes.map { it.code },
                     preferNoStemVariant = !liveStemsExpected(request),
@@ -1875,7 +1883,7 @@ class PairPreparer(
             lyricsIn = request.lyricsIn,
             upcomingTracks = request.upcomingTracks,
             caps = capabilities(),
-            recentRecipeIds = recentRecipeIdsSnapshot(),
+            recentRecipeIds = recentRecipeIdsSnapshot(current.generation),
             transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
             minExitMs = request.minExitMs,
             preferNoStemVariant = request.preferNoStemVariant || !stemsExpected,
@@ -2585,7 +2593,7 @@ class PairPreparer(
                 mixEnergy = liveReq.mixEnergy,
                 positionMs = livePosMs,
                 minExitMs = liveReq.minExitMs,
-                recentRecipeIds = recentRecipeIdsSnapshot(),
+                recentRecipeIds = recentRecipeIdsSnapshot(targetGen),
                 transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
                 excludedRecipeIds = liveReq.excludedRecipeIds + liveReq.excludedRecipes.map { it.code },
                 preferNoStemVariant = !liveStemsExpected(liveReq),
