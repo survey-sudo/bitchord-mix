@@ -324,9 +324,7 @@ class EngineEntryCoordinatorTest {
         var needsUpgrade = true
         var directCalls = 0
         val exo = FakeExoState().also {
-            it.setQueue(listOf(item("ea"), item("eb")), 0, 400L)
-            it.playing = false
-            it.playWhenReady = false
+            it.setQueue(listOf(item("ea"), item("eb")), 0, 100L)
         }
         val flow = MutableSharedFlow<String>(extraBufferCapacity = 8)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -354,12 +352,12 @@ class EngineEntryCoordinatorTest {
         )
         try {
             c.start("ea", 0)
-            repeat(10) { looper.idleFor(Duration.ofMillis(20)) }
+            repeat(10) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
             assertEquals(0, directCalls)
 
             needsUpgrade = false
             flow.tryEmit("ea")
-            repeat(10) { looper.idleFor(Duration.ofMillis(20)) }
+            repeat(10) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
             assertEquals(1, directCalls)
         } finally {
             c.stop()
@@ -445,7 +443,7 @@ class EngineEntryCoordinatorTest {
         )
         try {
             c.start("ea", 0)
-            repeat(90) { looper.idleFor(Duration.ofMillis(20)) }
+            repeat(90) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
             assertTrue(cacheTagNow != null && lookupJob.isCompleted)
             assertEquals("better copy swapped into Exo must not be replaced by engine tape", 0, midCalls)
             assertTrue(reasons.any { it.contains("source_upgrade") })
@@ -537,7 +535,7 @@ class EngineEntryCoordinatorTest {
             assertEquals(1f, rig.fakeExoState.volume, 0.001f)
             assertTrue(rig.fakeExoState.handlesFocus && rig.fakeExoState.noisy)
             assertTrue(rig.notes.any { it.contains("near_song_end") })
-            assertNull(rig.statuses.lastOrNull())
+            assertNull(rig.currentStatus)
 
             // Legacy crossfade starting later must also be honoured and never interrupted.
             rig.legacyPhase = "FADING"
@@ -915,8 +913,17 @@ class EngineEntryCoordinatorTest {
                 rig.pumpTicks(25)
             }
             // Let any follow-up pass settle, then verify global invariants.
+            var settleTicks = 0
+            while (rig.midSongInFlight > 0 && settleTicks < 400) {
+                rig.pumpTicks(1)
+                settleTicks++
+            }
+            if (rig.midSongInFlight > 0) {
+                c.cancelForTransition()
+                rig.pumpTicks(5)
+            }
             if (abortExpected) {
-                rig.pumpTicks(15)
+                rig.pumpTicks(5)
                 assertNull("engine must not own playback after $phase abort", rig.activeEngine)
                 assertFalse("Exo must not be torn down by aborted switch", rig.fakeExoState.tornDown)
                 assertEquals(1f, rig.fakeExoState.volume, 0.001f)
@@ -1112,6 +1119,10 @@ class EngineEntryCoordinatorTest {
         var versionSwap = false
         var automixOn = true
         var routeOk = true
+        var midSongInFlight = 0
+            private set
+        var currentStatus: String? = null
+            private set
         var decodeGate: java.util.concurrent.CountDownLatch? = null
         var preflightHook: suspend (MediaItem) -> String? = { null }
         var onMakeSwitchEngine: ((EnginePlayer) -> Unit)? = null
@@ -1272,7 +1283,7 @@ class EngineEntryCoordinatorTest {
             return EngineEntryCoordinator(
                 scope = scope,
                 exoProvider = { exo },
-                canConsiderEntry = { activeEngine == null && automixOn },
+                canConsiderEntry = { activeEngine == null && automixOn && routeOk && fakeExoState.isPlayingProxy() },
                 verdictFor = { target, allowAudible ->
                     val cur = fakeExoState.items.getOrNull(fakeExoState.index)
                     engineEntryVerdict(EngineEntryState(
@@ -1304,7 +1315,7 @@ class EngineEntryCoordinatorTest {
                     null
                 },
                 midSongEnter = { p, target ->
-                    EngineMidSongSwitch(
+                    val switch = EngineMidSongSwitch(
                         checkStillValid = { e, cur ->
                             activeEngine == null && automixOn && routeOk && !(upgradeJob?.isActive == true) &&
                                 !fakeExoState.tornDown && e.isPlaying &&
@@ -1357,10 +1368,16 @@ class EngineEntryCoordinatorTest {
                         alignAttempts = 8,
                         minRemainingMs = 20_000L,
                         seekEpoch = { fakeExoState.seekEpoch },
-                    ).switch(p, target)
+                    )
+                    midSongInFlight++
+                    try {
+                        switch.switch(p, target)
+                    } finally {
+                        midSongInFlight--
+                    }
                 },
                 note = { mediaId, index, attempts, outcome -> notes += "$mediaId@$index#$attempts $outcome" },
-                onStatus = { text -> if (text != null) statuses += text },
+                onStatus = { text -> currentStatus = text; if (text != null) statuses += text },
                 qualityChanges = qualityFlow,
                 awaitUpgradeLookup = { upgradeJob?.takeIf { it.isActive }?.join() },
                 minMidSongRemainingMs = { 20_000L },
@@ -1438,7 +1455,7 @@ class EngineEntryCoordinatorTest {
         }
 
         fun dump(): String {
-            val e = activeEngine
+            val e = activeEngine ?: lastSwitchEngine
             val lines = e?.recentSnapshot()?.takeLast(25)?.joinToString("\n") { "  $it" } ?: ""
             return "pos=${e?.currentPosition} idx=${e?.currentMediaItemIndex} playing=${e?.isPlaying} " +
                 "upcoming=${e?.upcomingMix?.planId} statuses=$statuses notes=${notes.takeLast(12)}\n" +

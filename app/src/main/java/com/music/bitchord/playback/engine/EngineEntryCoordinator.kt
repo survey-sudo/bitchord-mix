@@ -6,10 +6,10 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.playback.audio.DspChain
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
@@ -96,16 +96,17 @@ internal class EngineMidSongSwitch(
             if (!next.acquireFocus()) return "focus_unavailable"
             next.playWhenReady = true
             val primeStart = next.currentPosition
-            val primed = withTimeoutOrNull(primeTimeoutMs) {
-                while (next.currentPosition <= primeStart && !prewarmFailed) {
-                    if (!valid(exo, item, startSeekEpoch) || !next.isPlaying) return@withTimeoutOrNull false
-                    if (waitForSignal(5L, next, exo) {
-                            !valid(exo, item, startSeekEpoch) || next.currentPosition > primeStart
-                        }
-                    ) return@withTimeoutOrNull false
+            val primeDeadline = System.currentTimeMillis() + primeTimeoutMs
+            var primed = true
+            while (next.currentPosition <= primeStart && !prewarmFailed) {
+                if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || System.currentTimeMillis() >= primeDeadline) {
+                    primed = false
+                    break
                 }
-                true
-            } == true
+                waitForSignal(5L, next, exo) {
+                    !valid(exo, item, startSeekEpoch) || prewarmFailed || next.currentPosition > primeStart
+                }
+            }
             if (!primed) {
                 return when {
                     prewarmFailed -> "engine_gave_up"
@@ -125,8 +126,7 @@ internal class EngineMidSongSwitch(
                 val target = (exo.currentPosition + leadMs).coerceAtLeast(0L)
                 next.seekTo(next.currentMediaItemIndex, target)
                 val landed = waitForSignal(primeTimeoutMs, next, exo) {
-                    (next.prewarmSettled && abs(next.currentPosition - target) <= 2L) || prewarmFailed ||
-                        !next.isPlaying || !valid(exo, item, startSeekEpoch)
+                    next.prewarmSettled || prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)
                 }
                 if (!landed) break
             }
@@ -193,6 +193,9 @@ internal class EngineMidSongSwitch(
         if (exo.mediaItemCount > index + 1) next.addMediaItems(index + 1, queueOf(exo).subList(index + 1, exo.mediaItemCount))
     }
 
+    // Timeouts run on Dispatchers.Default's real-time clock and re-check [cond] on the caller
+    // dispatcher at least every 10 ms, so player callbacks are only an early wake-up, never the
+    // sole signal that a seek or position change settled.
     private suspend fun waitForSignal(
         timeoutMs: Long,
         next: EnginePlayer,
@@ -200,20 +203,28 @@ internal class EngineMidSongSwitch(
         cond: () -> Boolean,
     ): Boolean {
         if (cond()) return true
-        val done = CompletableDeferred<Unit>()
+        val updates = Channel<Unit>(Channel.CONFLATED)
         val listener = object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
-                if (cond()) done.complete(Unit)
+                updates.trySend(Unit)
             }
         }
         next.addListener(listener)
         exo.addListener(listener)
         return try {
-            if (cond()) true
-            else withTimeoutOrNull(timeoutMs) { done.await(); true } ?: false
+            val deadlineMs = System.currentTimeMillis() + timeoutMs
+            while (!cond()) {
+                val rem = deadlineMs - System.currentTimeMillis()
+                if (rem <= 0L) return false
+                withContext(Dispatchers.Default) {
+                    withTimeoutOrNull(minOf(rem, 10L)) { updates.receive() }
+                }
+            }
+            true
         } finally {
             next.removeListener(listener)
             exo.removeListener(listener)
+            updates.close()
         }
     }
 }
