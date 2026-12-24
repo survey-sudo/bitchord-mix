@@ -179,7 +179,7 @@ class EngineWholeTrackAnalysisReplanTest {
         assertEquals("replan-${base.gen}", early.planAtCommit)
         assertEquals(1, early.replanArmed)
         assertEquals(1, early.replanTaken)
-        assertEquals(1, early.armed.size)
+        assertEquals("initial plus accepted replan arm", 2, early.armed.size)
         assertNotEquals("accepted candidate moves the handover", base.handover, early.handover)
         var earlyDiffers = base.pcm.count != early.pcm.count
         if (!earlyDiffers) for (i in 0 until base.pcm.count) if (base.pcm.samples[i].toRawBits() != early.pcm.samples[i].toRawBits()) {
