@@ -20,6 +20,13 @@ class AutoMixAmbientTest {
     private val off = AutoMixArtworkGate(enabled = false)
 
     @Test
+    fun theBackdropSnapsWithTheCoverAtTheSwapNotAfterTheRevealWindow() {
+        assertEquals(1f, ambientHandoverEase(swapped = true, currentIsIncoming = true))
+        assertNull(ambientHandoverEase(swapped = false, currentIsIncoming = true))
+        assertNull(ambientHandoverEase(swapped = true, currentIsIncoming = false))
+    }
+
+    @Test
     fun onlyTheFullArtworkGateControlsAmbientHandoff() {
         val miniOff = AutoMixArtworkPreferences(artTransition = true, miniPlayerTransition = false).gate(automix = true)
         assertNull(directAutoMixAmbientSelection(mix, incoming, miniOff, null))

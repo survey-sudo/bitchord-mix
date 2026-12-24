@@ -49,6 +49,17 @@ internal class AutoMixAmbient(
     fun snapKey(targetReady: Boolean): Pair<Long, QueueEntryIdentity>? = settled.takeIf { cancelled || targetReady }
 }
 
+/**
+ * The backdrop's incoming share at the hand-over, or null to follow the reveal.
+ *
+ * Cover and title already switch at the swap (the landing beat); the backdrop
+ * must switch with them. Following the artwork window instead left the old
+ * backdrop — and the translucent progress bar drawn over it — behind for the
+ * window's lag, so the screen changed in two steps.
+ */
+internal fun ambientHandoverEase(swapped: Boolean, currentIsIncoming: Boolean): Float? =
+    if (swapped && currentIsIncoming) 1f else null
+
 /** Keep the reset epoch after leaving a promoted track, so the next ordinary skip still tweens. */
 @Composable
 internal fun <T : Any> rememberAmbientSnapKey(requested: T?): T? {
@@ -160,6 +171,12 @@ internal fun rememberAutoMixAmbient(entry: QueueEntryIdentity?, resolvedUrl: Str
                 val observed = sample.value
                 val live = feed.value
                 when {
+                    live?.let {
+                        ambientHandoverEase(
+                            swapped = it.swapSeconds != null,
+                            currentIsIncoming = currentEntry.value == visual.incoming.identity,
+                        )
+                    } == 1f -> 1f
                     live?.followsArtwork(visual.generation, visual.incoming.identity) == true -> 1f
                     live == null || live.generation != visual.generation -> 0f
                     live.phase == AutoMixVisualPhase.CANCELLED ->
