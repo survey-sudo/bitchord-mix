@@ -518,6 +518,100 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    @Test fun volumeChangedDuringWarmupIsTheVolumeUsedAtCommit() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            // User changes the player volume while the silent prewarm is still running.
+            rig.onMakeSwitchEngine = { rig.fakeExoState.volume = 0.4f }
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over at changed volume", maxTicks = 900) { rig.activeEngine != null }
+            assertEquals("commit must use the volume current at ramp start, not the one from switch start",
+                0.4f, rig.savedExoVolumeAtCommit!!, 0.001f)
+            assertEquals(0.4f, rig.activeEngine!!.volume, 0.001f)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun volumeChangedDuringWarmupIsWhatRampAbortRestores() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            rig.onMakeSwitchEngine = { rig.fakeExoState.volume = 0.4f }
+            val c = rig.coordinator()
+            var fired = false
+            rig.rampHook = {
+                fired = true
+                rig.fakeExoState.pause()
+                c.wake()
+            }
+            c.start("ea", 0)
+            rig.pumpFineUntil(20_000) { fired }
+            assertTrue("ramp phase was never reached", fired)
+            var settle = 0
+            while (rig.midSongInFlight > 0 && settle < 400) { rig.pumpTicks(1); settle++ }
+            rig.pumpTicks(10)
+            assertNull(rig.activeEngine)
+            assertFalse(rig.fakeExoState.tornDown)
+            assertEquals("ramp abort must restore the volume current when the ramp began, not the stale switch-start volume",
+                0.4f, rig.fakeExoState.volume, 0.001f)
+            assertTrue(rig.fakeExoState.handlesFocus && rig.fakeExoState.noisy)
+            assertAllPrewarmEnginesReleased(rig)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun commitRefusalCleansUpAndLeavesExoPlaying() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            rig.commitRefused = true
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpFineUntil(30_000) { rig.notes.any { it.contains("commit_unavailable") } }
+            assertTrue("refused commit must be reported: ${rig.notes}", rig.notes.any { it.contains("commit_unavailable") })
+            var settle = 0
+            while (rig.midSongInFlight > 0 && settle < 400) { rig.pumpTicks(1); settle++ }
+            rig.pumpTicks(10)
+            assertNull("refused commit must not leave an engine owner", rig.activeEngine)
+            assertFalse("refused commit must not tear down Exo", rig.fakeExoState.tornDown)
+            assertEquals(1f, rig.fakeExoState.volume, 0.001f)
+            assertTrue(rig.fakeExoState.handlesFocus && rig.fakeExoState.noisy)
+            assertAllPrewarmEnginesReleased(rig)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun queueTailEditedDuringRampReachesEngineAtCommit() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            var fired = false
+            rig.rampHook = {
+                fired = true
+                rig.fakeExoState.addTail(rig.item("ec"))
+            }
+            c.start("ea", 0)
+            rig.pumpFineUntil(20_000) { fired || rig.activeEngine != null }
+            assertTrue("ramp phase was never reached", fired)
+            rig.pumpUntil("engine to take over after ramp tail edit", maxTicks = 600) { rig.activeEngine != null }
+            val engine = rig.activeEngine!!
+            val ids = (0 until engine.mediaItemCount).map { engine.getMediaItemAt(it).mediaId }
+            assertEquals("song appended during the ramp must be in the committing engine's queue",
+                listOf("ea", "eb", "ec"), ids)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
     // ---- Q3: order near planned mix / end of song ----
 
     @Test fun nearSongEndNeverStartsMidSongTakeoverAndLeavesExoBoundaryIntact() {
@@ -1141,6 +1235,7 @@ class EngineEntryCoordinatorTest {
         var maxPrewarmPssKb = -1L
         var maxPrewarmThreads = -1
         var mixFromFrames = 518_400L
+        var commitRefused = false
         private var lastAudioNs = System.nanoTime()
         private var lastLooperMs = 0L
 
@@ -1347,18 +1442,24 @@ class EngineEntryCoordinatorTest {
                         onFallback = { i, ms, id, f -> fallbacks += "switch:$i/$ms/$id/$f" },
                         onBoundaryFallback = { i, ms, id, f, end -> boundaryFallbacks += "switchB:$i/$ms/$id/$f/$end" },
                         commit = { next, _, exoPlayer, savedVolume ->
-                            exoPauseCallsBeforeCommit = fakeExoState.pauseCalls
-                            commitPosDiffMs = next.rawPositionMs - exoPlayer.currentPosition
-                            exoPosAtCommitMs = exoPlayer.currentPosition.toDouble()
-                            savedExoVolumeAtCommit = savedVolume
-                            heardFrameIndexAtCommit = heardPcm.size
-                            fakeExoState.tornDown = true
-                            next.volume = savedVolume
-                            activeEngine = next
-                            exoPlayer.pause()
-                            exoPlayer.stop()
-                            exoPlayer.clearMediaItems()
-                            exoPlayer.volume = savedVolume
+                            if (commitRefused) {
+                                savedExoVolumeAtCommit = savedVolume
+                                false
+                            } else {
+                                exoPauseCallsBeforeCommit = fakeExoState.pauseCalls
+                                commitPosDiffMs = next.rawPositionMs - exoPlayer.currentPosition
+                                exoPosAtCommitMs = exoPlayer.currentPosition.toDouble()
+                                savedExoVolumeAtCommit = savedVolume
+                                heardFrameIndexAtCommit = heardPcm.size
+                                fakeExoState.tornDown = true
+                                next.volume = savedVolume
+                                activeEngine = next
+                                exoPlayer.pause()
+                                exoPlayer.stop()
+                                exoPlayer.clearMediaItems()
+                                exoPlayer.volume = savedVolume
+                                true
+                            }
                         },
                         setExoFocusHandling = { handle ->
                             p.setAudioAttributes(
