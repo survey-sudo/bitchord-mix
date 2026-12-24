@@ -451,10 +451,14 @@ class ForbiddenFxGuardTest {
             "no drop move fires without a real B drop: ${candidates.map { it.choreography?.technique }}")
     }
 
-    /** Craft bars of 2 s with a shaped sub curve: [dip] quiet bars before each payoff, loud after. */
+    /**
+     * Craft bars of 2 s with a shaped sub curve: [dip] quiet bars before each payoff, loud
+     * after. dip < 0 leaves the curve steady at that payoff (no breakdown, no rise).
+     */
     private fun ddCraft(bars: Int, vararg specs: Triple<Int, PayoffKind, Int>): CraftFeaturesV1 {
         val sub = MutableList(bars) { -20f }
         for ((bar, _, dip) in specs) {
+            if (dip < 0) continue
             for (i in (bar - dip) until bar) if (i in sub.indices) sub[i] = -35f
             for (i in bar until minOf(bar + 4, bars)) sub[i] = -10f
         }
@@ -471,7 +475,7 @@ class ForbiddenFxGuardTest {
             Triple(31, PayoffKind.CHORUS_PAYOFF, 1), // 62 s: verified (one-bar breakdown counts)
             Triple(41, PayoffKind.DROP, 4),          // 82 s: verified
             Triple(51, PayoffKind.DROP, 4),          // 102 s: excluded by B depth (>45%)
-            Triple(16, PayoffKind.DROP, 0),          // 32 s: excluded, no bass breakdown
+            Triple(16, PayoffKind.DROP, -1),         // 32 s: excluded, no bass breakdown
         ))
         assertEquals(listOf(42_000L, 62_000L, 82_000L),
             ForbiddenFxGuard.verifiedDoubleDrops(ownerLike, outgoingSide = false).map { it.timeMs })

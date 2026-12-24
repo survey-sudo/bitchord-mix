@@ -72,7 +72,12 @@ class TrueDoubleDropPlannerTest {
         val request = request()
         val outPayoff = 160_000L
         val inPayoff = request.inTrack.downbeatsMs[20]
-        val plan = assertNotNull(doubleDrop(request), "true double drop offered for a verified pair")
+        val trace = PlanTrace()
+        val candidates = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries, trace).candidates
+        val plan = assertNotNull(
+            candidates.firstOrNull { it.choreography?.technique == DjTechnique.DOUBLE_DROP },
+            "true double drop offered for a verified pair; candidates=" +
+                "${candidates.map { it.choreography?.technique }} trace=${trace.detail(request)}")
         assertEquals(1.0, plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM])
         // 8 bars of muffled pre-roll + 12 bars of carry-out at A's native bar length (2 s).
         assertEquals(40_000L, plan.overlapDurationMs)

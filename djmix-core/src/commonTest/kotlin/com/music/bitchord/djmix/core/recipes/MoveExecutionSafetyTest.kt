@@ -249,8 +249,8 @@ class MoveExecutionSafetyTest {
         // True double drop: A leads the mids at the shared drop, then yields over bars 4-8.
         assertEquals(1f, at(outLowMid, c.strike), 1e-4f)
         assertEquals(1f, at(outHighMid, c.strike), 1e-4f)
-        assertTrue(at(outLowMid, c.strike + 16 * c.beat) in .50f.. .60f,
-            "OUT low-mid should yield by bar 8: ${at(outLowMid, c.strike + 16 * c.beat)}")
+        assertTrue(at(outLowMid, c.strike + 32 * c.beat) in .50f.. .60f,
+            "OUT low-mid should yield by bar 8: ${at(outLowMid, c.strike + 32 * c.beat)}")
         val outGain = c.fader(DeckTarget.OUT)
         assertTrue(at(outGain, c.strike) >= .80f && at(outGain, c.strike + c.beat) >= .70f)
         val echo = c.landingSend(EnvelopeKind.ECHO_SEND)
