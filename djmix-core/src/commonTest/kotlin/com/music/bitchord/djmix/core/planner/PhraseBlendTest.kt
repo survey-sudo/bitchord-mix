@@ -305,7 +305,31 @@ class PhraseBlendTest {
         fun withArrival(track: TrackAnalysisV3, at: Long) = track.copy(structure = track.structure.copy(
             sections = listOf(StructureSectionV3(0, at, type = SectionType.INSTRUMENTAL, energy = .7f, loopable = true),
                 StructureSectionV3(at, track.durationMs, type = SectionType.CHORUS, energy = .95f))))
-        val request = PlannerRequest(1, withArrival(track("a", 120.0), 192_000), withArrival(track("b", 120.0), 32_000),
+        // A true double drop now needs verified craft drops on both sides; give each track one.
+        fun withVerifiedDrop(track: TrackAnalysisV3, dropBar: Int): TrackAnalysisV3 {
+            val totalBars = 110
+            return track.copy(craft = com.music.bitchord.djmix.core.contracts.CraftFeaturesV1(
+                barStartMs = (0 until totalBars).map { it * 2000L }, endMs = track.durationMs,
+                phraseOffset = 0, phraseOffset8 = 0, phraseConfidence = 1f,
+                subDb = List(totalBars) { bar ->
+                    when {
+                        bar in (dropBar - 4) until dropBar -> -35f
+                        bar in dropBar until dropBar + 4 -> -10f
+                        else -> -20f
+                    }
+                }, lowMidDb = List(totalBars) { -20f }, midDb = List(totalBars) { -20f },
+                highDb = List(totalBars) { -24f }, rmsDb = List(totalBars) { -14f },
+                onsetRate = List(totalBars) { 4f }, vocal = List(totalBars) { 0f },
+                payoff = List(totalBars) { 0f }, coreRmsDb = -14f,
+                payoffs = listOf(com.music.bitchord.djmix.core.contracts.PayoffBar(
+                    bar = dropBar, timeMs = dropBar * 2000L,
+                    kind = com.music.bitchord.djmix.core.contracts.PayoffKind.DROP,
+                    score = .9f, subRiseDb = 20f, buildTension = .8f)),
+            ))
+        }
+        val request = PlannerRequest(1,
+            withVerifiedDrop(withArrival(track("a", 120.0), 192_000), 88),
+            withVerifiedDrop(withArrival(track("b", 120.0), 32_000), 20),
             djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
         val catalog = BuiltInRecipeCatalog.entries
         val required = ClubEnginePlanner.generateCandidates(request, catalog).candidates
