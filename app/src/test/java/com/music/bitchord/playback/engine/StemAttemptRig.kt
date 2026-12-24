@@ -50,6 +50,7 @@ import java.nio.file.Files
 import java.time.Duration
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Future
@@ -119,7 +120,10 @@ internal class FakeStemEngine : StemEngine {
     @Volatile var polls = true
     val calls = AtomicInteger()
     val running = AtomicInteger()
+    /** Player generation whose stem attempt is executing in the lane when a separation starts. */
+    val separatedFor = ConcurrentHashMap.newKeySet<Long>()
     override fun separate(left: FloatArray, right: FloatArray, shouldStop: () -> Boolean): RawStems? {
+        DjmixHeavyJobLock.activeStemToken()?.generation?.let { separatedFor += it }
         calls.incrementAndGet()
         check(running.incrementAndGet() == 1) { "two separations at once" }
         try {
@@ -381,8 +385,54 @@ internal class StemAttemptRig {
 
     fun play(what: String, max: Int = 1_500, done: () -> Boolean) {
         // Paced, so the song never runs away from the threads that prepare what plays next.
-        repeat(max) { if (done()) return; tick(); LockSupport.parkNanos(2_000_000) }
+        var admitBudget = 30_000_000_000L
+        repeat(max) {
+            if (done()) return
+            // Virtual time must not outrun the stem lane the wait depends on: while a stem
+            // token is issued but its separation has not started (and the attempt has not
+            // ended), the song clock is frozen and only real time passes. Ticking here would
+            // advance the shown position past the cold-target lead at admission
+            // (TrackAnalyzer.freshStemDeferReason judges transitionStart - position), so a
+            // lane starved of CPU under load would defer with INCOMPLETE without ever
+            // calling the separator, and the stage this wait is for could never arrive.
+            if (admitBudget > 0 && stemAdmissionPending()) {
+                admitBudget = awaitStemAdmissionWindow(done, admitBudget)
+                if (done()) return
+            }
+            tick(); LockSupport.parkNanos(2_000_000)
+        }
         check(done()) { "never reached $what\n${dump()}" }
+    }
+
+    /**
+     * True while some issued stem attempt has neither started separating nor ended
+     * (armed, missed or closed). [FakeStemEngine.separatedFor] names the attempt whose
+     * job opened the lane token, so another job's separation never counts as this one's start.
+     */
+    private fun stemAdmissionPending(): Boolean =
+        tokens.any { t ->
+            val gen = t.generation
+            gen !in closed && gen !in separator.separatedFor &&
+                logged("STEM_UPGRADE_ARMED", gen) == 0 &&
+                logged("STEM_UPGRADE_MISSED", gen) == 0
+        }
+
+    /**
+     * Parks in real time (main-looper tasks due now still run via [idle], but no virtual
+     * time passes and the speaker does not drain) until no stem attempt is pending
+     * admission or [done] fires. Returns the remaining [budgetNanos]; when the budget
+     * runs out the caller falls back to ticking, so a genuinely stuck lane still fails
+     * with the usual "never reached" instead of hanging the suite.
+     */
+    private fun awaitStemAdmissionWindow(done: () -> Boolean, budgetNanos: Long): Long {
+        val until = System.nanoTime() + budgetNanos
+        while (stemAdmissionPending() && !done()) {
+            idle()
+            if (done() || !stemAdmissionPending()) break
+            if (System.nanoTime() >= until) return 0L
+            LockSupport.parkNanos(1_000_000)
+        }
+        return (until - System.nanoTime()).coerceAtLeast(0L)
     }
 
     // --- queries ----------------------------------------------------------------------------
