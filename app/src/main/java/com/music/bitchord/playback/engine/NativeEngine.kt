@@ -59,6 +59,12 @@ internal object NativeEngine {
     external fun callbackStats(handle: Long, out: LongArray)
     /** QA flavor only: slow render block evidence, layout in render_probe.h. 0 when compiled out (prod). */
     external fun renderProbe(handle: Long, out: LongArray): Int
+    /**
+     * QA flavor only: the AudioTrack writer notes frames still in flight (frames written to the track
+     * minus its playback head) for the render probe's window minimum and slowest-block values.
+     * No-op in prod builds, where the probe side is compiled out.
+     */
+    external fun noteAudioTrackInflight(handle: Long, frames: Long)
     external fun poll(handle: Long, data: LongArray): String?
     /**
      * The mix the native engine holds right now, into [data] (9 values): state (0 none, 1 armed,
