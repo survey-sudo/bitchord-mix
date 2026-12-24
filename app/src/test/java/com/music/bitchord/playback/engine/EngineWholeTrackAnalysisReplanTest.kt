@@ -142,7 +142,7 @@ class EngineWholeTrackAnalysisReplanTest {
     private fun assertSamePcm(label: String, expected: Pcm, actual: Pcm) {
         assertEquals("$label PCM length", expected.count, actual.count)
         for (i in 0 until expected.count) {
-            if (Float.floatToRawIntBits(expected.samples[i]) != Float.floatToRawIntBits(actual.samples[i])) {
+            if (expected.samples[i].toRawBits() != actual.samples[i].toRawBits()) {
                 throw AssertionError("$label PCM differs at sample $i (frame ${i / 2}): " +
                     "expected ${expected.samples[i]}, got ${actual.samples[i]}")
             }
@@ -182,7 +182,7 @@ class EngineWholeTrackAnalysisReplanTest {
         assertEquals(1, early.armed.size)
         assertNotEquals("accepted candidate moves the handover", base.handover, early.handover)
         var earlyDiffers = base.pcm.count != early.pcm.count
-        if (!earlyDiffers) for (i in 0 until base.pcm.count) if (Float.floatToRawIntBits(base.pcm.samples[i]) != Float.floatToRawIntBits(early.pcm.samples[i])) {
+        if (!earlyDiffers) for (i in 0 until base.pcm.count) if (base.pcm.samples[i].toRawBits() != early.pcm.samples[i].toRawBits()) {
             earlyDiffers = true; break
         }
         assertTrue("accepted candidate must sound different from the no-analysis handoff", earlyDiffers)
