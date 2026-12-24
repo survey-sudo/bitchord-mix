@@ -1642,6 +1642,14 @@ internal object ClubEnginePlanner {
             else emptyList()
         val verifiedInDrops = if (trueDD) ForbiddenFxGuard.verifiedDoubleDrops(context.incoming, outgoingSide = false)
             else emptyList()
+        // The double drop lands each song's strongest verified drop first (biggest sub-bass
+        // rise); weaker verified drops stay as later placement attempts.
+        val verifiedOutByRise = if (trueDD) verifiedOutDrops.sortedByDescending {
+            ForbiddenFxGuard.doubleDropSubRiseDb(context.out, it) ?: 0f
+        } else emptyList()
+        val verifiedInByRise = if (trueDD) verifiedInDrops.sortedByDescending {
+            ForbiddenFxGuard.doubleDropSubRiseDb(context.incoming, it) ?: 0f
+        } else emptyList()
         val shared = originalMove.tempoGlide
         val endRate = shared?.let { it.outgoingRate / it.incomingRate } ?: 1.0
         val startRate = if (endRate > 0.0) 1.0 / endRate else 1.0
@@ -1939,7 +1947,7 @@ internal object ClubEnginePlanner {
                             incoming.beatsMs.any { abs(it - cue) <= 40L } }
                 }
                 val inFloor = maxOf(baseInFloor, effectiveGroove ?: 0L)
-                val dropCues = (if (trueDD) verifiedInDrops.map { it.timeMs }
+                val dropCues = (if (trueDD) verifiedInByRise.map { it.timeMs }
                     else if (payoffGated) payoffDrops.map { it.first } else dropsAll).mapNotNull { drop ->
                     val rawCue = drop - strikeInAdvance
                     val cue = if (move.nativeDrop) rawCue else snapToBeatGrid(incoming, rawCue, incomingNativeBeat)
@@ -2018,7 +2026,7 @@ internal object ClubEnginePlanner {
             val sourceBeforeStrike = tempoClock?.advance(DeckTarget.OUT, (approach + beforeStrike) / 1000.0)?.times(1000)
                 ?: (lead + beforeStrike * move.outgoingRate)
             val buildEnds = if (needsArrival) context.outgoingBuildEnds else emptyList()
-            val preferredArrivals = if (trueDD) verifiedOutDrops.map { it.timeMs }
+            val preferredArrivals = if (trueDD) verifiedOutByRise.map { it.timeMs }
             else if (pairedArrival) buildEnds.filter { end ->
                 context.outgoingArrivals.any { abs(it - end) <= 40 }
             } + context.outgoingArrivals else buildEnds
