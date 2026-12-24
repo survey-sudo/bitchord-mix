@@ -177,6 +177,7 @@ int runRenderMode(const std::string& scriptPath, const std::string& outWavPath, 
   }
   installCanonicalFx(r,root);
   r.prepare();
+  r.prepareSeamLowBands();  // decks bound above; seam bands ready before first render
   for (int index=0; index<2; ++index) {
     if (club.decks[index].tempoRamp.enabled() && !r.deck(index).approachRamp.enabled()) {
       std::fprintf(stderr,"error: vc108 tempo ramp must fit inside active deck knots\n"); return 2;

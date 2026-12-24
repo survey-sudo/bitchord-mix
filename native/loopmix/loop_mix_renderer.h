@@ -614,6 +614,10 @@ class Renderer {
 
   /** Call once both decks are filled in, before the first [render]. */
   void prepare();
+  /** Prepare asymmetric-seam low bands on the calling (control) thread. Idempotent:
+   *  decks whose band is ready or whose tape span is not decoded yet are skipped.
+   *  Must be called after decks are bound/decoded and before any render. */
+  void prepareSeamLowBands();
 
   /**
    * Beat-synced through-zero jet flanger on [index]'s tail.

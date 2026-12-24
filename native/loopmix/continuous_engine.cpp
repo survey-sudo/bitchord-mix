@@ -1477,6 +1477,9 @@ std::shared_ptr<PreparedScript> prepareContinuousScript(std::unique_ptr<Renderer
       script->inDeckEndGain = renderer->matchedIncomingGain(handoverSec);
     }
   }
+  // Control/worker thread, tapes bound and decode-gated above: prepare asymmetric-seam
+  // low bands now so the audio thread never allocates or filters in render().
+  renderer->prepareSeamLowBands();
   std::array<float, PreparedScript::kRenderChunkFrames * 2> prime{};
   for (int64_t frame = renderer->firstFrame(); frame < 0; frame += PreparedScript::kRenderChunkFrames) {
     renderer->render(frame, prime.data(), PreparedScript::kRenderChunkFrames);

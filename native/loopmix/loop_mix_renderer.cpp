@@ -637,6 +637,10 @@ void Deck::prepareSeamLowBand(double sampleRate) {
   const int64_t seamEff = std::min<int64_t>(std::max<int64_t>(1, loopLen / 2),
       std::max<int64_t>(1, int64_t(microSeamMs * 0.001 * sampleRate)));
   if (seamEff <= 1) return;
+  // The tail span must really be decoded: computing from a short tape would band
+  // silence/edge-clamped samples and the lows would double. Leave empty (no-duck
+  // fallback) until a later prepare call sees the full span.
+  if (loopEnd + seamEff > int64_t(frames())) return;
   // True low band: zero-phase Blackman windowed-sinc FIR, design cutoff 190 Hz
   // (|H| ~ -3 dB at 150 Hz, <= -40 dB above ~1 kHz; no periodic passbands).
   const double fc = 190.0;
@@ -1247,6 +1251,13 @@ void Renderer::prepareTransportModes() {
   }
 }
 
+void Renderer::prepareSeamLowBands() {
+  for (auto& deck : decks_) {
+    if (deck.clubMicroSeam && deck.microSeamMs > 32.0 && deck.seamLow.empty() && deck.frames() > 0)
+      deck.prepareSeamLowBand(sampleRate_);
+  }
+}
+
 void Renderer::prepare() {
   reset();
   const bool club = clubConfigured();
@@ -1504,12 +1515,10 @@ int64_t Renderer::firstFrame() const {
 void Renderer::render(int64_t frame, float* interleaved, int frames) {
   if (frames <= 0 || interleaved == nullptr) return;
   [[maybe_unused]] const vc108::ScopedFtz ftz;
-  // Prepare seam low bands once tapes are bound (host installs decks after setVc108Rack);
-  // the eager call there covers the phone order. Runs before the first block only.
-  for (auto& deck : decks_) {
-    if (deck.clubMicroSeam && deck.microSeamMs > 32.0 && deck.seamLow.empty() && deck.frames() > 0)
-      deck.prepareSeamLowBand(sampleRate_);
-  }
+  // No preparation here: the render thread must never allocate or run the seam FIR.
+  // Bands are prepared on the control thread (prepareVc108 after decks are bound, and
+  // prepareSeamLowBands() at each install/bind site); an unready band falls back to
+  // no-duck (seamLowAt returns 0) without allocating.
   if (mixLeft_.empty() || mixRight_.empty()) {
     std::fill(interleaved, interleaved + 2 * frames, 0.f);
     return;
