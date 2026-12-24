@@ -482,6 +482,12 @@ internal class EngineEntryCoordinator(
         targetIndex = exo.currentMediaItemIndex
 
         if (verdictFor(id, false).reason == null) {
+            // A better copy already chosen at resolve time must never be swapped for the tape,
+            // on either entry path (the mid-song branch refuses the same way below).
+            if (!canMidSongRendition(item)) {
+                reportRefusal(id, "source_rendition", "Using the best audio copy")
+                return null
+            }
             val refusal = checkTape(item)
             if (refusal != null) {
                 reportRefusal(id, "not_tapeable($refusal)", "Preparing audio for AutoMix")

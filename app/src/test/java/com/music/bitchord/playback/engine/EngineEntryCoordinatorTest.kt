@@ -1180,6 +1180,23 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    @Test fun substituteSongIsNotDirectEntered() {
+        val rig = Rig()
+        try {
+            rig.canMidSongRenditionFlag = false // a better copy already chosen at resolve time
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 100L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(40)
+            assertNull("a chosen better copy must never be swapped for the engine tape", rig.activeEngine)
+            assertEquals(0, rig.directCalls)
+            assertEquals(0, rig.fakeExoState.stopCalls)
+            assertTrue(rig.notes.any { it.contains("source_rendition") })
+        } finally {
+            rig.close()
+        }
+    }
+
     @Test fun bluetoothRouteChangeDuringWarmupAndRampRestoresAttributesAndStopsSwitch() {
         assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
             rig.routeOk = false // PlaybackService route-change guard (cancelForTransition + wake)
@@ -1775,6 +1792,7 @@ class EngineEntryCoordinatorTest {
         var sleepAfterTrack = false
         var directCalls = 0
         val buildReleaseSnapshots = CopyOnWriteArrayList<List<Boolean>>()
+        var canMidSongRenditionFlag = true
         var prewarmTimeoutMsForTest = 10_000L
         private var lastAudioNs = System.nanoTime()
         private var lastLooperMs = 0L
@@ -1942,7 +1960,7 @@ class EngineEntryCoordinatorTest {
                 },
                 preflight = { item, _ -> preflightHook(item) },
                 streamAllowed = { true },
-                canMidSongRendition = { true },
+                canMidSongRendition = { canMidSongRenditionFlag },
                 directEnter = { p ->
                     directCalls++
                     val queue = (0 until p.mediaItemCount).map(p::getMediaItemAt)
