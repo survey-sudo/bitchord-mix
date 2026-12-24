@@ -576,6 +576,7 @@ internal class EngineEntryCoordinator(
             return null
         }
         reportRefusal(id, allowAudible.reason, statusFor(allowAudible.reason))
+        return null
     }
 
     private suspend fun checkTape(item: MediaItem): String? {

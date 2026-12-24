@@ -1413,6 +1413,9 @@ class PlaybackService : MediaLibraryService() {
         playerMediaIdSnapshot.set(runCatching { activePlayer?.currentMediaItem?.mediaId }.getOrNull())
         // Same main-thread confinement: never read playWhenReady off this thread.
         playerPlayWhenReadySnapshot.set(runCatching { activePlayer?.playWhenReady ?: false }.getOrDefault(false))
+        // Heard-past-grace tracking for the direct-entry predicate: this tick is the
+        // periodic position read (Media3 1.11 Listener has no position-changed callback).
+        player?.takeIf { activePlayer === it }?.let { markHeardPastGrace(it) }
     }
 
     private var crossfade: CrossfadeController? = null
@@ -1950,11 +1953,6 @@ class PlaybackService : MediaLibraryService() {
                 queueUndoRestoreBatch?.takeIf { it.matches(activePlayer) }?.settled?.complete(Unit)
             }
             checkQueueUndoValidity()
-        }
-
-        override fun onPositionInfoChanged(positionInfo: Player.PositionInfo, mediaItem: MediaItem) {
-            val exo = player ?: return
-            if (activePlayer === exo) markHeardPastGrace(exo)
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
