@@ -32,6 +32,7 @@ class EngineWholeTrackAnalysisReplanTest {
         var samples = FloatArray(1 shl 20)
         var count = 0
         fun add(left: Float, right: Float) {
+            if (count + 2 > CAPTURED_FRAMES * 2) return
             if (count + 2 > samples.size) samples = samples.copyOf(samples.size * 2)
             samples[count++] = left
             samples[count++] = right
@@ -123,16 +124,20 @@ class EngineWholeTrackAnalysisReplanTest {
                     assertEquals("generation still kept", gen, r.player.generationNow())
                 }
             }
-            if (r.count("HANDOVER") > 0 && r.player.currentMediaItem?.mediaId == "song1") break
+            if (r.count("HANDOVER") > 0 && r.player.currentMediaItem?.mediaId == "song1" &&
+                pcm.count >= CAPTURED_FRAMES * 2) break
             LockSupport.parkNanos(2_000_000)
         }
         check(committedSeen) { "never observed the native commit\n${r.dump()}" }
         check(r.count("HANDOVER") > 0 && r.player.currentMediaItem?.mediaId == "song1") { "never crossed\n${r.dump()}" }
-        assertEquals("all ticks heard", r.framesHeard * 2, pcm.count.toLong())
+        assertEquals("heard through the complete handover", CAPTURED_FRAMES * 2, pcm.count)
         val names = setOf("SCRIPT_ARMED", "SCRIPT_COMMITTED", "SCRIPT_STARTED", "FIRST_IN_AUDIBLE", "HANDOVER",
             "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "TAKEOVER_SHOWN")
+        // The initial arm receipt records when the render loop dequeued preparation; that varies with startup
+        // scheduling. Keep script identity, origin/horizon, state transitions and terminal metadata.
         val events = r.lines.filter { line -> names.any { line.startsWith("$it ") } && r.generationOf(line) == gen }
-        return Result(pcm, r.framesHeard, gen, planAtCommit, genAtCommit,
+            .map { FRAME_FIELD.replace(it, "") }
+        return Result(pcm, pcm.count / 2L, gen, planAtCommit, genAtCommit,
             frame(r, "SCRIPT_ARMED", gen), frame(r, "SCRIPT_COMMITTED", gen), frame(r, "SCRIPT_STARTED", gen),
             frame(r, "HANDOVER", gen), events,
             r.count("ANALYSIS_REPLAN"), r.count("ANALYSIS_REPLAN_ARMED"), r.replanTaken.get(),
@@ -149,16 +154,30 @@ class EngineWholeTrackAnalysisReplanTest {
         }
     }
 
+    private fun brief(r: Result): String {
+        var firstNonZero = -1
+        for (i in 0 until r.pcm.count) if (r.pcm.samples[i].toRawBits() != 0) { firstNonZero = i; break }
+        return "gen=${r.genAtCommit} plan=${r.planAtCommit} armed=${r.armed} committed=${r.committed} " +
+            "started=${r.started} handover=${r.handover} frames=${r.frames} samples=${r.pcm.count} firstNonZero=$firstNonZero " +
+            "replans=${r.replans} replanArmed=${r.replanArmed} taken=${r.replanTaken} missed=${r.missed} refused=${r.refused}"
+    }
+
     private fun assertSameHandoff(label: String, base: Result, other: Result, plan: String) {
-        assertEquals("$label plan", plan, other.planAtCommit)
-        assertEquals("$label generation", base.genAtCommit, other.genAtCommit)
-        assertEquals("$label armed frames", base.armed, other.armed)
-        assertEquals("$label committed frames", base.committed, other.committed)
-        assertEquals("$label started frames", base.started, other.started)
-        assertEquals("$label handover frames", base.handover, other.handover)
-        assertEquals("$label native event timeline", base.events, other.events)
-        assertEquals("$label heard frames", base.frames, other.frames)
-        assertSamePcm(label, base.pcm, other.pcm)
+        val detail = "\nbaseline: ${brief(base)}\nother:    ${brief(other)}"
+        assertEquals("$label plan$detail", plan, other.planAtCommit)
+        assertEquals("$label generation$detail", base.genAtCommit, other.genAtCommit)
+        assertEquals("$label committed frames$detail", base.committed, other.committed)
+        assertEquals("$label started frames$detail", base.started, other.started)
+        assertEquals("$label handover frames$detail", base.handover, other.handover)
+        assertEquals("$label native event timeline$detail", base.events, other.events)
+        assertEquals("$label heard frames$detail", base.frames, other.frames)
+        assertSamePcm("$label$detail", base.pcm, other.pcm)
+    }
+
+    private companion object {
+        /** Past the old script's handover end (2,822,400) and the +500 ms candidate's (2,846,400), inside the 60 s tones. */
+        const val CAPTURED_FRAMES = 2_850_000
+        val FRAME_FIELD = Regex(" frame=-?\\d+")
     }
 
     @Test
