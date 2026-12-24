@@ -4,6 +4,8 @@ import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TelemetryEventType
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -70,6 +72,68 @@ class MixMachineAnalysisUpgradeTest {
             assertTrue(effects.isEmpty())
         }
         assertIs<MixState.Preparing>(MixMachine.reduce(failed, event.copy(positionMs = deadline - 1L)).first)
+    }
+
+    private fun handoff(planId: String, exitMs: Long, recipeId: String) = TransitionPlanV1(
+        planId = planId, generation = 1L, outTrackId = pair.outTrackId, inTrackId = pair.inTrackId,
+        djLevel = DjLevel.CLUB, geometry = TransitionGeometry.BRIDGE,
+        frozenExitMs = exitMs, frozenEntryMs = exitMs - 16_000L, swapDownbeatMs = exitMs,
+        overlapDurationMs = 8_000L, barDurationMs = 2_000L, recipeId = recipeId, recipeName = recipeId,
+    )
+
+    @Test
+    fun lateFullAnalysisLeavesTheHandoffTimelineIdenticalToNoAnalysis() {
+        val config = MixMachineConfig.DEFAULT
+        val accepted = handoff("head-tail", exitMs = 160_000L, recipeId = "S5")
+        val full = handoff("full-upgrade", exitMs = 190_000L, recipeId = "S3")
+        val deadline = MixMachine.fullUpgradeDeadlineMs(accepted, full, config)
+        assertEquals(137_000L, deadline)
+
+        // Control: before the deadline the same replacement is admitted, and even then it only swaps the ready plan.
+        val early = MixState.Ready(pair, 1L, DjLevel.CLUB, accepted, rendererPrepared = true, lastPositionMs = deadline - 1L)
+        val (swapped, swapEffects) = MixMachine.reduce(early, MixEvent.PlanUpgradeReady(accepted.planId, full, 1L), config)
+        assertEquals(full, assertIs<MixState.Ready>(swapped).plan)
+        assertEquals(listOf(TelemetryEventType.MIX_PLAN_FROZEN, TelemetryEventType.MIX_READY),
+            swapEffects.filterIsInstance<MixEffect.Emit>().map { it.telemetry.eventType })
+        assertEquals(3, swapEffects.size)
+
+        // One handoff, two runs over the same playback positions: one without the optional analysis, one where it lands after the deadline.
+        val ticks = listOf(100_000L, deadline, deadline + 1L, 152_000L, 160_000L, 168_000L)
+        val lateArrivals = listOf(
+            MixEvent.AnalysisUpgradeAvailable(pair, 1L, AnalysisLevel.FULL, AnalysisLevel.FULL,
+                positionMs = deadline + 1L, exitMs = accepted.frozenExitMs, barDurationMs = accepted.barDurationMs),
+            MixEvent.PlanUpgradeReady(accepted.planId, full, 1L),
+        )
+        var neverArrives: MixState = MixState.Ready(pair, 1L, DjLevel.CLUB, accepted, rendererPrepared = true, lastPositionMs = 10_000L)
+        var arrivesLate: MixState = neverArrives
+        val steps = mutableListOf<Pair<MixState, List<MixEffect>>>()
+        for (position in ticks) {
+            val baseline = MixMachine.reduce(neverArrives, MixEvent.Tick(position, true), config)
+            val late = MixMachine.reduce(arrivesLate, MixEvent.Tick(position, true), config)
+            assertEquals(baseline, late, "tick at $position must reduce identically")
+            neverArrives = baseline.first
+            arrivesLate = late.first
+            steps += baseline
+            if (arrivesLate !is MixState.Ready || position >= deadline) {
+                for (event in lateArrivals) {
+                    val (unchanged, effects) = MixMachine.reduce(arrivesLate, event, config)
+                    assertSame(arrivesLate, unchanged, "$event at $position must be inert in ${arrivesLate.stateKind}")
+                    assertTrue(effects.isEmpty(), "$event at $position must not emit effects in ${arrivesLate.stateKind}")
+                }
+            }
+        }
+
+        val armed = assertIs<MixState.Armed>(steps[3].first)
+        assertEquals(accepted.planId, armed.plan.planId)
+        val arm = steps[3].second.filterIsInstance<MixEffect.Arm>().single()
+        assertEquals(accepted.planId, arm.planId)
+        assertEquals(accepted.frozenExitMs, arm.atMs)
+        val running = assertIs<MixState.Running>(steps[4].first)
+        assertEquals(accepted.planId, running.plan.planId)
+        assertEquals(accepted.frozenExitMs, running.startedAtMs)
+        assertEquals(listOf(accepted.planId), steps[4].second.filterIsInstance<MixEffect.Start>().map { it.planId })
+        assertEquals(accepted.planId, assertIs<MixState.HandingOver>(steps[5].first).plan.planId)
+        assertEquals(neverArrives, arrivesLate)
     }
 
     @Test
