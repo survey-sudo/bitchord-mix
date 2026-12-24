@@ -583,7 +583,7 @@ class CraftCurvesTest {
         // A schedule reaching outside the declared loop is refused, never silently played.
         val bad = script.copy(vc108Rack = rack.copy(outgoing = rack.outgoing.copy(
             loopScheduleEnds = listOf(999_999_999L), loopScheduleSeams = listOf(0L))))
-        assertTrue(ScriptExecutionGuard.validateFrozen(bad, p) is MixOutcome.Refused<*>, "oversized schedule refused")
+        assertTrue(ScriptExecutionGuard.validateFrozen(bad, p) is MixOutcome.Refused, "oversized schedule refused")
         // Ordinary short stutters stay refused: beat-offset loops are hook-and-drop only.
         val features = CraftFeaturesV1(
             barStartMs = List(110) { it * 2_000L }, endMs = 220_000L, phraseOffset = 0, phraseOffset8 = 0,
