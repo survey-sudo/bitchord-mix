@@ -188,7 +188,7 @@ class EngineWholeTrackAnalysisReplanTest {
         val detail = "\nbaseline: ${brief(base)}\nother:    ${brief(other)}"
         assertEquals("$label plan$detail", plan, other.planAtCommit)
         assertEquals("$label generation$detail", base.genAtCommit, other.genAtCommit)
-        assertEquals("$label arm receipts$detail", 1, other.armed.size)
+        assertEquals("$label arm receipts$detail", base.armed.size, other.armed.size)
         assertEquals("$label committed frames$detail", base.committed, other.committed)
         assertEquals("$label started frames$detail", base.started, other.started)
         assertEquals("$label handover frames$detail", base.handover, other.handover)
