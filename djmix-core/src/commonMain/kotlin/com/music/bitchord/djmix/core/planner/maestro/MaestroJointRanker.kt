@@ -26,6 +26,7 @@ import com.music.bitchord.djmix.core.planner.CraftPlanner
 import com.music.bitchord.djmix.core.planner.CamelotKey
 import com.music.bitchord.djmix.core.planner.ClubEnginePlanner
 import com.music.bitchord.djmix.core.planner.LayeringHarmony
+import com.music.bitchord.djmix.core.planner.MarriedTiming
 import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.planner.PlanTrace
 import com.music.bitchord.djmix.core.planner.PlannerRequest
@@ -493,22 +494,25 @@ internal object MaestroJointRanker {
         val safe = cleanFloors.filter { aligned(it.first) }.let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) } +
             cleanFloors.filterNot { aligned(it.first) }.let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) }
         // When no floor is fully clean, a sustained married floor (eight bars heard together)
-        // still stands in for an unearned short swap: its measured clash costs already rank
-        // it against earned moves and other blends, but a 0.4-bar swap measuring clean over
-        // half a second must not outrank the blend the spec guarantees. With no such floor
-        // admitted, or a best move that is earned or sustained, the ordering is unchanged.
+        // still stands in for an unearned short swap — at wide tempo gaps only, where the
+        // spec's guaranteed floor is the 16-bar married blend and a sub-two-bar swap is the
+        // abrupt cut the owner reported. Its measured clash costs already rank it against
+        // earned moves and other blends, but a 0.4-bar swap measuring clean over half a
+        // second must not outrank it there. With no such floor admitted, a best move that
+        // is earned or sustained, or a tighter tempo tier, the ordering is unchanged.
         val sustainedFloors = floors.filter { (it.second.parts["bothAudibleBars"] ?: 0.0) >= 8.0 }
             .let { preferLongerMarried(it, MARRIED_LENGTH_MARGIN) }
-        val bestIsShortOrStitch = best == null ||
-            (best.second.parts["bothAudibleBars"] ?: 0.0) < 2.0 || best.second.parts["stitch"] == 1.0
-        val floorPool = safe.ifEmpty { if (bestIsShortOrStitch) sustainedFloors else emptyList() }
+        val wideTier = isWideTempoTier(request)
+        val bestIsShortWide = wideTier && best != null &&
+            (best.second.parts["bothAudibleBars"] ?: 0.0) < 2.0
+        val floorPool = safe.ifEmpty { if (bestIsShortWide) sustainedFloors else emptyList() }
         var hookDropCode: String? = null
         // First hook rejection from the upgrades gate below, captured as that gate evaluates; used only if no hook is kept.
         var firstHookRejection: String? = null
         val result: List<Pair<TransitionPlanV1, CandidateScore>> = if (floorPool.isEmpty()) {
             hookDropCode = "no-safe-floor"
             ordinary + floors
-        } else if (best != null && !replaceable(best.first, best.second, floorPool.first().first)) {
+        } else if (best != null && !replaceable(best.first, best.second, floorPool.first().first, wideTier)) {
             hookDropCode = "best-not-replaceable"
             ordinary + floors
         } else {
@@ -630,8 +634,15 @@ internal object MaestroJointRanker {
             (move.technique in ARRIVAL_MOVES && (score.parts["song"] ?: 0.0) > 0.0)
     }
 
+    /** WIDE tier of the craft spec: folded log tempo gap in (0.16, 0.287], where the married
+     *  16-bar blend is the only beat-matched floor the spec allows. */
+    private fun isWideTempoTier(request: PlannerRequest): Boolean {
+        val gap = MarriedTiming.gap(request.outTrack.bpm, request.inTrack.bpm) ?: return false
+        return gap > MarriedTiming.STANDARD_GAP
+    }
+
     private fun replaceable(plan: TransitionPlanV1, score: CandidateScore,
-        replacement: TransitionPlanV1? = null): Boolean {
+        replacement: TransitionPlanV1? = null, wideTier: Boolean = false): Boolean {
         val move = plan.choreography ?: return false
         if (plan.recipeParams["naturalFadeOut"] == 1.0) return false
         val plainBlend = move.technique in setOf(DjTechnique.PHRASE_BLEND, DjTechnique.VELVET_BLEND, DjTechnique.LR4_BASS_SWAP) &&
@@ -647,11 +658,12 @@ internal object MaestroJointRanker {
         val muffleVsMaskedFloor = move.technique == DjTechnique.MUFFLE_FILTER_OPEN &&
             replacement?.choreography?.craft?.move == CraftMove.MARRIED &&
             replacement.choreography?.craft?.mask?.vocalClash == true
-        // A short swap (under two bars both audible) with no earned reason does not replace
-        // the married floor the spec guarantees whenever the grids can be shared. The floor
-        // already carries the key/groove/vocal masks for its window; if no floor was
-        // admitted the swap stands unopposed, grids being the remaining excuse.
-        val shortSwapVsFloor = (score.parts["bothAudibleBars"] ?: 0.0) < 2.0 &&
+        // At a wide tempo gap, a short swap (under two bars both audible) with no earned
+        // reason does not replace the married floor the spec guarantees whenever the grids
+        // can be shared. The floor already carries the key/groove/vocal masks for its
+        // window; if no floor was admitted the swap stands unopposed, grids being the
+        // remaining excuse. Tighter tiers keep the pre-existing promotion rules only.
+        val shortSwapVsFloor = wideTier && (score.parts["bothAudibleBars"] ?: 0.0) < 2.0 &&
             replacement?.choreography?.craft?.move == CraftMove.MARRIED &&
             !earnedShortSwap(plan, score)
         val replaceable = move.longSweep || muffleVsMaskedFloor || shortSwapVsFloor || plainBlend &&
@@ -660,6 +672,12 @@ internal object MaestroJointRanker {
         // A full-length clean blend is not given up for a shorter arrangement that collapses the overlap.
         if (replacement != null && isLongCleanBlend(plan, score) &&
             collapsesLongBlend(replacement, plan)) return false
+        // A married floor must not halve the wall-clock span of an already sustained best:
+        // at slow tempos a 44 s anchored blend heard together for 7 bars is not a stitch
+        // to be cut to a 20 s floor heard for 12, whatever the bar counts say.
+        if (replacement?.choreography?.craft?.move == CraftMove.MARRIED &&
+            plan.overlapDurationMs > replacement.overlapDurationMs * 2 &&
+            (score.parts["bothAudibleBars"] ?: 0.0) >= 4.0) return false
         return true
     }
 

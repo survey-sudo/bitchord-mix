@@ -83,30 +83,33 @@ class MaestroJointRankerTest {
     }
 
     /**
-     * The reported wide-tempo pair (164.04 -> 130.03 BPM, FESTIVAL): a 0.41-bar split-mid
-     * swap scored 0.62 while the 16-bar married floor, generated on the same grids, scored
-     * below zero on envelope-simulated clash costs. The swap has no earned reason, so the
-     * sustained floor stands in for it even though the floor is not fully clean.
+     * Wide-tier geometry only: a sub-two-bar swap with no earned reason yields to the
+     * sustained married floor at a wide tempo gap (164.04 -> 130.03 BPM, gap 0.232), even
+     * when the floor is not fully clean. At a tight gap the same swap keeps its lead: the
+     * rule is scoped to the tier whose guaranteed floor is the 16-bar blend.
      */
     @Test
-    fun wideGapShortSwapYieldsToSustainedMarriedFloor() {
-        val request = request()
-        val swap = entry("split-mid-swap", overlapMs = 6_314, total = .619,
+    fun shortUnearnedSwapYieldsToSustainedFloorOnlyAtWideTier() {
+        fun swap() = entry("short-swap", overlapMs = 6_314, total = .62,
             technique = DjTechnique.SPLIT_MID_SWEEP, recipeId = "C2",
             parts = mapOf("bothAudibleBars" to 0.41, "beforeBars" to 0.17, "afterBars" to 0.24,
                 "stitch" to 1.0))
-        val married = entry("married-8-8", overlapMs = 26_000, total = -.39,
+        fun floor() = entry("married-8-8", overlapMs = 26_000, total = -.39,
             craft = CraftBlend(CraftMove.MARRIED, 8, 8, TeaseMask(vocalClash = true)),
             parts = mapOf("bothAudibleBars" to 15.93, "beforeBars" to 7.54, "afterBars" to 8.39,
                 "incomingLandingFit" to .72, "dualVocalCost" to -0.55,
                 "simulatedEnergyCost" to -0.45, "stitch" to 0.0))
-        val ordered = MaestroJointRanker.craftOrder(request, listOf(swap, married), null)
-        assertEquals("married-8-8", ordered.first().first.planId)
+        assertEquals("married-8-8",
+            MaestroJointRanker.craftOrder(wideRequest(), listOf(swap(), floor()), null)
+                .first().first.planId)
+        assertEquals("short-swap",
+            MaestroJointRanker.craftOrder(request(), listOf(swap(), floor()), null)
+                .first().first.planId)
     }
 
     @Test
-    fun earnedDropNaturalFadeAndLoopRollKeepLeadOverSustainedFloor() {
-        val request = request()
+    fun earnedShortSwapsKeepLeadAtWideTier() {
+        val request = wideRequest()
         fun marriedFloor() = entry("married-8-8", overlapMs = 26_000, total = -.39,
             craft = CraftBlend(CraftMove.MARRIED, 8, 8, TeaseMask(vocalClash = true)),
             parts = mapOf("bothAudibleBars" to 15.93, "beforeBars" to 7.54, "afterBars" to 8.39,
@@ -141,14 +144,31 @@ class MaestroJointRankerTest {
         assertEquals("natural-fade",
             MaestroJointRanker.craftOrder(request, listOf(naturalFade, marriedFloor()), null)
                 .first().first.planId)
-        // Owner-approved ap4 shape: a loop-roll hype move heard together for 2.44 bars is
-        // not a short swap at all and keeps its lead without needing an earned signal.
-        val ap4Like = entry("loop-roll-ap4", overlapMs = 9_000, total = .62,
+        // A loop-roll hype move heard together for over two bars is not a short swap at
+        // all and keeps its lead without needing an earned signal.
+        val loopRollWideAudible = entry("loop-roll-two-bars", overlapMs = 9_000, total = .62,
             technique = DjTechnique.LOOP_ROLL_DROP_SLAM, recipeId = "C2",
             parts = mapOf("bothAudibleBars" to 2.44, "stitch" to 1.0))
-        assertEquals("loop-roll-ap4",
-            MaestroJointRanker.craftOrder(request, listOf(ap4Like, marriedFloor()), null)
+        assertEquals("loop-roll-two-bars",
+            MaestroJointRanker.craftOrder(request, listOf(loopRollWideAudible, marriedFloor()), null)
                 .first().first.planId)
+    }
+
+    @Test
+    fun sustainedLongBestIsNotCollapsedByMarriedFloor() {
+        // A 44 s anchored blend heard together for 7 bars (before 3.5 / after 3.5) is not
+        // a stitch to be halved by a 20 s married floor, even though the floor is clean
+        // and the blend misses the sixteen-bar shape on both sides.
+        val request = request()
+        val longBest = entry("anchored-blend", overlapMs = 43_923, total = .70,
+            parts = mapOf("bothAudibleBars" to 7.01, "beforeBars" to 3.54, "afterBars" to 3.46,
+                "incomingLandingFit" to 1.0, "stitch" to 1.0))
+        val married = entry("married-8-4", overlapMs = 20_556, total = .38,
+            craft = CraftBlend(CraftMove.MARRIED, 8, 4),
+            parts = mapOf("bothAudibleBars" to 11.79, "beforeBars" to 8.07, "afterBars" to 3.72,
+                "incomingLandingFit" to 1.0, "stitch" to 0.0))
+        val ordered = MaestroJointRanker.craftOrder(request, listOf(longBest, married), null)
+        assertEquals("anchored-blend", ordered.first().first.planId)
     }
 
     @Test
@@ -292,6 +312,15 @@ class MaestroJointRankerTest {
         entry(id, overlapMs = overlapMs, total = total, technique = DjTechnique.DUB_ECHO_FREEZE,
             recipeId = "C2", nativeDrop = true, exitMs = 60_000, entryMs = 0, swapMs = 8_000,
             recipeParams = mapOf("clubEngine" to 1.0))
+
+    /** Wide-tier tempo geometry (folded log gap 0.232) on the standard fixture tracks. */
+    private fun wideRequest(): PlannerRequest {
+        val base = request()
+        return base.copy(
+            outTrack = base.outTrack.copy(bpm = 164.04),
+            inTrack = base.inTrack.copy(bpm = 130.03),
+        )
+    }
 
     private fun request(): PlannerRequest {
         val beats = (0L until 128_000L step 500).toList()
