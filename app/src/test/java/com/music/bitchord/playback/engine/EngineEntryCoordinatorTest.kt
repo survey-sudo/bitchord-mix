@@ -1470,7 +1470,7 @@ class EngineEntryCoordinatorTest {
                         },
                         prewarmTimeoutMs = 10_000L,
                         primeTimeoutMs = 800L,
-                        alignAttempts = 8,
+                        alignAttempts = 12,
                         minRemainingMs = 20_000L,
                         seekEpoch = { fakeExoState.seekEpoch },
                     )

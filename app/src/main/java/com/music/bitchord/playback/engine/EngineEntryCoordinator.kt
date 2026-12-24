@@ -41,8 +41,10 @@ internal class EngineMidSongSwitch(
     private val commit: (EnginePlayer, DspChain, ExoPlayer, Float) -> Boolean,
     private val prewarmTimeoutMs: Long = 20_000L,
     private val primeTimeoutMs: Long = 1_500L,
-    private val alignAttempts: Int = 8,
+    private val alignAttempts: Int = 12,
     private val positionToleranceMs: Long = 20L,
+    /** Inner target: keep correcting while attempts remain; [positionToleranceMs] is only the accept bound when they run out. */
+    private val alignTightToleranceMs: Long = 8L,
     private val rampSteps: Int = 5,
     private val rampStepMs: Long = 5L,
     private val minRemainingMs: Long = 20_000L,
@@ -128,7 +130,7 @@ internal class EngineMidSongSwitch(
                 if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
                 val exoBefore = exo.currentPosition
                 val offset = next.rawPositionMs - exoBefore
-                if (abs(offset) <= positionToleranceMs) { aligned = true; break }
+                if (abs(offset) <= alignTightToleranceMs) { aligned = true; break }
                 val target = (exoBefore + predictedSeekAdvanceMs).coerceAtLeast(0L)
                 next.seekTo(next.currentMediaItemIndex, target)
                 val landed = waitForSignal(primeTimeoutMs, next, exo) {
