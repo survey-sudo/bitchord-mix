@@ -51,7 +51,7 @@ class MixViewTruthfulUxTest {
             honestMove = "Drop Swap · LR4 EQ", reason = "renderMs=20 kickLagMs=2 lufsDelta=0 cpuUs=300 tier=SAFE_TIER0 NATIVE_PCM",
             actualDeckOverlapMs = 16_000, overlapBars = 8,
             audibleOverlapSec = 16.0, audibleOverlapBars = 8.0))
-        assertEquals("Drop Swap, both songs together for about 8 bars", reason)
+        assertEquals("Drop Swap, about 8 bars together", reason)
     }
 
     @Test fun captionHoldsThroughTheTailAfterTakeoverButNotAfterSkip() {
@@ -88,10 +88,18 @@ class MixViewTruthfulUxTest {
         )
         val detail = automixCardDetail(status)
         assertEquals(
-            "Muffle-In & Drop Open, both songs together for just 0.6 s — a quick swap · 164 → 130 BPM",
+            "Quick swap, about 0.6 s together · 164 → 130 BPM",
             detail,
         )
-        assertEquals(1, detail.split("Muffle-In & Drop Open").size - 1)
+        assertFalse(detail.contains("—"))
+        // The heading names the move; the line below starts at the overlap.
+        assertEquals(0, detail.split("Muffle-In & Drop Open").size - 1)
+        // A fallback crossfade heading is not followed by restating it underneath.
+        val crossfade = AutomixStatus(
+            headline = "Crossfading", detail = "Simple crossfade", style = "crossfade",
+            progress = 1f, state = "mixing", planType = "Crossfade", honestMove = "Crossfade",
+        )
+        assertEquals("", automixCardDetail(crossfade))
         // No audible evidence: no planned length is borrowed, absence is said instead.
         val unmeasured = automixCardDetail(status.copy(audibleOverlapSec = null, audibleOverlapBars = null))
         assertTrue(unmeasured.contains("isn't measured here"))

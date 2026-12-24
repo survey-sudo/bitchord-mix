@@ -119,25 +119,41 @@ internal fun automixCardHeadline(status: AutomixStatus?, chip: String?): String?
  */
 internal fun automixCardDetail(status: AutomixStatus?): String {
     if (status == null) return ""
-    val why = automixReasonLine(status)
-    var detail = status.detail.trim()
-    val headline = status.headline.trim()
-    if (headline.isNotEmpty() && detail.startsWith(headline)) {
-        detail = detail.removePrefix(headline).trim().trimStart('·', '-', '—').trim()
-    }
     val moveNames = listOfNotNull(
+        automixMoveTitle(status.honestMove.ifBlank { status.rung }),
         automixMoveTitle(status.honestMove),
         automixMoveTitle(status.rung),
         automixMoveTitle(status.planType),
         status.honestMove.takeIf { it.isNotBlank() },
         status.rung.takeIf { it.isNotBlank() },
     ).distinct()
+    // The heading already names the move or the verdict, so the line below it
+    // starts at the overlap: drop the reason line's rung prefix.
+    var why = automixReasonLine(status)
     for (move in moveNames) {
-        while (detail.endsWith(" · $move")) detail = detail.dropLast(move.length + 3).trimEnd()
-        if (detail == move) detail = ""
+        val stripped = listOf("$move, ", "$move — ", "$move · ", "$move - ")
+            .firstOrNull { why.startsWith(it) }?.let { why.removePrefix(it) }
+        if (stripped != null) { why = stripped; break }
+        if (why == move) { why = ""; break }
     }
-    val parts = listOfNotNull(why.takeIf { it.isNotBlank() }, detail.takeIf { it.isNotBlank() })
+    var detail = status.detail.trim()
+    val headline = status.headline.trim()
+    if (headline.isNotEmpty() && detail.startsWith(headline)) {
+        detail = detail.removePrefix(headline).trim().trimStart('·', '-', '—').trim()
+    }
+    // Say each thing once: drop segments that only restate the move name
+    // (including forms like "Simple crossfade" under a Crossfade verdict).
+    val detailText = detail.split(" · ").map { it.trim() }.filter { segment ->
+        val lower = segment.lowercase()
+        segment.isNotEmpty() && moveNames.none { move ->
+            val m = move.lowercase()
+            lower == m || (lower.endsWith(" $m") && segment.split(" ").size <= 3)
+        }
+    }.joinToString(" · ")
+    val parts = listOfNotNull(why.takeIf { it.isNotBlank() }, detailText.takeIf { it.isNotBlank() })
     val joined = parts.joinToString(" · ")
+        .replace(" — ", " · ")
+        .replaceFirstChar { it.uppercaseChar() }
     val audibleMissing = status.audibleOverlapSec == null && status.audibleOverlapBars == null &&
         !status.cleanHandover && status.overlapBars > 0
     return if (audibleMissing && joined.isNotBlank()) {
@@ -201,17 +217,20 @@ fun formatReceiptOverlapMs(ms: Long?): String {
     return "${tenths / 10}.${tenths % 10} s"
 }
 
-/** Both-audible length in listener words; "—" when it was never measured. */
+/**
+ * Both-audible length as one short estimate value. It comes from the planner's
+ * lane simulation, not a measurement, so it always carries "about".
+ */
 internal fun formatAudibleOverlap(sec: Double?, bars: Double?): String {
     if (sec == null && bars == null) return "—"
     val secText = sec?.takeIf { it.isFinite() }?.let { formatReceiptOverlapMs((it * 1000.0).roundToLong()) }
     return when {
         bars != null && bars >= 1.0 -> {
             val n = bars.roundToInt().coerceAtLeast(1)
-            val barsText = "about $n ${if (n == 1) "bar" else "bars"}"
-            if (secText != null) "$secText · $barsText" else barsText
+            "about $n ${if (n == 1) "bar" else "bars"}"
         }
-        else -> if (secText != null) "$secText · <1 bar" else "under 1 bar"
+        secText != null -> "about $secText"
+        else -> "under 1 bar"
     }
 }
 
@@ -235,18 +254,27 @@ fun automixReceiptRows(
     inspector: MixInspectorState?,
 ): List<AutomixReceiptRow> {
     val fallback = receipt?.safetyNet == true || receipt?.outcome == "FALLBACK"
+    if (fallback) {
+        // The planned mix never played, so its numbers say nothing here. Only the
+        // crossfade that did play is described, and only as far as it is known.
+        return buildList {
+            add(AutomixReceiptRow("Move", "Fallback crossfade"))
+            receipt?.actualHeardOverlapMs?.takeIf { it >= 0L }?.let {
+                add(AutomixReceiptRow("Crossfade that played", formatReceiptOverlapMs(it)))
+            }
+        }
+    }
     val plannedMove = receipt?.move?.trim().orEmpty().ifBlank {
         inspector?.honestMoveName?.trim().orEmpty().ifBlank {
             inspector?.recipeName?.trim().orEmpty().ifBlank { "—" }
         }
     }
-    val move = if (fallback) "Fallback crossfade" else automixMoveTitle(plannedMove) ?: plannedMove
+    val move = automixMoveTitle(plannedMove) ?: plannedMove
     return listOf(
         AutomixReceiptRow(
-            "Both audible together",
+            "Both together",
             formatAudibleOverlap(receipt?.audibleOverlapSec, receipt?.audibleOverlapBars),
         ),
-        AutomixReceiptRow("Planned overlap window", formatReceiptOverlapMs(receipt?.plannedOverlapMs)),
         AutomixReceiptRow("Move", move),
         AutomixReceiptRow("How it was blended", receiptBlendWords(receipt?.dspAssist)),
     )

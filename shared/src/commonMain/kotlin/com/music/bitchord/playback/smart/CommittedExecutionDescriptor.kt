@@ -117,11 +117,11 @@ fun audibleOverlapCopy(audibleSec: Double?, audibleBars: Double?): String {
     return when {
         audibleBars != null && audibleBars >= 1.0 -> {
             val bars = audibleBars.roundToInt().coerceAtLeast(1)
-            "both songs together for about $bars ${if (bars == 1) "bar" else "bars"}"
+            "about $bars ${if (bars == 1) "bar" else "bars"} together"
         }
         audibleBars != null || audibleSec != null -> {
-            val length = secText ?: "under a bar"
-            "both songs together for just $length — a quick swap"
+            val length = secText?.let { "about $it" } ?: "under a bar"
+            "quick swap, $length together"
         }
         else -> ""
     }

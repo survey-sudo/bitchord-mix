@@ -127,18 +127,22 @@ class AutomixReceiptUiTest {
             outcome = "DONE",
         )
         val rows = automixReceiptRows(receipt, inspector = null).associate { it.label to it.value }
-        assertEquals("11.9 s · about 8 bars", rows["Both audible together"])
-        assertEquals("16.0 s", rows["Planned overlap window"])
+        assertEquals("about 8 bars", rows["Both together"])
         assertEquals("Bass Swap", rows["Move"])
         assertEquals("Song parts separated out", rows["How it was blended"])
+        assertFalse(rows.containsKey("Planned overlap window"))
         assertFalse(rows.containsKey("Heard overlap"))
         assertFalse(rows.containsKey("Archetype"))
         assertFalse(rows.containsKey("Runtime"))
-        // A fallback receipt names the crossfade that was heard, not the planned move.
+        // A fallback receipt describes only the crossfade that played, with its
+        // heard length; the planned mix's numbers and blend words stay out.
         val fallbackRows = automixReceiptRows(
             receipt.copy(safetyNet = true, outcome = "FALLBACK"), inspector = null,
         ).associate { it.label to it.value }
         assertEquals("Fallback crossfade", fallbackRows["Move"])
+        assertEquals("15.0 s", fallbackRows["Crossfade that played"])
+        assertFalse(fallbackRows.containsKey("Both together"))
+        assertFalse(fallbackRows.containsKey("How it was blended"))
         assertEquals("—", formatReceiptOverlapMs(null))
         assertEquals("0.0 s", formatReceiptOverlapMs(0L))
 
