@@ -89,6 +89,34 @@ internal object CraftPlanner {
         }
     }
 
+    /**
+     * Phrase isolation of a loop span: a complete short phrase decays to near-silence at its end
+     * and is not sung straight into from the beat before, while a bar cut out of continuous
+     * singing stays loud at both edges. Same measure the detector reserves its isolated slot
+     * with; used only to prefer such loops for HOOK_BUILD_DROP, never to admit new ones.
+     */
+    fun loopIsolation(track: TrackAnalysisV3, startMs: Long, endMs: Long): Float {
+        val v = track.vocalPresence50fps
+        if (v.isEmpty() || endMs <= startMs) return 0f
+        fun meanMs(a: Long, b: Long): Float {
+            val lo = (a / 20).toInt().coerceIn(0, v.size); val hi = (b / 20).toInt().coerceIn(lo, v.size)
+            if (hi <= lo) return 0f
+            var sum = 0f; for (i in lo until hi) sum += v[i]
+            return sum / (hi - lo)
+        }
+        val end = meanMs(endMs - 150, endMs)
+        val beatMs = (endMs - startMs) / 4
+        val pre = meanMs(startMs - beatMs, startMs)
+        var peak = 0f
+        val lo = (startMs / 20).toInt().coerceIn(0, v.size); val hi = (endMs / 20).toInt().coerceIn(lo, v.size)
+        for (i in lo until hi) if (v[i] > peak) peak = v[i]
+        fun clamp01(x: Float) = x.coerceIn(0f, 1f)
+        return clamp01(1f - end / .35f) * clamp01(peak / .30f) * clamp01(1f - pre / .60f)
+    }
+
+    fun loopIsolation(track: TrackAnalysisV3, loop: HookLoop): Float =
+        loopIsolation(track, loop.startMs, loop.endMs)
+
     fun landing(track: TrackAnalysisV3, anchor: CraftAnchors.Anchor, move: CraftMove,
         trace: PlanTrace? = null): Boolean {
         if (move == CraftMove.MARRIED) return true

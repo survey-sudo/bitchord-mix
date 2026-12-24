@@ -786,6 +786,7 @@ object CraftFeatureExtractor {
         val sims = s.sims!!
         val bars = s.bars
         val found = ArrayList<HookLoop>()
+        val isolated = ArrayList<Pair<Float, Int>>()
         for (len in 1..2) for (start in s.bars / 2 until s.bars - len) {
             if ((start - s.phrase).mod(2) != 0) continue
             val from = s.start[start]
@@ -825,6 +826,13 @@ object CraftFeatureExtractor {
             val score = .35f * repetition + .25f * seam + .20f * closure + .20f * salience
             if (score < .65f) continue
             found += HookLoop(start, len, from, until, r2(score), r2(closure), r2(salience), r2(mean(s.vocal, start, start + len)))
+            // Phrase isolation: a short complete phrase that decays to near-silence at its end and
+            // is not sung straight into from the beat before. Adlib hooks sit there; cuts out of
+            // continuous singing do not. Recorded beside the candidate for the reserved slot below.
+            val beatMs = (until - from) / (len * 4)
+            val preVocal = mean(vocal50, (from - beatMs) / 20, from / 20)
+            val isolation = clamp01(1f - end / .35f) * clamp01(peak / .30f) * clamp01(1f - preVocal / .60f)
+            if (isolation >= .35f) isolated += isolation to found.size - 1
         }
         val kept = ArrayList<HookLoop>()
         // Generation order by descending score, ties to the earlier candidate: the
@@ -839,6 +847,14 @@ object CraftFeatureExtractor {
         for (idx in byScore) {
             val l = found[idx]
             if (kept.size < MAX_LOOPS && kept.none { l.startBar < it.startBar + it.bars && it.startBar < l.startBar + l.bars }) kept += l
+        }
+        // Reserved slot: the most phrase-isolated candidate the score ranking capped out, appended
+        // last so score-kept loops (and loop-carry selection over them) are unchanged. The planner
+        // prefers it only for hook-and-drop builds over continuous bars.
+        val bestIsolated = isolated.maxByOrNull { it.first }?.second
+        if (bestIsolated != null) {
+            val l = found[bestIsolated]
+            if (kept.none { l.startBar < it.startBar + it.bars && it.startBar < l.startBar + l.bars }) kept += l
         }
         s.loops = kept
     }

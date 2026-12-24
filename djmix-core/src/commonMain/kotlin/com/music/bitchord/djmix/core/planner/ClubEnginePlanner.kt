@@ -780,7 +780,11 @@ internal object ClubEnginePlanner {
             } else hooks
             val pulsesOut = if (looping) {
                 flooredHooks.mapNotNull { hook ->
-                    val anchor = CraftAnchors.Anchor(hook.startBar, hook.startMs, hook.score.toDouble())
+                    // Hook-and-drop prefers phrase-isolated loops (complete adlib phrases that
+                    // decay at their end) over bars cut out of continuous singing, at anchoring
+                    // and again at ranking; loop-carry keeps score order untouched.
+                    val anchor = CraftAnchors.Anchor(hook.startBar, hook.startMs, hook.score.toDouble() +
+                        if (kind == CraftMove.HOOK_BUILD_DROP) 0.5 * CraftPlanner.loopIsolation(out, hook) else 0.0)
                     // Only the looped hook slice repeats; check its beats without including unplayed lead-in bars.
                     val pulse = songA.at(hook.startMs, hook.startMs - 50, hook.endMs + 50).let {
                         if (it.evidence == SongPulse.Evidence.TOO_FEW_BEATS)

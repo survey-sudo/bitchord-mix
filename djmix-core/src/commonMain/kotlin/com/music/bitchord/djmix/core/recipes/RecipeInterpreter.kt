@@ -1001,6 +1001,9 @@ object RecipeInterpreter {
                 vocalMatchDb = move.outgoingVocalMatchDb,
                 // The outgoing long-sweep/craft LPF24 is a plain crossover: the warmth bell is for muffle moves only.
                 muffleWarmth = if (curves?.longSweep == true || craft != null) 0f else 1f,
+                // Hook loops blend their repeats at the widest seam the shared native core allows
+                // (32 ms clamp, host and phone identical); every other move keeps the 5 ms micro-seam.
+                microCrossfadeMs = if (craft?.move == com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP) 32.0 else 5.0,
                 lowCutSkirt = craft != null || plan.recipeParams["bassSkirtOut"] == 1.0,
                 splitTimelineLoopCarry = move.bedCarry != null || move.splitTimelineLoopCarry,
                 riserPitchClass = pitchClass,

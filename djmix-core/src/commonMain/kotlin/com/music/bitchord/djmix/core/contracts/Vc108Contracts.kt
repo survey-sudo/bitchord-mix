@@ -368,6 +368,8 @@ data class Vc108DeckConfig(
     val riserImpactEnabled: Boolean = false,
     val riserImpactFrame: Long = -1L,
     val muffleWarmth: Float = 1f,
+    /** Loop-wrap seam crossfade in ms (native clamp 4..32, host and phone share the core). */
+    val microCrossfadeMs: Double = 5.0,
     /** Craft-only: clear the 150 Hz LR4 crossover skirt from low-mid when low band is cut. */
     val lowCutSkirt: Boolean = false,
 )
