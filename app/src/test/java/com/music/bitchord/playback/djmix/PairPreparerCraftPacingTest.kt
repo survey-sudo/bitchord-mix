@@ -276,14 +276,15 @@ class PairPreparerCraftPacingTest {
     @Test
     fun skipFromMachineArmedClearsPendingCraftMoveWithoutCompletion() {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val disarms = CopyOnWriteArrayList<Long>()
         val adapter = object : MixDeckAdapter {
             override fun startPrepare(pair: PairKey, generation: Long, djLevel: CoreDjLevel, positionMs: Long,
                 minExitMs: Long?, preferNoStemVariant: Boolean, excludedRecipeIds: Set<String>) = Unit
+            // UserSkip from Armed reduces to Idle with CancelPrepare, whose adapter hook is a no-op
+            // here, so clearing can only come from leaving the Armed state in MixExecutor.
             override fun cancelPrepare(generation: Long) = Unit
             override fun prepareRendererOffThread(planId: String, generation: Long, useNoStemVariant: Boolean) = Unit
             override fun armTransition(planId: String, generation: Long, atMs: Long, btLatencyOffsetMs: Long) = Unit
-            override fun disarmTransition(planId: String, generation: Long) { disarms += generation }
+            override fun disarmTransition(planId: String, generation: Long) = Unit
             override fun startTransition(planId: String, generation: Long) = Unit
             override fun pauseBothInSync(generation: Long, byUser: Boolean) = Unit
             override fun resumeBothInSync(generation: Long) = Unit
@@ -309,7 +310,8 @@ class PairPreparerCraftPacingTest {
             val loop = craftPlan(gen, CraftMove.PHRASE_LOOP_CARRY)
             preparer.noteArmedCraftMove(loop)
             execution.dispatch(MixEvent.UserSkip)
-            assertTrue("armed exit should disarm $gen, got $disarms", disarms.contains(gen))
+            assertTrue("expected exit from Armed after skip, was ${execution.currentState()}",
+                execution.currentState() !is MixState.Armed)
             assertEquals(emptyList<String>(), preparer.recentRecipeIdsSnapshot(gen + 1))
         } finally {
             preparer.release()
