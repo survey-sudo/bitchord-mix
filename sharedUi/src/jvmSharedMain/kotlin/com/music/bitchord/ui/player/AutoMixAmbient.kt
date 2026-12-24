@@ -52,11 +52,10 @@ internal class AutoMixAmbient(
 /**
  * The backdrop's incoming share at the hand-over, or null to follow the reveal.
  *
- * With an artwork window the backdrop fade is started early and finishes at
- * the swap, together with cover and title — following the window's own
- * progress reaches it there without a jump. Only when there was no lead time
- * (no window: a manual skip, or a seek into the mix) is there nothing to fade
- * with, so the backdrop snaps instead of lingering on the old song.
+ * With an artwork window, cover and backdrop dissolve together after the swap,
+ * so the backdrop follows that reveal. When too little of the overlap is left
+ * after the swap there is no window and the cover cuts at once; the backdrop
+ * then switches with it instead of staying on the old song until the mix ends.
  */
 internal fun ambientHandoverEase(swapped: Boolean, currentIsIncoming: Boolean, hasWindow: Boolean): Float? =
     if (swapped && currentIsIncoming && !hasWindow) 1f else null
