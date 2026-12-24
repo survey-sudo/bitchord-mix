@@ -1542,6 +1542,67 @@ void loopMicroCrossfade(int rate) {
   assert(incoming.trackSecondsAt(release, rate) == double(incoming.loopEnd) / rate);
 }
 
+void scheduledLoopRepeats(int rate) {
+  Renderer renderer(rate);
+  const int length = 6 * rate;
+  for (int index = 0; index < 2; ++index) {
+    auto& deck = renderer.deck(index);
+    deck.left.resize(length);
+    deck.right.resize(length);
+    for (int frame = 0; frame < length; ++frame) {
+      // Low sine everywhere (seam-band measurable) plus an attack burst only at the loop
+      // start: a hard restart steps by the burst, a crossed seam does not.
+      const int inLoop = frame % (2 * rate);
+      const float burst = inLoop < rate / 10 ? .3f * (1.f - float(inLoop) / float(rate / 10)) : 0.f;
+      const float v = .5f * sine(frame, 55, rate) + burst;
+      deck.left[frame] = deck.right[frame] = v;
+    }
+    deck.loopStart = 0;
+    deck.loopEnd = 2 * rate;
+    deck.releaseAt = 1e18;
+    deck.knotTimes = {0, double(length)};
+    deck.knotPositions = {0, double(length)};
+    deck.stopAt = 10;
+  }
+  Vc108RackSettings config;
+  config.unified = true;
+  config.beatSec = .5;
+  for (auto& d : config.decks) d.microCrossfadeMs = 242.0;
+  config.decks[0].loopStartFrame = 0;
+  config.decks[0].loopEndFrame = 2 * rate;
+  config.decks[0].loopReleaseFrame = int64_t(1.75 * rate) + rate / 2;
+  config.decks[0].loopScheduleEnds = {rate, rate / 2, rate / 4};
+  config.decks[0].loopScheduleSeams = {0, rate / 10, rate / 20};
+  assert(renderer.setVc108Rack(config));
+  renderer.prepare();
+  const auto& deck = renderer.deck(0);
+  assert(deck.schedEnds.size() == 3 && deck.schedStarts.size() == 3);
+  assert(deck.sampleAt(rate - 1) == rate - 1);
+  assert(deck.sampleAt(rate) == 0);                    // segment 1 restarts at the attack
+  assert(deck.sampleAt(rate + rate / 2 - 1) == rate / 2 - 1);
+  assert(deck.sampleAt(rate + rate / 2) == 0);         // segment 2 restarts at the attack
+  assert(deck.sampleAt(rate + rate / 2 + rate / 4) == rate / 4);  // open continuation
+  assert(deck.sampleAt(deck.loopReleaseFrame) == deck.loopEnd);
+  const int seam = int(.242 * rate);
+  float a = 0, b = 0;
+  deck.read(rate - 1, seam, a, b);
+  const float before = a;
+  deck.read(rate, seam, a, b);
+  const float seamStep = std::abs(a - before);
+  deck.read(rate - 1, 1, a, b);
+  const float beforeHard = a;
+  deck.read(rate, 1, a, b);
+  const float hardStep = std::abs(a - beforeHard);
+  assert(seamStep < .05f);         // crossed seam is continuous
+  assert(hardStep > .2f);          // hard restart steps by the attack burst
+  assert(!deck.seamLow.empty());   // scheduled seam bands prepared on the control path
+  assert(std::abs(deck.seamLowAt(rate + 100, 0, 0.f)) > .1f);  // 55 Hz tail measured in-band
+  const auto& steady = renderer.deck(1);
+  assert(steady.schedEnds.empty());
+  assert(steady.sampleAt(2 * rate) == 0);  // legacy steady wrap unchanged
+  std::printf("scheduled riser-chop: restarts at attack, seam step %.4f vs hard %.4f\n", seamStep, hardStep);
+}
+
 void wetMaster(int rate) {
   auto probe = [&](bool effects, float riserLevel = 0.f) {
     Renderer renderer(rate);
@@ -1993,6 +2054,7 @@ int main() {
   clubFilterEnvelope(rate, FilterMode::LPF24, 0);
   clubFilterEnvelope(rate, FilterMode::HPF, 0);
   loopMicroCrossfade(rate);
+  scheduledLoopRepeats(rate);
   wetMaster(rate);
   benchmark(rate);
   std::puts("vc110 hard gate 1 passed at 48000 Hz");

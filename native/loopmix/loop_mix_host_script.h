@@ -931,6 +931,23 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
       if (!readLoopFrames("loopStartFrame", "inLoopStartFrame", deck.loopStartFrame) ||
           !readLoopFrames("loopEndFrame", "inLoopEndFrame", deck.loopEndFrame) ||
           !readLoopFrames("loopReleaseFrame", "inLoopReleaseFrame", deck.loopReleaseFrame)) return false;
+      // Riser-chop scheduled repeats (empty/absent = steady whole-loop repeats).
+      auto readLongArray = [&](const char* name, std::vector<int64_t>& target) {
+        const JsonVal* node = obj.get(name);
+        if (!node) return true;
+        if (node->kind != JsonVal::J_ARR) { err = std::string("invalid vc108Rack ") + name; return false; }
+        target.clear();
+        for (const auto& el : node->arr) {
+          if (el.kind != JsonVal::J_NUM || !std::isfinite(el.num)) {
+            err = std::string("invalid vc108Rack ") + name;
+            return false;
+          }
+          target.push_back(int64_t(std::llround(el.num)));
+        }
+        return true;
+      };
+      if (!readLongArray("loopScheduleEnds", deck.loopScheduleEnds) ||
+          !readLongArray("loopScheduleSeams", deck.loopScheduleSeams)) return false;
     }
   }
   if (!config.valid()) { err = "vc108Rack setting outside supported range"; return false; }
