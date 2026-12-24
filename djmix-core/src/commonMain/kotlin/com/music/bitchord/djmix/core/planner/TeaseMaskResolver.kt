@@ -117,11 +117,17 @@ object TeaseMaskResolver {
         var bothSec = 0.0
         var outSec = 0.0
         var inSec = 0.0
+        var bothSingSec = 0.0
+        var outSingSec = 0.0
+        var inSingSec = 0.0
         var t = 0.0
         while (t < duration) {
             val a = TrackSignalOps.vocalAtMs(out, plan.outgoingRhythmAt(t)) ?: 0f
             val b = TrackSignalOps.vocalAtMs(incoming, plan.incomingAt(t)) ?: 0f
             val step = VOCAL_STEP_MS / 1000.0
+            if (a >= MusicalEventAlignment.VOCAL_SINGING) outSingSec += step
+            if (b >= MusicalEventAlignment.VOCAL_SINGING) inSingSec += step
+            if (a >= MusicalEventAlignment.VOCAL_SINGING && b >= MusicalEventAlignment.VOCAL_SINGING) bothSingSec += step
             if (a > VOCAL_ACTIVE) outSec += step
             if (b > VOCAL_ACTIVE) inSec += step
             // Alternating phrases never put both voices in the same frame/window.
@@ -129,8 +135,8 @@ object TeaseMaskResolver {
             t += VOCAL_STEP_MS
         }
         val submerged = bothSec > VOCAL_CLASH_MAX_SEC
-        val trading = !submerged && bothSec > VOCAL_CLEAN_MAX_SEC &&
-            outSec >= VOCAL_TRADE_MIN_EACH_SEC && inSec >= VOCAL_TRADE_MIN_EACH_SEC
+        val trading = !submerged && bothSingSec > VOCAL_CLEAN_MAX_SEC &&
+            outSingSec >= VOCAL_TRADE_MIN_EACH_SEC && inSingSec >= VOCAL_TRADE_MIN_EACH_SEC
         return submerged to trading
     }
 }
