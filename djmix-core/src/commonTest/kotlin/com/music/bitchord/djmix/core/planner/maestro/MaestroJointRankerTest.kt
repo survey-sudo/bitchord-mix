@@ -74,6 +74,18 @@ class MaestroJointRankerTest {
     }
 
     @Test
+    fun unearnedShortRollKeepsItsSlotOnlyWhenItScoresAtLeastTheMarriedBlend() {
+        val request = request()
+        val roll = entry("roll", overlapMs = 2_411, total = .677, technique = DjTechnique.LOOP_ROLL_DROP_SLAM,
+            nativeDrop = true, parts = mapOf("bothAudibleBars" to .32, "tilt" to .022))
+        fun first(total: Double) = MaestroJointRanker.craftOrder(
+            request, listOf(married("married-8-8", 8, 8, overlapMs = 32_219, total = total), roll), null)
+        assertEquals("married-8-8", first(.867).first().first.planId)
+        assertTrue(first(.867).any { it.first.planId == "roll" }, "the roll stays available")
+        assertEquals("roll", first(.60).first().first.planId)
+    }
+
+    @Test
     fun cleanMaskedMarriedFloorReplacesMuffleInChosenForTheSameVocalClash() {
         val request = request()
         val muffle = entry("muffle-in", overlapMs = 16_000, total = .99,
