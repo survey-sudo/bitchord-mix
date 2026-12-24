@@ -273,6 +273,12 @@ internal class EnginePlayer(
     @Volatile private var analysisChanged = false
     private var preparing = false
     private var armed = false
+        set(value) {
+            field = value
+            // Single place where the engine lets go of an armed mix (seek, move, track change,
+            // stop, stage, return to Exo, handover): an uncompleted armed loop never played.
+            if (!value) controller.enginePreparer()?.clearEngineArmedCraftMove()
+        }
 
     /**
      * The mix the engine has prepared for the coming boundary, for the Automix line and its flag: the

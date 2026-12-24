@@ -756,7 +756,9 @@ class PairPreparer(
         inLevel: (String, String) -> Float = { _, _ -> 1f },
         highQuality: () -> Boolean = { true },
     ) {
+        mixExecutor?.onArmedMixExited = null
         mixExecutor = executor
+        executor?.onArmedMixExited = { generation -> clearPendingCraftMove(generation) }
         inLevelProvider = inLevel
         highQualityProvider = highQuality
     }
@@ -776,13 +778,15 @@ class PairPreparer(
 
     /**
      * Completed-recipe history for planning [planningGeneration]. The armed craft loop move is
-     * appended only for a later pair: replanning this same pair (remix probe, refined re-plan,
-     * engine UPGRADE/retake) must not see its own bold move as the previous transition.
+     * appended only while still armed (or running) for a pair other than [planningGeneration]:
+     * replanning this same pair (remix probe, refined re-plan, engine UPGRADE/retake) must not see
+     * its own bold move as the previous transition. Compared by generation equality only, because
+     * machine and standalone generations belong to disjoint ID spaces and have no shared ordering.
      */
     internal fun recentRecipeIdsSnapshot(planningGeneration: Long): List<String> = synchronized(historyLock) {
         val done = recentRecipeIds.toList()
         val pending = pendingCraftMove
-        if (pending != null && pending.first < planningGeneration && pending.first > lastRecordedDoneGen) {
+        if (pending != null && pending.first != planningGeneration) {
             done + pending.second
         } else done
     }
@@ -803,6 +807,13 @@ class PairPreparer(
     internal fun clearPendingCraftMove(generation: Long) {
         synchronized(historyLock) {
             if (pendingCraftMove?.first == generation) pendingCraftMove = null
+        }
+    }
+
+    /** Engine disarmed its mix without completing or falling back: the armed move never played. */
+    internal fun clearEngineArmedCraftMove() {
+        synchronized(historyLock) {
+            pendingCraftMove = null
         }
     }
 
@@ -1559,12 +1570,12 @@ class PairPreparer(
     }
 
     internal fun recordCompletedPlan(generation: Long, plan: TransitionPlanV1?, fallbackRecipeId: String? = null) {
-        if (generation == lastRecordedDoneGen) return
-        lastRecordedDoneGen = generation
         synchronized(historyLock) {
-            if (pendingCraftMove != null && pendingCraftMove!!.first <= generation) pendingCraftMove = null
+            if (generation == lastRecordedDoneGen) return
+            lastRecordedDoneGen = generation
+            if (pendingCraftMove?.first == generation) pendingCraftMove = null
+            recordCompletedRecipe(craftLoopMoveName(plan) ?: plan?.recipeId ?: fallbackRecipeId)
         }
-        recordCompletedRecipe(craftLoopMoveName(plan) ?: plan?.recipeId ?: fallbackRecipeId)
     }
 
     fun recordTiming(
@@ -1670,12 +1681,7 @@ class PairPreparer(
     }
 
     fun invalidate(reason: String = "", keepAnalysis: Boolean = false) {
-        val invalidatedGen = _state.value?.generation ?: generation.get()
-        if (invalidatedGen > 0L) {
-            clearPendingCraftMove(invalidatedGen)
-        } else {
-            synchronized(historyLock) { pendingCraftMove = null }
-        }
+        synchronized(historyLock) { pendingCraftMove = null }
         refusedRequest = null
         generation.set(-1L)
         stemWindowPlanner.cancel()
@@ -1720,6 +1726,7 @@ class PairPreparer(
         activeRequest = null
         refusedRequest = null
         val cur = _state.value
+        mixExecutor?.onArmedMixExited = null
         collectorJob?.cancel()
         collectorJob = null
         sessionManager.closeSupersededSession(cur, -1L)
@@ -2308,7 +2315,7 @@ class PairPreparer(
         if (!released) mixExecutor?.recordEngineFeedback(plan, signal, fromMs, toMs)
     }
 
-    private fun abandonPreparation(
+    internal fun abandonPreparation(
         gen: Long,
         request: PrepRequest,
         reason: RefusalReason,
@@ -2323,7 +2330,6 @@ class PairPreparer(
          */
         keepAnalysis: Boolean = false,
     ) {
-        clearPendingCraftMove(gen)
         var abandoned = false
         publishIfCurrent(gen) { cur ->
             abandoned = cur.preparedSession == null && cur.state !in ACTIVE_EXECUTION_STATES && cur.state != PrepState.DONE &&
@@ -2334,6 +2340,7 @@ class PairPreparer(
                 timings = cur.timings.copy(fallbackReason = detail),
             )
         }
+        if (abandoned) clearPendingCraftMove(gen)
         val idleForGeneration = _state.value?.let { it.generation == gen && it.state == PrepState.IDLE } == true
         if ((abandoned || idleForGeneration) && generation.get() == gen) {
             cancelAnalysisWait(gen)
