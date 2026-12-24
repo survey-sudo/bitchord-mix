@@ -19,6 +19,7 @@ import com.music.bitchord.djmix.core.contracts.InstrumentalBedCarry
 import com.music.bitchord.djmix.core.contracts.LinkedBassEdge
 import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
+import com.music.bitchord.djmix.core.contracts.PayoffKind
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_ENTRY_SKIP_SECONDS
 import com.music.bitchord.djmix.core.contracts.MIX_MAX_STRETCH
 import com.music.bitchord.djmix.core.contracts.RefusalReason
@@ -927,12 +928,24 @@ internal object ClubEnginePlanner {
                         continue
                     }
                     val clock = timing.clock
+                    // Riser chop: repeats shorten over the build only on a verified rising
+                    // landing (the same DROP + positive tension + sub-rise evidence the hook
+                    // landing gate already requires); every other plan keeps steady repeats.
+                    val riserLens = if (isHook && hook != null) {
+                        val payoff = incoming.craft?.payoffs?.firstOrNull { it.bar == b.bar }
+                        if (payoff?.kind == PayoffKind.DROP && payoff.buildTension > 0f && payoff.subRiseDb >= 5.6f) {
+                            val beatSec = (hook.endMs - hook.startMs) / 1000.0 / (4.0 * hook.bars)
+                            MarriedTiming.riserChopLensBeats(tease * 4).map { it * beatSec }
+                                .takeIf { it.isNotEmpty() }
+                        } else null
+                    } else null
                     val tempo = move.copy(outgoingRate = timing.ratio, incomingRate = 1 / timing.ratio,
                         blendTempoClock = clock, tempoGlide = timing.glide,
                         outgoingLoopStartSec = hook?.startMs?.div(1000.0), outgoingLoopEndSec = hook?.endMs?.div(1000.0),
                         outgoingLoopStartMixSec = hook?.let {
                             if (isHook) clock.mixTimeAtAdvance(DeckTarget.OUT, prerollBars * 240.0 / bpmA) else 0.0
                         },
+                        loopRepeatLensSec = riserLens,
                         outgoingLoopReleaseMixSec = hook?.let { clock.releaseSeconds })
                     val plan = TransitionPlanV1(
                         planId = "plan-${request.generation}-${recipe.id}-${kind.name.lowercase()}-$exit-$cue-${timing.releaseMs}",

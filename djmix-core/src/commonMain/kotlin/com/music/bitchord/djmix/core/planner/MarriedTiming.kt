@@ -83,5 +83,31 @@ internal class MarriedTiming private constructor(
             return BlendTempoClock.create(0.0, settled, ratio, 1 / ratio)?.copy(linear = true)
                 ?.let { MarriedTiming(ratio, totalBars, 0, it, bar, outBpm) }
         }
+
+        /**
+         * Riser-chop repeat lengths in beats for a build of [totalBeats]: whole bars through
+         * the first half, half bars to three quarters, single beats to seven eighths, then
+         * half beats, always leaving the final beat open (no repeat scheduled into it). At
+         * 32 beats: 4x4 + 4x2 + 4x1 + 6x0.5, repeats covering 31 beats. Every repeat restarts
+         * at the loop attack, so the loop audibly speeds up with the incoming build.
+         */
+        fun riserChopLensBeats(totalBeats: Int): List<Double> {
+            if (totalBeats < 8) return emptyList()
+            val out = ArrayList<Double>()
+            var elapsed = 0.0
+            while (elapsed < totalBeats - 1.0) {
+                val len = when {
+                    elapsed < totalBeats * .5 -> 4.0
+                    elapsed < totalBeats * .75 -> 2.0
+                    elapsed < totalBeats * .875 -> 1.0
+                    else -> .5
+                }
+                val capped = minOf(len, totalBeats - 1.0 - elapsed)
+                if (capped <= 0.0) break
+                out += capped
+                elapsed += capped
+            }
+            return out
+        }
     }
 }

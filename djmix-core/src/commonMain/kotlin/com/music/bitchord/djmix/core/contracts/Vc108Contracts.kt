@@ -136,6 +136,12 @@ data class Vc108Choreography(
     val outgoingLoopEndSec: Double? = null,
     val outgoingLoopStartMixSec: Double? = null,
     val outgoingLoopReleaseMixSec: Double? = null,
+    /**
+     * Riser-chop repeat lengths in source seconds: every repeat restarts at the loop attack,
+     * shortening over a verified rising build (see MarriedTiming.riserChopLensBeats). Null
+     * keeps steady whole-loop repeats and is bit-identical to legacy playback.
+     */
+    val loopRepeatLensSec: List<Double>? = null,
     /** The rhythmic bed loops; a separated vocal, when available, retains its source clock. */
     val splitTimelineLoopCarry: Boolean = false,
     /** Absolute source seconds on B. Whole-loop release runs forward from the source loop end. */
@@ -370,6 +376,13 @@ data class Vc108DeckConfig(
     val muffleWarmth: Float = 1f,
     /** Loop-wrap seam crossfade in ms (native clamp 4..32, host and phone share the core). */
     val microCrossfadeMs: Double = 5.0,
+    /**
+     * Scheduled loop repeats in region frames: per-segment source lengths from the loop start,
+     * and the seam ring (frames of source continuation) at each segment start after the first.
+     * Empty keeps steady whole-loop repeats.
+     */
+    val loopScheduleEnds: List<Long> = emptyList(),
+    val loopScheduleSeams: List<Long> = emptyList(),
     /** Craft-only: clear the 150 Hz LR4 crossover skirt from low-mid when low band is cut. */
     val lowCutSkirt: Boolean = false,
 )

@@ -193,6 +193,17 @@ internal fun TransitionPlanV1.outgoingRhythmAt(ms: Double): Long {
     val start = move.outgoingLoopStartSec?.times(1000)?.roundToLong() ?: return source
     val length = (move.outgoingLoopEndSec?.times(1000)?.roundToLong() ?: return source) - start
     val until = move.outgoingLoopReleaseMixSec?.times(1000) ?: return source
+    // Scheduled riser-chop repeats: each segment restarts at the loop attack; past the last
+    // scheduled segment the source continues naturally through the open final beat.
+    val lensMs = move.loopRepeatLensSec?.map { it * 1000.0 }
+    if (!lensMs.isNullOrEmpty() && length > 0 && source >= start) {
+        var elapsed = (source - start).toDouble()
+        for (lenMs in lensMs) {
+            if (elapsed < lenMs) return start + elapsed.roundToLong()
+            elapsed -= lenMs
+        }
+        return start + elapsed.roundToLong()
+    }
     return when {
         source < start || length <= 0 -> source
         ms < until -> start + (source - start) % length
