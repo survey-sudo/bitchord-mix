@@ -928,7 +928,13 @@ object AcousticMixVerifier {
                 plan, request.outTrack, request.inTrack, shared)
             shared.coincidenceTimes(outBeatSec, inBeatSec, bridgeAnchor / 1000)
         }?.map { it * 1000 } ?: generateSequence(bridgeAnchor) { it + coincidence }
-        return observations.takeWhile { it <= plan.overlapDurationMs }.mapNotNull { time ->
+        // Observations stop at the outgoing loop's release: past it the deck has let go of
+        // the loop (and is cut at the landing), so its resume position is not loop groove.
+        // A dip-cut loop resumes mid-beat by design; counting that sample reported a
+        // spurious constant lag at the boundary only.
+        val loopReleaseMs = move.outgoingLoopReleaseMixSec?.times(1000)
+        val bound = minOf(plan.overlapDurationMs.toDouble(), loopReleaseMs ?: Double.MAX_VALUE)
+        return observations.takeWhile { it <= bound && (loopReleaseMs == null || it < loopReleaseMs) }.mapNotNull { time ->
             val a = plan.outgoingRhythmAt(time)
             val b = plan.incomingAt(time)
             val beatA = MusicalEventAlignment.detectedBeatAt(out, a.toDouble(), request.outTrack.bpm) ?: return@mapNotNull null
