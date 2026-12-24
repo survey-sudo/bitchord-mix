@@ -371,12 +371,20 @@ class CraftCurvesTest {
             val lowB = bands(curves, DeckTarget.IN).getValue(Vc109LaneKind.LR4_LOW_GAIN)
             var t = 0.0
             while (t <= curves.release + 1e-9) {
-                val sum = at(lowA, t) + at(lowB, t)
-                assertTrue(sum <= 1.000001, "$craft tail $tail low sum $sum at $t")
+                if (craft.move == CraftMove.HOOK_BUILD_DROP) {
+                    assertEquals(1.0, at(lowA, t), 1e-4, "$craft tail $tail A low band whole at $t")
+                } else {
+                    val sum = at(lowA, t) + at(lowB, t)
+                    assertTrue(sum <= 1.000001, "$craft tail $tail low sum $sum at $t")
+                }
                 t += .005
             }
             assertEquals(1.0, at(lowB, curves.strike), 1e-4, "$craft tail $tail B bass full on strike")
-            assertEquals(0.0, at(lowA, curves.strike), 1e-4, "$craft tail $tail A bass gone on strike")
+            if (craft.move == CraftMove.HOOK_BUILD_DROP) {
+                assertEquals(1.0, at(lowA, curves.strike), 1e-4, "$craft tail $tail A bands whole on strike (HPF lane thins)")
+            } else {
+                assertEquals(0.0, at(lowA, curves.strike), 1e-4, "$craft tail $tail A bass gone on strike")
+            }
             assertEquals(1.0, at(curves.fader(DeckTarget.IN), curves.strike), 1e-4, "$craft tail $tail B full on strike")
             val outFader = curves.fader(DeckTarget.OUT)
             assertEquals(0.0, at(outFader, curves.release), 1e-6, "$craft tail $tail A silent at release")
@@ -442,8 +450,8 @@ class CraftCurvesTest {
             assertEquals(EnvelopeKind.HIGH_PASS_HZ, outFilter.kind)
             assertEquals(20.0, at(outFilter, 0.0), 1.0)
             assertTrue(at(outFilter, bar * 2) in 160.0..175.0, "HPF past bass swap ${at(outFilter, bar * 2)}")
-            assertTrue(at(outFilter, bar * 5.75) in 285.0..305.0, "HPF mid sweep ${at(outFilter, bar * 5.75)}")
-            assertEquals(350.0, at(outFilter, curves.strike), 1.0)
+            assertTrue(at(outFilter, bar * 5.75) in 315.0..330.0, "HPF mid sweep ${at(outFilter, bar * 5.75)}")
+            assertEquals(420.0, at(outFilter, curves.strike), 1.0)
             val inFilter = assertNotNull(curves.filterLane(DeckTarget.IN))
             assertEquals(EnvelopeKind.LOW_PASS_HZ, inFilter.kind)
             assertEquals(300.0, at(inFilter, 0.0), 5.0)
