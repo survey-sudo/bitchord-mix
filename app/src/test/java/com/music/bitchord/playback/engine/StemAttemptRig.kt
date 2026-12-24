@@ -337,10 +337,20 @@ internal class StemAttemptRig {
 
     /** Waits for another thread to get somewhere; never a fixed delay. */
     fun await(what: String, done: () -> Boolean) {
-        val until = System.nanoTime() + 20_000_000_000L
+        var until = System.nanoTime() + 20_000_000_000L
+        var admitBudget = ADMISSION_FREEZE_NANOS
         while (true) {
             idle()
             if (done()) return
+            // Do not move virtual time while a stem attempt waits for admission: the
+            // lane runs on another thread, and pumping the song clock here would carry
+            // the position past the target's lead or cutoff before it got a turn.
+            if (admitBudget > 0 && stemAdmissionPending()) {
+                val spent = awaitStemAdmissionWindow({ done() }, admitBudget)
+                admitBudget -= spent
+                until += spent
+                if (done()) return
+            }
             check(System.nanoTime() < until) { "timed out waiting for $what\n${dump()}" }
             // The engine's event poll is a 20 ms delay: virtual time moves, never faster than real time.
             LockSupport.parkNanos(1_000_000)
@@ -385,18 +395,19 @@ internal class StemAttemptRig {
 
     fun play(what: String, max: Int = 1_500, done: () -> Boolean) {
         // Paced, so the song never runs away from the threads that prepare what plays next.
-        var admitBudget = 30_000_000_000L
+        var admitBudget = ADMISSION_FREEZE_NANOS
         repeat(max) {
             if (done()) return
             // Virtual time must not outrun the stem lane the wait depends on: while a stem
             // token is issued but its separation has not started (and the attempt has not
             // ended), the song clock is frozen and only real time passes. Ticking here would
             // advance the shown position past the cold-target lead at admission
-            // (TrackAnalyzer.freshStemDeferReason judges transitionStart - position), so a
-            // lane starved of CPU under load would defer with INCOMPLETE without ever
-            // calling the separator, and the stage this wait is for could never arrive.
+            // (TrackAnalyzer.freshStemDeferReason judges transitionStart - position) or past
+            // the target cutoff, so a lane starved of CPU under load would defer with
+            // INCOMPLETE without ever calling the separator, and the stage this wait is for
+            // could never arrive (await, settle and play all observe the same freeze).
             if (admitBudget > 0 && stemAdmissionPending()) {
-                admitBudget = awaitStemAdmissionWindow(done, admitBudget)
+                admitBudget -= awaitStemAdmissionWindow({ done() }, admitBudget)
                 if (done()) return
             }
             tick(); LockSupport.parkNanos(2_000_000)
@@ -420,19 +431,31 @@ internal class StemAttemptRig {
     /**
      * Parks in real time (main-looper tasks due now still run via [idle], but no virtual
      * time passes and the speaker does not drain) until no stem attempt is pending
-     * admission or [done] fires. Returns the remaining [budgetNanos]; when the budget
-     * runs out the caller falls back to ticking, so a genuinely stuck lane still fails
-     * with the usual "never reached" instead of hanging the suite.
+     * admission or [stop] fires. Returns the real nanoseconds spent (at most [budgetNanos]);
+     * when the budget runs out the caller falls back to its normal clock, so a genuinely
+     * stuck lane still fails with the usual timeout instead of hanging the suite.
      */
-    private fun awaitStemAdmissionWindow(done: () -> Boolean, budgetNanos: Long): Long {
-        val until = System.nanoTime() + budgetNanos
-        while (stemAdmissionPending() && !done()) {
+    private fun awaitStemAdmissionWindow(stop: () -> Boolean, budgetNanos: Long): Long {
+        val start = System.nanoTime()
+        val until = start + budgetNanos
+        while (stemAdmissionPending() && !stop()) {
             idle()
-            if (done() || !stemAdmissionPending()) break
-            if (System.nanoTime() >= until) return 0L
-            LockSupport.parkNanos(1_000_000)
+            if (stop() || !stemAdmissionPending()) break
+            val now = System.nanoTime()
+            if (now >= until) break
+            LockSupport.parkNanos(minOf(1_000_000L, until - now))
         }
-        return (until - System.nanoTime()).coerceAtLeast(0L)
+        return (System.nanoTime() - start).coerceIn(0L, budgetNanos)
+    }
+
+    private companion object {
+        /**
+         * Real-time admission wait allowed per play/await/settle call before virtual
+         * time resumes. Must stay well under the rig gates' 30 s real-time deadline
+         * (Gate.pass): a QUEUED case parks in a wait while the blocker gate is held,
+         * and a 30 s freeze would starve that gate past its own timeout.
+         */
+        const val ADMISSION_FREEZE_NANOS = 10_000_000_000L
     }
 
     // --- queries ----------------------------------------------------------------------------
@@ -464,7 +487,8 @@ internal class StemAttemptRig {
     fun settle() {
         var still = 0
         var last = -1
-        val until = System.nanoTime() + 20_000_000_000L
+        var until = System.nanoTime() + 20_000_000_000L
+        var admitBudget = ADMISSION_FREEZE_NANOS
         while (true) {
             idle()
             // With no token yet, the dry floor must have armed first: a target is only
@@ -476,6 +500,15 @@ internal class StemAttemptRig {
             still = if (over && quiet && lines.size == last) still + 1 else 0
             last = lines.size
             if (still > 40) return
+            // The stability tail and the wait below both move the song clock 1 ms per
+            // turn; while a newly issued attempt is still waiting for the lane, that
+            // would carry playback past its cutoff before it ever separated.
+            if (!released && admitBudget > 0 && stemAdmissionPending()) {
+                val spent = awaitStemAdmissionWindow({ released }, admitBudget)
+                admitBudget -= spent
+                until += spent
+                continue
+            }
             check(System.nanoTime() < until) { "timed out waiting for the attempts to settle\n${dump()}" }
             LockSupport.parkNanos(1_000_000)
             if (!released) shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1))
@@ -518,6 +551,11 @@ internal class StemAttemptRig {
         separator.gate.release()
         blocker?.get(10, TimeUnit.SECONDS)
         blocker = null
+    }
+
+    /** Frees only the lane blocker (the separator gate stays held), for the held-lane test. */
+    fun releaseLaneBlocker() {
+        blockerGate.release()
     }
 
     fun replanOnAnalysis() {
