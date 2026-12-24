@@ -391,8 +391,12 @@ internal class EngineEntryCoordinator(
         attempts = 0
         wakeAgain = false
         lastNoteKey = null
-        attemptJob?.cancel()
-        attemptJob = scope.launch { runPasses() }
+        // Join the cancelled attempt before building anything new: its cleanup (engine
+        // release, Exo volume/focus restore, tape-file close) must land first, or the new
+        // attempt races it (shared tape file, ramped volume read).
+        val previous = attemptJob
+        previous?.cancel()
+        attemptJob = scope.launch { previous?.join(); runPasses() }
     }
 
     fun wake() {
@@ -410,14 +414,16 @@ internal class EngineEntryCoordinator(
             lastNoteKey = null
         }
         targetIndex = exo.currentMediaItemIndex
-        if (attemptJob?.isActive == true) {
+        val previous = attemptJob
+        if (previous?.isActive == true) {
             if (exo.isPlaying) {
                 wakeAgain = true
                 return
             }
-            cancelForTransition()
+            previous.cancel()
         }
-        attemptJob = scope.launch { runPasses() }
+        // Join the cancelled attempt first (see start()): no overlapping engines/decoders.
+        attemptJob = scope.launch { previous?.join(); runPasses() }
     }
 
     fun cancelForTransition() {

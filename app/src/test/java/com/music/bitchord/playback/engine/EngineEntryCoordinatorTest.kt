@@ -1128,6 +1128,58 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    @Test fun restartSeekDuringTakeoverDoesNotDirectEnterOverSoundingExo() {
+        val rig = Rig()
+        try {
+            val gate = newDecodeGate()
+            rig.decodeGate = gate
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 2_000L)
+            rig.fakeExoState.heardPastGrace = true // Exo is sounding this song past the grace
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(15)
+            assertNotNull(rig.lastSwitchEngine)
+            assertNull(rig.activeEngine)
+
+            rig.fakeExoState.userSeekTo(0L) // previous = restart to 0
+            c.cancelForTransition() // PlaybackService.onPositionDiscontinuity(SEEK)
+            c.wake()
+            gate.countDown()
+            rig.decodeGate = null
+            rig.pumpUntil("prepared takeover after restart", maxTicks = 1_500) { rig.activeEngine != null }
+            assertEquals("restart over sounding Exo must use the prepared switch, never a cold direct entry", 0, rig.directCalls)
+            assertTrue("entry must be the gapless mid-song commit", rig.fakeExoState.tornDown)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun cancelledAttemptIsJoinedBeforeNextAttemptBuilds() {
+        val rig = Rig()
+        try {
+            val gate = newDecodeGate()
+            rig.decodeGate = gate
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(15)
+            assertNotNull(rig.lastSwitchEngine)
+
+            rig.fakeExoState.userSeekTo(12_000L)
+            c.cancelForTransition()
+            c.wake()
+            gate.countDown()
+            rig.decodeGate = null
+            rig.pumpUntil("takeover after seek", maxTicks = 1_500) { rig.activeEngine != null }
+            assertTrue("a new attempt must not build its engine before the cancelled one is released: ${rig.buildReleaseSnapshots}",
+                rig.buildReleaseSnapshots.size >= 2 && rig.buildReleaseSnapshots.drop(1).all { snap -> snap.all { it } })
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
     @Test fun bluetoothRouteChangeDuringWarmupAndRampRestoresAttributesAndStopsSwitch() {
         assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
             rig.routeOk = false // PlaybackService route-change guard (cancelForTransition + wake)
@@ -1722,6 +1774,7 @@ class EngineEntryCoordinatorTest {
         var commitRefused = false
         var sleepAfterTrack = false
         var directCalls = 0
+        val buildReleaseSnapshots = CopyOnWriteArrayList<List<Boolean>>()
         var prewarmTimeoutMsForTest = 10_000L
         private var lastAudioNs = System.nanoTime()
         private var lastLooperMs = 0L
@@ -1928,6 +1981,7 @@ class EngineEntryCoordinatorTest {
                             }
                             buildEngine(fb, bfb).also { (engine, _) ->
                                 lastSwitchEngine = engine
+                                buildReleaseSnapshots += builtEngines.dropLast(1).map { isReleased(it) }
                                 onMakeSwitchEngine?.invoke(engine)
                             }
                         },
