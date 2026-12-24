@@ -177,6 +177,28 @@ class CraftFeatureExtractorTest {
     }
 
     @Test
+    fun aStartInsideThePreviousWordsTailIsRefused() {
+        // The previous word peaks at 350 ms and falls through the 500 ms start to its valley at
+        // 700 ms, where the next word attacks. A loop cut at 500 ms would repeat the tail of the
+        // previous word, so the clear valley 200 ms later must not legitimise the 500 ms start.
+        val tail = FloatArray(50) { i ->
+            val t = i * 20
+            when {
+                t < 180 -> 0f
+                t <= 350 -> .5f * (t - 180) / 170f
+                t <= 700 -> .5f - (.5f - .18f) * (t - 350) / 350f
+                t <= 760 -> .18f + (.4f - .18f) * (t - 700) / 60f
+                t <= 900 -> .4f - (.4f - .05f) * (t - 760) / 140f
+                else -> .05f
+            }
+        }
+        assertTrue(!CraftFeatureExtractor.voiceAttackBoundary(tail, 500L, 500L),
+            "a start containing the previous word's tail is refused")
+        assertTrue(CraftFeatureExtractor.voiceAttackBoundary(tail, 700L, 500L),
+            "the valley itself, where the next word attacks, is an attack")
+    }
+
+    @Test
     fun aDownbeatAttackKeepsItsGridCutInTheReservedSlot() {
         // Repeating groove, five complete phrases: four quiet bars and the ad-lib phrase whose
         // softer downbeat attack follows a louder pickup syllable in the same bar. The louder

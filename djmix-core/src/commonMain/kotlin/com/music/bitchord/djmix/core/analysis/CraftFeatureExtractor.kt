@@ -847,10 +847,15 @@ object CraftFeatureExtractor {
             // enters on its own decay (voice already falling from the beat before, or quiet entry),
             // not sung straight through. Adlib hooks sit there; cuts out of continuous singing do
             // not. Recorded beside the candidate for the reserved slot below.
-            val isolation = isolationOf(vocal50, from, until, end, peak, downbeat = true)
+            // A bar-aligned start sitting on its own voice attack is a phrase onset even when the
+            // new syllable is softer than the word before it; the valley+rise at the start is the
+            // evidence, so such a start needs only the peak saturation isolationOf already credits
+            // (peak/.30 reaches 1), not the higher absolute peak floor below.
+            val attack = voiceAttackBoundary(vocal50, from, max(1L, (until - from) / 4))
+            val isolation = isolationOf(vocal50, from, until, end, peak, attack = attack)
             // Slot rank: isolation times how exactly the phrase repeats a bar later, per bar of
             // length — short complete phrases that loop cleanly beat long or loose ones.
-            if (isolation >= .35f && peak >= .35f) isolated += (isolation * repetition / len) to loop
+            if (isolation >= .35f && (peak >= .35f || (attack && peak >= .30f))) isolated += (isolation * repetition / len) to loop
         }
         // Beat-offset candidates: whole bars starting on a pickup beat inside a bar. An adlib
         // phrase often begins on the last beat of a bar (its attack landing just before the
@@ -943,28 +948,30 @@ object CraftFeatureExtractor {
     }
 
     /** Move a loop's cut point to the nearest clear vocal dip around its start, keeping its
-     *  whole-bar length (start and end shift together; grid period unchanged). A clear dip is
-     *  a smoothed-voice valley in [start-beat/4, start+beat/2] at most half the higher of the
-     *  voice peaks within one beat before it and after it, with decayed voice at the shifted
-     *  end. Returns null (low confidence) when no such dip exists. Lyrics, when present, may
-     *  veto a cut crossing a neighbouring word but never prove isolation; no lyric source is
-     *  consulted here. */
+     *  whole-bar length (start and end shift together; grid period unchanged). The dip must sit
+     *  at the start itself (within two 20 ms frames, the same tolerance as the voice-attack
+     *  test) and rise out of the valley: a valley hunted later in the beat lands inside the
+     *  previous word and repeats its tail. A clear dip is a smoothed-voice valley at most half
+     *  the higher of the voice peaks within one beat before it and after it, with decayed voice
+     *  at the shifted end. Returns null (low confidence) when no such dip exists at the start.
+     *  Lyrics, when present, may veto a cut crossing a neighbouring word but never prove
+     *  isolation; no lyric source is consulted here. */
     private fun dipShifted(s: Song, beatsMs: List<Long>, vocal50: FloatArray, loop: HookLoop): HookLoop? {
         // A bar-aligned candidate already cuts on the downbeat grid, which is its phrase attack;
-        // only pickup-beat cuts need moving to the voice boundary inside their dip window.
+        // only pickup-beat cuts may move, and only to a valley at the beat itself.
         if (loop.startBeatInBar == 0) return loop
         val beatMs = max(1L, (loop.endMs - loop.startMs) / (loop.bars * 4))
-        val loMs = loop.startMs - beatMs / 4
-        val hiMs = loop.startMs + beatMs / 2
         fun frame(ms: Long) = (ms / 20).toInt().coerceIn(0, vocal50.size - 1)
-        val loI = frame(loMs); val hiI = frame(hiMs)
+        val startI = frame(loop.startMs)
+        val loI = max(0, startI - 2); val hiI = min(vocal50.size - 1, startI + 2)
         if (hiI - loI < 3) return null
         var dipI = loI; var dipV = Float.MAX_VALUE
         for (i in loI..hiI) {
             val v = smoothedVoice(vocal50, i)
             if (v < dipV) { dipV = v; dipI = i }
         }
-        if (dipI == loI || dipI == hiI) return null
+        // Rising out of the valley: a start still falling into its previous word's tail is not a cut.
+        if (dipI + 1 >= vocal50.size || smoothedVoice(vocal50, dipI + 1) < dipV) return null
         var peakBefore = 0f; var peakAfter = 0f
         for (i in frame(dipI * 20L - beatMs)..dipI) peakBefore = max(peakBefore, smoothedVoice(vocal50, i))
         for (i in dipI..frame(dipI * 20L + beatMs)) peakAfter = max(peakAfter, smoothedVoice(vocal50, i))
@@ -990,38 +997,44 @@ object CraftFeatureExtractor {
 
     /** Phrase isolation of a loop span (shared shape with the planner's copy): decays at its end,
      *  contains a phrase peak, and enters on decay or quiet rather than sung straight through.
-     *  A bar-aligned start that sits on its own voice attack (a clear valley followed by a
-     *  rise) is entering on a new syllable, so the louder word ringing before the downbeat is
-     *  not held material; a pickup-beat candidate keeps the plain entry measure. */
-    private fun isolationOf(vocal50: FloatArray, from: Long, until: Long, end: Float, peak: Float, downbeat: Boolean = false): Float {
+     *  A start that sits on its own voice attack (a clear valley at the start followed by a
+     *  rise) is entering on a new syllable, so the louder word ringing before it is not held
+     *  material; any other start keeps the plain entry measure. */
+    private fun isolationOf(vocal50: FloatArray, from: Long, until: Long, end: Float, peak: Float, attack: Boolean = false): Float {
         val beatMs = max(1L, (until - from) / 4)
         val start150 = mean(vocal50, from / 20, (from + 150) / 20)
         var prePeak = 0f
         for (i in ((from - beatMs) / 20).toInt().coerceIn(0, vocal50.size) until (from / 20).toInt().coerceIn(0, vocal50.size)) prePeak = max(prePeak, vocal50[i])
-        val entry = if (downbeat && voiceAttackBoundary(vocal50, from, beatMs)) 1f else clamp01(1f - start150 / max(prePeak, .30f))
+        val entry = if (attack) 1f else clamp01(1f - start150 / max(prePeak, .30f))
         return clamp01(1f - end / .35f) * clamp01(peak / .30f) * entry
     }
 
     /**
-     * True when [fromMs] falls on a new voice attack: the smoothed voice reaches a clear valley
-     * within a quarter beat before to half a beat after it, at most half the louder of the
-     * surrounding peaks within one beat either side, and then rises at least a quarter and
-     * .05 presence above that valley. The previous syllable may be louder than the new one (a
-     * release into an ad-lib); the dip itself marks the boundary, not silence. A plain release
-     * with no voice after it is not an attack.
+     * True when [fromMs] falls on a new voice attack: in the two 20 ms frames either side of
+     * the start (the tolerance covers frame quantisation, 3-frame smoothing and stored-grid
+     * error, measured ~16 ms against hit edges) the smoothed voice reaches a valley at the
+     * start itself, at most half the louder of the surrounding peaks within one beat either
+     * side, rises out of that valley immediately, and reaches at least a quarter and .05
+     * presence above it within a beat. A valley later in the beat is the previous word's tail
+     * (or the new word's own decay) and does not count: the start must sit on the boundary.
+     * The previous syllable may be louder than the new one (a release into an ad-lib); the
+     * valley at the start marks the boundary, not silence. A plain release with no voice
+     * after it is not an attack.
      */
     internal fun voiceAttackBoundary(vocal50: FloatArray, fromMs: Long, beatMs: Long): Boolean {
         if (vocal50.isEmpty()) return false
         fun frame(ms: Long) = (ms / 20).toInt().coerceIn(0, vocal50.size - 1)
-        val loI = frame(fromMs - beatMs / 4)
-        val hiI = frame(fromMs + beatMs / 2)
+        val startI = frame(fromMs)
+        val loI = max(0, startI - 2); val hiI = min(vocal50.size - 1, startI + 2)
         if (hiI - loI < 3) return false
         var dipI = loI; var dipV = Float.MAX_VALUE
         for (i in loI..hiI) {
             val v = smoothedVoice(vocal50, i)
             if (v < dipV) { dipV = v; dipI = i }
         }
-        if (dipI == loI || dipI == hiI) return false
+        // Rising out of the valley at the start: a start still falling into the previous
+        // word's tail (its window minimum is a frame it has not reached yet) is not an attack.
+        if (dipI + 1 >= vocal50.size || smoothedVoice(vocal50, dipI + 1) < dipV) return false
         var peakBefore = 0f; var peakAfter = 0f
         for (i in frame(dipI * 20L - beatMs)..dipI) peakBefore = max(peakBefore, smoothedVoice(vocal50, i))
         for (i in dipI..frame(dipI * 20L + beatMs)) peakAfter = max(peakAfter, smoothedVoice(vocal50, i))

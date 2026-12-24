@@ -568,7 +568,8 @@ object ForbiddenFxGuard {
         if ((!beatOffset && (loop.startMs != start || loop.endMs != end)) || loop.endMs <= loop.startMs) return "forbidden_loop_not_whole_bars"
         if (beatOffset && track != null && track.beatsMs.none {
                 val d = loop.startMs - it
-                abs(d) <= 15L || (d >= 0 && d <= minOf(240L, (30000.0 / track.bpm).toLong()))
+                // On its beat, within the detector's two-frame valley micro-adjustment.
+                abs(d) <= 50L
             }) return "forbidden_loop_not_whole_bars"
         if (loop.vocalClosure < LOOP_MIN_VOCAL_CLOSURE) return "forbidden_loop_mid_word"
         val floor = if (move == CraftMove.HOOK_BUILD_DROP) HOOK_BUILD_DROP_MIN_SCORE else LOOP_MIN_SCORE
