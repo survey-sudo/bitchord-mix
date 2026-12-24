@@ -784,11 +784,12 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             Triple("F11", TransitionGeometry.STRAIGHT, CoreDjLevel.CLUB),
         )
         for ((outBpm, inBpm) in listOf(124.0 to 124.0, 126.0 to 124.0)) {
-            val outV3 = dropSectionTrack("out", outBpm, lateOutDrop = true)
-            val inV3 = dropSectionTrack("in", inBpm)
             val outLegacy = legacyTrack("out", outBpm)
             val inLegacy = legacyTrack("in", inBpm)
             for ((recipeId, expectedGeometry, level) in cases) {
+                // Only the true-double-drop case needs the outgoing drop past the exit floor.
+                val outV3 = dropSectionTrack("out", outBpm, lateOutDrop = recipeId == "F8")
+                val inV3 = dropSectionTrack("in", inBpm)
                 val entry = requireNotNull(BuiltInRecipeCatalog.byId(recipeId))
                 val request = PlannerRequest(
                     1L, outV3, inV3, djLevel = level, positionMs = 0L, preferNoStemVariant = true,
