@@ -850,8 +850,10 @@ object CraftFeatureExtractor {
         }
         // Reserved slot: the most phrase-isolated candidate the score ranking capped out, appended
         // last so score-kept loops (and loop-carry selection over them) are unchanged. The planner
-        // prefers it only for hook-and-drop builds over continuous bars.
-        val bestIsolated = isolated.maxByOrNull { it.first }?.second
+        // prefers it only for hook-and-drop builds over continuous bars. Restricted to phrase
+        // starts, the only loop starts the planner's hook gate admits.
+        val bestIsolated = isolated.filter { (found[it.second].startBar - s.phrase).mod(4) == 0 }
+            .maxByOrNull { it.first }?.second
         if (bestIsolated != null) {
             val l = found[bestIsolated]
             if (kept.none { l.startBar < it.startBar + it.bars && it.startBar < l.startBar + l.bars }) kept += l
