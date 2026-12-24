@@ -14,6 +14,7 @@ import kotlin.math.roundToInt
 
 /** Source identity of the audible swap, independent of the outgoing wall-clock origin. */
 object MusicalEventAlignment {
+    internal const val VOCAL_SINGING = .50f
     const val OUT_SOURCE_MS = "strikeOutSourceMs"
     const val IN_SOURCE_MS = "strikeInSourceMs"
     /**
@@ -24,7 +25,6 @@ object MusicalEventAlignment {
     private const val VOCAL_STEP_MS = 250L
     private const val VOCAL_WINDOW_MS = 1_000L
     private const val MIN_FOREGROUND_MS = 1_000L
-    private const val SUNG = .50f
     private const val UNSUNG = .25f
     private const val MAX_EVENT_ERROR_MS = 15.0
     private const val EVENT_SNAP_MS = 40.0
@@ -123,8 +123,8 @@ object MusicalEventAlignment {
             }
             val b = if (ms >= inFrom) presence(incoming, plan.incomingAt(ms.toDouble())) ?: return null else 0f
             return when {
-                a >= SUNG && b < UNSUNG -> DeckTarget.OUT
-                b >= SUNG && a < UNSUNG -> DeckTarget.IN
+                a >= VOCAL_SINGING && b < UNSUNG -> DeckTarget.OUT
+                b >= VOCAL_SINGING && a < UNSUNG -> DeckTarget.IN
                 else -> null
             }
         }
