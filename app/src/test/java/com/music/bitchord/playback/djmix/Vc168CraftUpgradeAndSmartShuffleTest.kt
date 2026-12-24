@@ -376,4 +376,32 @@ class Vc168CraftUpgradeAndSmartShuffleTest {
         assertEquals(expectedLoops, fresh.analysis.craft?.loops)
         assertEquals(CraftMeasure.VERSION, fresh.analysis.modelVersions["craft"])
     }
+
+    @Test
+    fun staleCraftWithoutStoredFramesFallsBackAndRowSurvives() {
+        val row = fullV3Row(
+            "craft-no-frames", "hash-craft-no-frames",
+            currentModels + ("craft" to "vc168-craft1"),
+            craft = populatedCraft(), durationMs = 46_439L,
+        )
+        assertTrue(store.putAnalysis(row, createdAtMs = 1_700_000_000_000L))
+        val first = store.getAnalysis("craft-no-frames", "hash-craft-no-frames", currentModels)
+        assertEquals("craft refresh unavailable", (first as AnalysisLookupResult.Stale).reason)
+        // The failed refresh must not delete or overwrite the usable row.
+        val second = store.getAnalysis("craft-no-frames", "hash-craft-no-frames", currentModels)
+        assertEquals("craft refresh unavailable", (second as AnalysisLookupResult.Stale).reason)
+    }
+
+    @Test
+    fun boundedHeadTailRowSkipsCraftRefresh() {
+        val row = fullV3Row(
+            "craft-bounded", "hash-craft-bounded",
+            currentModels + ("craft" to "vc168-craft1"),
+            craft = null, durationMs = 900_000L,
+        ).copy(analysisLevel = AnalysisLevel.HEAD_TAIL)
+        assertTrue(store.putAnalysis(row, createdAtMs = 1_700_000_000_000L))
+        val fresh = store.getAnalysis("craft-bounded", "hash-craft-bounded", currentModels)
+            as AnalysisLookupResult.Fresh
+        assertNull(fresh.analysis.craft)
+    }
 }

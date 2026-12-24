@@ -410,8 +410,15 @@ class AnalysisStore(
          *
          * vc168 craft1: rows written before the bar-level craft features
          * (CraftFeaturesV1) re-analyse so every 4/4 song carries them.
+         *
+         * vc173 craft2: the craft detector changed (riser schedule, reserved
+         * slot, attack/drop rules). The legacy JSON store carries no craft
+         * inputs, so only a fresh analysis can produce current craft there;
+         * djmix.db rows instead refresh their loops in place (see
+         * DjmixAnalysisStore.getAnalysis). This gate is only reached when
+         * djmix.db is unavailable.
          */
-        const val PIPELINE_PROVENANCE = "full-ort-1.31.0-cpu-vc168-craft1"
+        const val PIPELINE_PROVENANCE = "full-ort-1.31.0-cpu-vc173-craft2"
 
         /** A few thousand tracks' worth, at tens of kilobytes each. */
         const val MAX_ENTRIES = 2_000

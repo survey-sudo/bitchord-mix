@@ -517,7 +517,7 @@ class Vc167EndToEndPlanTraceTest {
         val legacyDir = File(tempDir, "smart_analysis")
         val legacyFile = legacyDir.listFiles()!!.single { it.name.endsWith(".json") }
         val downgraded = legacyFile.readText()
-            .replace("full-ort-1.31.0-cpu-vc168-craft1", "full-ort-1.31.0-cpu-keyfix1")
+            .replace("full-ort-1.31.0-cpu-vc173-craft2", "full-ort-1.31.0-cpu-keyfix1")
         assertTrue("Fixture must carry pre-vc166 provenance", downgraded.contains("full-ort-1.31.0-cpu-keyfix1"))
         legacyFile.writeText(downgraded)
 
