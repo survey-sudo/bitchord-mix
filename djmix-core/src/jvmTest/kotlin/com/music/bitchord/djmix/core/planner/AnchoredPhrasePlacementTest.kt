@@ -57,14 +57,22 @@ class AnchoredPhrasePlacementTest {
         assertTrue(winner.choreography?.technique == DjTechnique.PHRASE_BLEND, winner.planId)
         assertTrue(winner.overlapDurationMs >= 30_000L,
             "long blend repaired instead of the 15059 short split: ${winner.overlapDurationMs}")
-        // The winning placement is the seeded groove-arrival geometry (entry 27878,
-        // landing 41319); the 48045 seeded sisters rank just behind it.
-        assertEquals(27_878L, winner.frozenEntryMs, winner.planId)
-        assertTrue(abs(landingMs(winner) - 41_319L) <= 80L, landingMs(winner).toString())
+        // The seeded groove-arrival geometry (entry 27878, landing 41319) is reachable and
+        // outranks the split sweep. Since the married anchors accept steady-line grids with
+        // isolated stray beats, this pair also generates a clean MARRIED floor, which the
+        // ranker's pre-existing clean-floor promotion prefers over the seeded blend
+        // (its 6.2 before-bars miss the sixteen-bar shape); either long blend satisfies
+        // the regression this test guards.
+        val seeded = scored.filter { it.first.frozenEntryMs == 27_878L }
+        assertTrue(seeded.isNotEmpty(), "seeded groove-arrival placement must be reachable")
+        assertTrue(seeded.all { abs(landingMs(it.first) - 41_319L) <= 80L },
+            seeded.map { landingMs(it.first) }.toString())
         val bestSplit = scored.filter { it.first.choreography?.technique == DjTechnique.SPLIT_MID_SWEEP }
             .maxByOrNull { it.second.total }
         assertTrue(bestSplit == null || winnerScore.total > bestSplit.second.total,
             "anchored phrase blend outranks the split sweep")
+        assertTrue(bestSplit == null || seeded.first().second.total > bestSplit.second.total,
+            "seeded phrase blend outranks the split sweep")
     }
 
     /**
