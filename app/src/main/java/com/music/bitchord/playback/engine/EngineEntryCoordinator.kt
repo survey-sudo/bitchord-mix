@@ -37,7 +37,8 @@ internal class EngineMidSongSwitch(
     private val rememberLengths: (EnginePlayer, ExoPlayer) -> Unit,
     private val onFallback: (Int, Long, String?, Boolean) -> Unit,
     private val onBoundaryFallback: (Int, Long, String?, Boolean, Boolean) -> Unit,
-    private val commit: (EnginePlayer, DspChain, ExoPlayer, Float) -> Unit,
+    /** Returns true when ownership actually transferred; false means nothing was mutated and the switch must clean up. */
+    private val commit: (EnginePlayer, DspChain, ExoPlayer, Float) -> Boolean,
     private val prewarmTimeoutMs: Long = 20_000L,
     private val primeTimeoutMs: Long = 1_500L,
     private val alignAttempts: Int = 8,
@@ -57,7 +58,10 @@ internal class EngineMidSongSwitch(
         var rampStarted = false
         var exoFocusHandedOff = false
         val startSeekEpoch = seekEpoch()
-        val exoVolume = exo.volume
+        // Refreshed at ramp start: prewarm can take seconds, during which the user may change the
+        // volume (or a cancelled previous switch may still be restoring it). The ramp, the commit
+        // and an abort restore must all use the volume Exo has when the ramp actually begins.
+        var exoVolume = exo.volume
         val wrappedFallback: (Int, Long, String?, Boolean) -> Unit = { i, ms, id, failed ->
             if (committedNow) onFallback(i, ms, id, failed) else prewarmFailed = true
         }
@@ -152,6 +156,7 @@ internal class EngineMidSongSwitch(
             if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
             syncQueueTail(next, exo)
 
+            exoVolume = exo.volume
             rampStarted = true
             val steps = rampSteps.coerceAtLeast(1)
             for (i in 1..steps) {
@@ -168,7 +173,20 @@ internal class EngineMidSongSwitch(
             }
             if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || prewarmFailed) return "aborted_during_ramp"
             if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
-            commit(next, dsp, exo, exoVolume)
+            // A queue/repeat edit during the ramp waits must reach the engine before it owns the
+            // session; after commit the session queue edits would hit the engine directly instead.
+            syncQueueTail(next, exo)
+            next.repeatMode = exo.repeatMode
+            val tookOwnership = try {
+                commit(next, dsp, exo, exoVolume)
+            } catch (t: Throwable) {
+                // Commit is synchronous and (in production) assigns the engine as owner before any
+                // step that can throw, so a throw here means ownership may already have moved:
+                // never release the new owner in the finally below.
+                committedNow = true
+                throw t
+            }
+            if (!tookOwnership) return "commit_unavailable"
             committedNow = true
             return null
         } finally {

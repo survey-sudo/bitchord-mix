@@ -992,8 +992,9 @@ class PlaybackService : MediaLibraryService() {
         return !StreamChoice.isSubstitute(videoId)
     }
 
-    private fun commitMidSongEngine(next: EnginePlayer, dsp: DspChain, exo: ExoPlayer, exoVolume: Float) {
-        val controller = crossfade ?: return
+    /** False only when no controller exists yet, before anything is mutated; the switch then cleans up and Exo keeps playing. */
+    private fun commitMidSongEngine(next: EnginePlayer, dsp: DspChain, exo: ExoPlayer, exoVolume: Float): Boolean {
+        val controller = crossfade ?: return false
         next.repeatMode = exo.repeatMode
         next.volume = exoVolume
         engineDsp = dsp
@@ -1017,6 +1018,7 @@ class PlaybackService : MediaLibraryService() {
         next.addListener(playbackListener)
         switchSessionPlayer(next, controller)
         requestOutputReconfiguration()
+        return true
     }
 
     private fun noteEngineEntry(target: EngineEntryTarget, outcome: String) {
