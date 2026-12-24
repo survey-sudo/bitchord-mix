@@ -1167,7 +1167,7 @@ int64_t ContinuousEngine::releasePlayedTapePages() {
   // Sought back: what plays again from here is resident again.
   playedReleaseFrame_ = std::min(playedReleaseFrame_, std::max<int64_t>(0, source));
   const int64_t end = source - int64_t(kPlayedBehindSec) * sampleRate_;
-  if (end - playedReleaseFrame_ < kIdleReleaseFrames) return 0;
+  if (end - playedReleaseFrame_ < kIdleReleaseFrames) return releaseMixedOutTapePages(active, source);
   int64_t from = playedReleaseFrame_, to = std::min(end, from + kIdleReleaseFrames);
   for (const auto& window : tapeKeepWindows(file)) {
     if (window.second <= from) continue;
@@ -1181,6 +1181,34 @@ int64_t ContinuousEngine::releasePlayedTapePages() {
   if (mappings == files.end() || !releaseTapeRange(file, mappings->second, from, to)) return 0;
   playedReleaseFrame_ = to;
   return (to - from) * 8;
+}
+
+int64_t ContinuousEngine::releaseMixedOutTapePages(const TapeSource* active, int64_t source) {
+  for (const auto& item : resources_) {
+    const auto* script = item->script.get();
+    if (!script || !script->outTape || !script->inTape || script->inTape.get() != active ||
+        source < script->handoverInSourceFrame + sampleRate_) continue;
+    const auto file = script->outTape->fileKey();
+    if (file == TapeSource::FileKey{0, 0} || file == active->fileKey()) continue;
+    // A new mix out of this song starts the walk again: the replay faulted its pages back in.
+    if (file != mixedOutFile_ || script != mixedOutScript_ || script->generation != mixedOutGeneration_) {
+      mixedOutFile_ = file; mixedOutFrame_ = 0; mixedOutScript_ = script;
+      mixedOutGeneration_ = script->generation;
+    }
+    const int64_t end = std::min(script->outTape->decodedFrames(), script->outTape->totalFrames());
+    // Any window means a deck or a mix has the song again. The engine keeps those pages; the walk
+    // restarts from zero once they are gone, because loading that reader faulted pages back in
+    // behind the cursor.
+    if (!tapeKeepWindows(file).empty()) { mixedOutFrame_ = 0; continue; }
+    if (mixedOutFrame_ >= end) continue;
+    const auto files = liveTapes();
+    const auto mappings = files.find(file);
+    const int64_t from = mixedOutFrame_, to = std::min(end, from + kIdleReleaseFrames);
+    if (mappings == files.end() || !releaseTapeRange(file, mappings->second, from, to)) return 0;
+    mixedOutFrame_ = to;
+    return (to - from) * 8;
+  }
+  return 0;
 }
 
 int64_t ContinuousEngine::releaseIdleTapePages(bool restart) {

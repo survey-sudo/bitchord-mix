@@ -426,12 +426,58 @@ void testReplayReleasedIntoMix() {
     measure = release;
     const size_t first = all.size();
     play(5);  // 25 s
-    a.reset();
-    CHECK(engine.armScript(makeScript(openTape(pathA), openTape(pathB), 35 * kRate, 20 * kRate, 8 * kRate, 1, 3)), "arm");
+    // Cancel a running mix by seeking: the outgoing song is solo again and must stay resident.
+    auto cancelA = openTape(pathA);
+    CHECK(engine.armScript(makeScript(cancelA, openTape(pathB), 35 * kRate, 20 * kRate, 8 * kRate, 1, 3)),
+          "arm for the cancel");
     play(12);
+    CHECK(engine.liveMix().state == LiveMix::RUNNING, "the mix to cancel is not running");
+    CHECK(engine.seekActiveDeck(20 * kRate), "seek cancelling the mix");
+    play(6);
+    CHECK(engine.currentSourceFrame() == 26 * kRate, "after the cancelling seek: %lld",
+          (long long)engine.currentSourceFrame());
+    CHECK(fullyCached(*cancelA, 20 * kRate, 26 * kRate), "the seek target went after the cancel");
+    cancelA.reset();
+    a.reset();
+    auto scriptA = openTape(pathA);
+    CHECK(engine.armScript(makeScript(scriptA, openTape(pathB), 35 * kRate, 20 * kRate, 8 * kRate, 1, 3)), "arm");
+    play(11);  // the cancel above left the playhead 1 s further on than the old 25 s arm point
     CHECK(engine.liveMix().state == LiveMix::RUNNING, "the mix is not running");
     play(14);
     CHECK(engine.currentSourceFrame() == 36 * kRate, "handover missed: %lld", (long long)engine.currentSourceFrame());
+    // The mix still maps the song it came from, though nothing plays that again.
+    const int64_t left = cachedKb(*scriptA, 0, 100 * kRate), mapped = mappedRssKb(*scriptA);
+    std::printf("8 s after the handover, release=%d: outgoing song cached %lld KiB, mapped %lld KiB\n", release,
+                (long long)left, (long long)mapped);
+    CHECK(release ? left < 100 && mapped < 100 : left > 30000, "outgoing song: %lld KiB cached", (long long)left);
+    // The same song queued again is a live reader: the walk stops and its pages stay.
+    CHECK(engine.loadNextDeck(openTape(pathA), 38 * kRate, 1.f, 5), "queue the outgoing song again");
+    play(1);
+    if (release) CHECK(fullyCached(*scriptA, 38 * kRate, 46 * kRate), "the queued copy was not read ahead");
+    if (release) {
+      for (int i = 0; i < 200; ++i) {
+        const int64_t bytes = engine.releasePlayedTapePages();
+        CHECK(bytes <= ContinuousEngine::kIdleReleaseFrames * 8, "unbounded mixed-out step %lld", (long long)bytes);
+      }
+    }
+    const int64_t queued = cachedKb(*scriptA, 38 * kRate, 46 * kRate);
+    std::printf("queued again, release=%d: outgoing song cached %lld KiB in the queued window\n", release,
+                (long long)queued);
+    CHECK(queued > 2000, "the queued window was released: %lld KiB", (long long)queued);
+    // Reader gone: the walk restarts and the song leaves again, faulted-in pages included.
+    CHECK(engine.loadNextDeck(openTape(pathB), 0, 1.f, 6), "replace the queued song");
+    play(2);
+    if (release) {
+      for (int i = 0; i < 200; ++i) engine.releasePlayedTapePages();
+    }
+    const int64_t gone = cachedKb(*scriptA, 0, 100 * kRate);
+    std::printf("queued removed, release=%d: outgoing song cached %lld KiB\n", release, (long long)gone);
+    CHECK(release ? gone < 100 : gone > 30000, "the outgoing song stayed after its reader left: %lld KiB",
+          (long long)gone);
+    // It comes back whole: previous, then on from the middle of what was released.
+    engine.loadActiveDeck(openTape(pathA), 38 * kRate, 1.f, 4);
+    play(3);
+    CHECK(engine.currentSourceFrame() == 41 * kRate, "back to the first song: %lld", (long long)engine.currentSourceFrame());
     float peak = 0.f;
     for (int i = 0; i < 2 * kRate; ++i) peak = std::max(peak, std::abs(all[first + size_t(i)]));
     CHECK(peak > 0.1f, "the replayed part is silent");
