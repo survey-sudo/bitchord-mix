@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.media.audiofx.AudioEffect
@@ -910,7 +911,7 @@ class PlaybackService : MediaLibraryService() {
         midSongEnter = { exo, item ->
             val controller = crossfade
             if (controller == null) "no_crossfade_controller" else {
-                EngineMidSongSwitch(
+                val result = EngineMidSongSwitch(
                     checkStillValid = { e, current ->
                         engine == null && !returningToExo && player === e &&
                             e.currentMediaItem?.mediaId == current.mediaId && e.isPlaying &&
@@ -968,6 +969,8 @@ class PlaybackService : MediaLibraryService() {
                     seekEpoch = { engineEntrySeekEpoch },
                     stopAfterTrackPending = { SleepTimer.afterTrack.value },
                 ).switch(exo, item)
+                if (result == "focus_lost") resumeExoOnFocusGain(exo)
+                result
             }
         },
         note = { mediaId, index, attemptsCount, outcome ->
@@ -1010,6 +1013,40 @@ class PlaybackService : MediaLibraryService() {
         playWhenReady = exo.playWhenReady,
         heardPastGrace = isHeardPastGrace(exo),
     )
+
+    private var pendingFocusResumeRequest: AudioFocusRequest? = null
+
+    /**
+     * After a takeover aborts on a missed focus loss, ExoPlayer was paused before its handling
+     * returned (so it made no fresh focus request over the other app). Resume it only on a
+     * real gain: a DELAYED request answers with AUDIOFOCUS_GAIN when the holder releases.
+     */
+    private fun resumeExoOnFocusGain(exo: ExoPlayer) {
+        val am = audioManager ?: return
+        if (pendingFocusResumeRequest != null) return
+        val listener = AudioManager.OnAudioFocusChangeListener { event ->
+            if (event == AudioManager.AUDIOFOCUS_GAIN) {
+                pendingFocusResumeRequest?.let { am.abandonAudioFocusRequest(it) }
+                pendingFocusResumeRequest = null
+                if (engine == null && !exo.playWhenReady) exo.playWhenReady = true
+            }
+        }
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build(),
+            )
+            .setOnAudioFocusChangeListener(listener)
+            .build()
+        pendingFocusResumeRequest = request
+        if (am.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            am.abandonAudioFocusRequest(request)
+            pendingFocusResumeRequest = null
+            if (engine == null && !exo.playWhenReady) exo.playWhenReady = true
+        }
+    }
 
     private fun minMidSongRemainingMs(exo: ExoPlayer): Long = maxOf(
         MID_SONG_MIN_REMAINING_MS,
@@ -10640,6 +10677,8 @@ class PlaybackService : MediaLibraryService() {
         serviceLyrics = null
         cancelPrefetch()
         engineEntryCoordinator.stop()
+        pendingFocusResumeRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+        pendingFocusResumeRequest = null
         engine?.removeListener(playbackListener)
         engine?.release()
         engine = null

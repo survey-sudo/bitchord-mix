@@ -1018,7 +1018,7 @@ class EngineEntryCoordinatorTest {
             rig.pumpTicks(10)
             assertNull(rig.activeEngine)
             assertFalse("Exo must not keep sounding into the call after the missed focus loss", rig.fakeExoState.playing)
-            assertTrue("play intent must survive, as plain ExoPlayer transient loss leaves it",
+            assertFalse("cleanup must pause Exo BEFORE its focus handling returns, so Media3 makes no fresh GAIN request",
                 rig.fakeExoState.playWhenReady)
             assertFalse(rig.fakeExoState.tornDown)
             assertTrue(rig.fakeExoState.handlesFocus && rig.fakeExoState.noisy)
@@ -2114,6 +2114,8 @@ class EngineEntryCoordinatorTest {
             playing = true
             playWhenReady = true
             heardPastGrace = false
+            focusLossPaused = false
+            focusHeldByOther = false
         }
 
         fun addTail(item: MediaItem) {
@@ -2131,6 +2133,7 @@ class EngineEntryCoordinatorTest {
             pauseCalls++
             playing = false
             playWhenReady = false
+            if (focusHeldByOther) focusLossPaused = true
             emit()
         }
 
@@ -2154,10 +2157,22 @@ class EngineEntryCoordinatorTest {
             emit()
         }
 
-        /** Transient focus regain: Media3 resumes iff play intent survived the loss. */
+        /** Set when the switch cleanup pauses us after a missed focus loss (resume on gain only). */
+        var focusLossPaused = false
+
+        /**
+         * Focus regained. If the switch cleanup paused us after a missed loss, the service's
+         * resume-on-gain listener restarts playback; else Media3 resumes iff intent survived.
+         */
         fun focusGain() {
             focusHeldByOther = false
-            if (playWhenReady) playing = true
+            if (focusLossPaused) {
+                focusLossPaused = false
+                playWhenReady = true
+                playing = true
+            } else if (playWhenReady) {
+                playing = true
+            }
             emit()
         }
 
@@ -2239,12 +2254,10 @@ class EngineEntryCoordinatorTest {
                     "addListener" -> { listeners.add(a[0] as Player.Listener); null }
                     "removeListener" -> { listeners.remove(a[0]); null }
                     "setAudioAttributes" -> {
-                        if (a.size >= 2 && a[1] is Boolean) {
-                            handlesFocus = a[1] as Boolean
-                            // Media3 re-requests focus when handling returns: while another app
-                            // holds it, playback waits silently with intent intact (resumes on gain).
-                            if (handlesFocus && focusHeldByOther && playWhenReady) playing = false
-                        }
+                        // Real Media3 semantics: restoring handling with playWhenReady=true makes
+                        // a fresh GAIN request, which Android grants over any holder except a
+                        // call (DELAYED there, also mapped to playing by Media3). No silent wait.
+                        if (a.size >= 2 && a[1] is Boolean) handlesFocus = a[1] as Boolean
                         null
                     }
                     "getAudioAttributes" -> AudioAttributes.Builder()

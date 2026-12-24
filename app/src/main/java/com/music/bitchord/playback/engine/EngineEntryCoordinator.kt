@@ -30,8 +30,8 @@ import kotlin.math.sin
  * up its focus handling around the engine's own focus request and gets it back in every exit; its
  * becoming-noisy handling is never disabled (the broadcast cannot be replayed, so disabling it let
  * music move to the loudspeaker on unplug). On a focus loss the engine hears first, abort cleanup
- * releases the engine before Exo's handling returns, so ExoPlayer's own re-request sees the true
- * focus holder: silent while another app holds focus, resuming on gain exactly as plain playback.
+ * pauses ExoPlayer before its handling returns (so Media3 makes no fresh focus request over the
+ * other app) and the caller resumes it only on a real gain.
  * Every failure or cancellation before commit leaves ExoPlayer playing with its volume restored,
  * unless a focus/noisy loss has paused both players.
  */
@@ -239,16 +239,21 @@ internal class EngineMidSongSwitch(
             }
             return null
         } finally {
+            // A focus/noisy loss the engine heard while Exo's handling was off: the engine's
+            // play intent was cleared by its own listener while Exo kept sounding. Pause Exo
+            // BEFORE its handling returns — with playWhenReady=false Media3 makes no fresh
+            // GAIN request (which Android would grant over any holder except a call, and
+            // answer DELAYED-but-playing during one). Resume happens only on a real gain,
+            // wired by the service on the focus_lost result.
+            val missedFocusLoss = exoFocusHandedOff && !committedNow && !prewarmFailed &&
+                !next.playWhenReady && exo.isPlaying &&
+                exo.currentMediaItem?.mediaId == item.mediaId && seekEpoch() == startSeekEpoch
             if (!committedNow) {
                 if (rampStarted) runCatching { exo.volume = exoVolume }
                 runCatching { next.playWhenReady = false }
                 runCatching { next.release() }
             }
-            // Restored only after any prewarm engine is released (its focus abandoned): if a
-            // call/noisy loss was missed while handling was off, ExoPlayer's own re-request now
-            // sees the true holder, stays silent while it holds focus and resumes on gain —
-            // exactly plain playback, with play intent intact. A manual pause here would
-            // destroy that resume-on-gain behaviour, so none is issued.
+            if (missedFocusLoss) runCatching { exo.pause() }
             if (exoFocusHandedOff) runCatching { setExoFocusHandling(true) }
         }
     }
