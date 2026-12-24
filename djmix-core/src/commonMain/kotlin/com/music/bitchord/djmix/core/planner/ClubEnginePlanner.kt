@@ -779,7 +779,11 @@ internal object ClubEnginePlanner {
                 }
             } else hooks
             val pulsesOut = if (looping) {
-                flooredHooks.mapNotNull { hook ->
+                // Anchor budget is taken in list order: hook-and-drop candidates go most-isolated
+                // first so an isolated phrase loop is never crowded out by earlier continuous bars.
+                val orderedHooks = if (kind == CraftMove.HOOK_BUILD_DROP)
+                    flooredHooks.sortedByDescending { CraftPlanner.loopIsolation(out, it) } else flooredHooks
+                orderedHooks.mapNotNull { hook ->
                     // Hook-and-drop prefers phrase-isolated loops (complete adlib phrases that
                     // decay at their end) over bars cut out of continuous singing, at anchoring
                     // and again at ranking; loop-carry keeps score order untouched.
