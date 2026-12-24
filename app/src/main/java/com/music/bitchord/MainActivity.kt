@@ -1309,6 +1309,19 @@ private fun BitChordApp(
             )
         }
     }
+    // Preload the next queue item's lyrics while it is still next, so they are
+    // ready at the hand-over. Keyed on the queue position: a shuffle may play
+    // a different next track, which then just misses the cache as before.
+    LaunchedEffect(
+        player.queue, player.queueIndex, syncedLyricsEnabled, lyricsSources,
+        lyricsSourceOrder, prioritizeSyllableSync,
+    ) {
+        player.queue.getOrNull(player.queueIndex + 1)?.let {
+            viewModel.preloadLyrics(
+                it.videoId, it.title, it.artist, it.durationMillis(), it.albumName, it.localUri,
+            )
+        }
+    }
 
     val homeListState = rememberLazyListState()
     val exploreListState = rememberLazyListState()

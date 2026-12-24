@@ -404,6 +404,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var lyricsFor: List<Any>? = null
 
     /**
+     * Completed lookups kept by [lyricsLookupKey], so a track preloaded while
+     * it was next can be shown the moment it becomes current instead of after
+     * another network round trip. Bounded; see [LyricsResultCache].
+     */
+    private val lyricsCache = LyricsResultCache()
+    private val lyricsPreloadKeys = mutableSetOf<List<Any>>()
+
+    /**
      * Called as the playing track changes; cheap no-op when already loaded.
      *
      * [localUri] is the file this track plays from when it is on the device,
@@ -430,6 +438,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
         )
         if (lyricsFor == key) return
+        // A completed lookup for this exact key — preloaded while the track
+        // was next, or played earlier — answers at once, duration or not.
+        lyricsCache[key]?.let { (lines, source) ->
+            lyricsFor = key
+            lyricsGeneration += 1
+            currentLyricsRequest = LyricsRequest(videoId, title, artist, durationMs, album)
+            selectedLyricsSource = null
+            manualLyricsJobs.values.forEach(Job::cancel)
+            manualLyricsJobs.clear()
+            lyricsProviderResults.clear()
+            _lyricsProviderStates.value =
+                LyricsSource.entries.associateWith { LyricsProviderState.NOT_FETCHED }
+            lyricsJob?.cancel()
+            _lyrics.value = lines
+            _lyricsSource.value = source
+            _lyricsChecked.value = true
+            return
+        }
         // The duration lands a beat after the track, and a database match needs
         // it. Turned away here rather than inside the job below: claiming the
         // lookup first and giving it up asynchronously means the very re-trigger
@@ -477,7 +503,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     // not which of the eight services they came from months ago.
                     _lyricsSource.value = null
                     _lyricsChecked.value = true
-                    if (EmbeddedLyrics.isSynced(embedded)) return@launch
+                    if (EmbeddedLyrics.isSynced(embedded)) {
+                        lyricsCache[key] = embedded to null
+                        return@launch
+                    }
                     embeddedPlain = embedded
                 }
             }
@@ -508,6 +537,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _lyricsSource.value = selected?.source
             }
             _lyricsChecked.value = true
+            lyricsCache[key] = _lyrics.value to _lyricsSource.value
+        }
+    }
+
+    /**
+     * Fetch [videoId]'s lyrics into [lyricsCache] without touching what is
+     * playing, so the next track's words are ready at the hand-over instead
+     * of starting their lookup then. No-op when cached, in flight, current,
+     * or when a lookup could not run yet anyway (no duration, no file).
+     */
+    fun preloadLyrics(
+        videoId: String,
+        title: String,
+        artist: String,
+        durationMs: Long,
+        album: String? = null,
+        localUri: String? = null,
+    ) {
+        val sources = if (AppSettings.syncedLyrics.value) AppSettings.lyricsSources.value else emptySet()
+        if (sources.isEmpty()) return
+        val key = lyricsLookupKey(
+            videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
+        )
+        if (lyricsFor == key || lyricsCache[key] != null || !lyricsPreloadKeys.add(key)) return
+        lyricsPreloadKeys += key
+        viewModelScope.launch {
+            try {
+                var embeddedPlain: List<LyricLine>? = null
+                if (localUri != null) {
+                    val embedded = EmbeddedLyrics.forUri(getApplication(), localUri)
+                    if (embedded != null && EmbeddedLyrics.isSynced(embedded)) {
+                        lyricsCache[key] = embedded to null
+                        return@launch
+                    }
+                    embeddedPlain = embedded
+                }
+                if (durationMs <= 0L) return@launch
+                val found = LyricsRepository.lyrics(
+                    videoId, title, artist, durationMs, album, sources,
+                    AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
+                )
+                val lines = found?.takeIf { embeddedPlain == null || EmbeddedLyrics.isSynced(it.lines) }
+                lyricsCache[key] = (lines?.lines ?: embeddedPlain) to lines?.source
+            } catch (error: Throwable) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+            } finally {
+                lyricsPreloadKeys -= key
+            }
         }
     }
 
@@ -4131,6 +4208,22 @@ internal fun lyricsLookupKey(
     order: List<LyricsSource>,
     prioritizeSyllableSync: Boolean,
 ): List<Any> = listOf(videoId, sources, order, prioritizeSyllableSync)
+
+/**
+ * Completed lyrics lookups by [lyricsLookupKey], least-recently-used first
+ * out. A null-lines entry is a finished miss under those settings, kept so a
+ * preloaded track with no lyrics does not pay the round trips again either.
+ */
+internal class LyricsResultCache(private val capacity: Int = 30) {
+    private val entries = LinkedHashMap<List<Any>, Pair<List<LyricLine>?, LyricsSource?>>(16, 0.75f, true)
+
+    operator fun get(key: List<Any>): Pair<List<LyricLine>?, LyricsSource?>? = entries[key]
+
+    operator fun set(key: List<Any>, value: Pair<List<LyricLine>?, LyricsSource?>) {
+        entries[key] = value
+        while (entries.size > capacity) entries.remove(entries.entries.first().key)
+    }
+}
 
 /**
  * The requests a playlist import is sent in: the first seeds the new playlist,
