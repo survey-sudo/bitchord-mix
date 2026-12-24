@@ -782,6 +782,10 @@ internal object MaestroJointRanker {
         val outStrike = plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS] ?: plan.outgoingRhythmAt(strike).toDouble()
         val inStrike = plan.incomingStrikeMs()
         val landsOnDrop = incomingArrivals.any { abs(it - inStrike) <= 40 }
+        // Stamped true double drop: both landings are verified stored drops by construction
+        // (guard re-verifies), so its cue is payoff-derived, not a deep-skip opening gamble.
+        val trueDD = move == DjTechnique.DOUBLE_DROP &&
+            plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
         val resolvesBuild = outgoingBuildEnds.any { abs(TrackSignalOps.musicalArrivalAt(out, it) - outStrike) <= 40 }
         val strikePhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 }
         val strikeBar = out.downbeatsMs.any { abs(it - outStrike) <= 40 }
@@ -848,8 +852,10 @@ internal object MaestroJointRanker {
         val longSweep = plan.choreography?.longSweep == true
         val married = plan.isMarried
         val defaultLongBlend = longSweep || married || longBlend && clashFree && landsOnBGrid && audibleBars >= 8.0 &&
+            minOf(beforeBars, afterBars) >= 3.0 && modeledBlendBars >= 15.5 ||
+            trueDD && clashFree && landsOnBGrid && audibleBars >= 8.0 &&
             minOf(beforeBars, afterBars) >= 3.0 && modeledBlendBars >= 15.5
-        val sustainedBlendCredit = if (longBlend && clashFree && landsOnBGrid && minOf(beforeBars, afterBars) >= 2.0) {
+        val sustainedBlendCredit = if ((longBlend || trueDD) && clashFree && landsOnBGrid && minOf(beforeBars, afterBars) >= 2.0) {
             if (defaultLongBlend) .15 + .03 * ((audibleBars - 8) / 8).coerceIn(0.0, 1.0)
             else .04 * (audibleBars / 8).coerceIn(0.0, 1.0)
         } else 0.0
@@ -1020,7 +1026,8 @@ internal object MaestroJointRanker {
             (TrackSignalOps.vocalAtMs(incoming, plan.frozenEntryMs) ?: 0f) > .40f) {
             TrackSignalOps.vocalEntryPenalty(incoming, plan.frozenEntryMs)
         } else 0.0
-        val openingCost = (if (softEntry) TrackSignalOps.entryPreferencePenalty(incoming, plan.frozenEntryMs, landsOnDrop) else 0.0) +
+        val openingCost = if (trueDD) 0.0 else
+            (if (softEntry) TrackSignalOps.entryPreferencePenalty(incoming, plan.frozenEntryMs, landsOnDrop) else 0.0) +
             openingVocalRisk
         // Keep A's actual build resolution in phrase/song fit. Only the additional credit
         // for B's already-preserved landmark is redundant; a separate clean cue still counts.
