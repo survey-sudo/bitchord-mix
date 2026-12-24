@@ -20,10 +20,14 @@ class AutoMixAmbientTest {
     private val off = AutoMixArtworkGate(enabled = false)
 
     @Test
-    fun theBackdropSnapsWithTheCoverAtTheSwapNotAfterTheRevealWindow() {
-        assertEquals(1f, ambientHandoverEase(swapped = true, currentIsIncoming = true))
-        assertNull(ambientHandoverEase(swapped = false, currentIsIncoming = true))
-        assertNull(ambientHandoverEase(swapped = true, currentIsIncoming = false))
+    fun theBackdropSnapsAtTheSwapOnlyWhenThereWasNoLeadTimeToFadeWith() {
+        // No window (manual skip / seek into the mix): snap with cover and title.
+        assertEquals(1f, ambientHandoverEase(swapped = true, currentIsIncoming = true, hasWindow = false))
+        // With a window the fade was started early and finishes at the swap by
+        // following its own progress — no one-frame jump to 100%.
+        assertNull(ambientHandoverEase(swapped = true, currentIsIncoming = true, hasWindow = true))
+        assertNull(ambientHandoverEase(swapped = false, currentIsIncoming = true, hasWindow = false))
+        assertNull(ambientHandoverEase(swapped = true, currentIsIncoming = false, hasWindow = false))
     }
 
     @Test

@@ -52,13 +52,14 @@ internal class AutoMixAmbient(
 /**
  * The backdrop's incoming share at the hand-over, or null to follow the reveal.
  *
- * Cover and title already switch at the swap (the landing beat); the backdrop
- * must switch with them. Following the artwork window instead left the old
- * backdrop — and the translucent progress bar drawn over it — behind for the
- * window's lag, so the screen changed in two steps.
+ * With an artwork window the backdrop fade is started early and finishes at
+ * the swap, together with cover and title — following the window's own
+ * progress reaches it there without a jump. Only when there was no lead time
+ * (no window: a manual skip, or a seek into the mix) is there nothing to fade
+ * with, so the backdrop snaps instead of lingering on the old song.
  */
-internal fun ambientHandoverEase(swapped: Boolean, currentIsIncoming: Boolean): Float? =
-    if (swapped && currentIsIncoming) 1f else null
+internal fun ambientHandoverEase(swapped: Boolean, currentIsIncoming: Boolean, hasWindow: Boolean): Float? =
+    if (swapped && currentIsIncoming && !hasWindow) 1f else null
 
 /** Keep the reset epoch after leaving a promoted track, so the next ordinary skip still tweens. */
 @Composable
@@ -175,6 +176,7 @@ internal fun rememberAutoMixAmbient(entry: QueueEntryIdentity?, resolvedUrl: Str
                         ambientHandoverEase(
                             swapped = it.swapSeconds != null,
                             currentIsIncoming = currentEntry.value == visual.incoming.identity,
+                            hasWindow = it.artworkWindow != null,
                         )
                     } == 1f -> 1f
                     live?.followsArtwork(visual.generation, visual.incoming.identity) == true -> 1f
