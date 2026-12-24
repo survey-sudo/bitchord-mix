@@ -606,12 +606,31 @@ object ForbiddenFxGuard {
             verifiedDoubleDrops(incoming, outgoingSide = false).isNotEmpty()
     }
 
+    /**
+     * Clashing-keys variant eligibility (owner-approved python CL branch): the same verified
+     * drops and tempo fit as [doubleDropPairVerified], but the keys genuinely clash
+     * (circular distance > 1) — the shape keeps B hats-only before the drop and A top-only
+     * after it, so the keys never sound together. Fitting keys take the aligned shape.
+     */
+    fun doubleDropClashVerified(out: TrackAnalysisV3, incoming: TrackAnalysisV3): Boolean {
+        if (minOf(out.gridConfidence, incoming.gridConfidence) < .65f) return false
+        if (foldedTempoGap(out.bpm, incoming.bpm) > DOUBLE_DROP_MAX_TEMPO_GAP) return false
+        val outKey = CamelotKey.parse(out.keyCamelot) ?: return false
+        val inKey = CamelotKey.parse(incoming.keyCamelot) ?: return false
+        if (outKey.circularDistance(inKey) <= 1) return false
+        return verifiedDoubleDrops(out, outgoingSide = true).isNotEmpty() &&
+            verifiedDoubleDrops(incoming, outgoingSide = false).isNotEmpty()
+    }
+
     /** A DOUBLE_DROP plan that is not stamped, or whose frozen landings are not verified drops. */
     fun doubleDropRefusal(request: PlannerRequest, plan: TransitionPlanV1): String? {
         if (plan.recipeParams[TRUE_DOUBLE_DROP_PARAM] != 1.0) return "forbidden_unearned_double_drop"
         val out = request.outTrack
         val incoming = request.inTrack
-        if (!doubleDropPairVerified(out, incoming)) return "forbidden_unearned_double_drop"
+        val clash = plan.recipeParams[DOUBLE_DROP_CLASH_PARAM] == 1.0
+        val pairOk = if (clash) doubleDropClashVerified(out, incoming)
+            else doubleDropPairVerified(out, incoming)
+        if (!pairOk) return "forbidden_unearned_double_drop"
         val strikeMix = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
         val outLanding = plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS]?.takeIf { it.isFinite() }
             ?.roundToLong() ?: plan.outgoingRhythmAt(strikeMix)

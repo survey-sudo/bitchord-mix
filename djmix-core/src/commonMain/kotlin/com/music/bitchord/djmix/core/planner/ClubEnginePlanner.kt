@@ -1703,8 +1703,12 @@ internal object ClubEnginePlanner {
         // all (an intro landing is not a double drop); other techniques still serve the pair.
         // The move plays A at its native tempo, B at A's folded tempo, and settles B back to
         // its own tempo over 12 bars after the shared drop (the settle glide in the clock).
-        val trueDD = originalMove.technique == DjTechnique.DOUBLE_DROP && !deriveDiscardedGeometry &&
+        val alignedDD = originalMove.technique == DjTechnique.DOUBLE_DROP && !deriveDiscardedGeometry &&
             ForbiddenFxGuard.doubleDropPairVerified(context.out, context.incoming)
+        // Clashing keys take the hats/top-only shape instead of the aligned one.
+        val clashDD = originalMove.technique == DjTechnique.DOUBLE_DROP && !deriveDiscardedGeometry &&
+            !alignedDD && ForbiddenFxGuard.doubleDropClashVerified(context.out, context.incoming)
+        val trueDD = alignedDD || clashDD
         if (originalMove.technique == DjTechnique.DOUBLE_DROP && !trueDD) return null
         val verifiedOutDrops = if (trueDD) ForbiddenFxGuard.verifiedDoubleDrops(context.out, outgoingSide = true)
             else emptyList()
@@ -2353,7 +2357,9 @@ internal object ClubEnginePlanner {
                 recipeParams = mapOf("overlapBars" to bars.toDouble(), "incomingHoldSec" to planHold / 1000.0,
                     "clubEngine" to 1.0, "incomingBeatSec" to incomingNativeBeat / 1000.0) +
                     (if (trueDD) mapOf(ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM to 1.0,
-                        ForbiddenFxGuard.DROP_PAYOFF_VERIFIED_PARAM to 1.0) else emptyMap()),
+                        ForbiddenFxGuard.DROP_PAYOFF_VERIFIED_PARAM to 1.0) +
+                        (if (clashDD) mapOf(ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM to 1.0)
+                        else emptyMap()) else emptyMap()),
                 incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = (exit + planSourceBeforeStrike).roundToLong(),
                 choreography = localMove, placementReasons = listOfNotNull(move.technique.displayName,
                     CandidateGenerator.ENTRY_GROOVE_TAG.takeIf { !relaxedAdmission && chosenEnergetic && candidateGroove != null },

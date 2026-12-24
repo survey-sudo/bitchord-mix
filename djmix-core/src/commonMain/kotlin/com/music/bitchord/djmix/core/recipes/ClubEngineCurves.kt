@@ -93,12 +93,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     /** Planner-stamped true double drop: verified stored drops on both decks (see ForbiddenFxGuard). */
     private val trueDD = doubleDrop && plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
 
-    // Clashing-keys variant (separate later commit, NOT stamped by any planner yet): when
+    /** Clashing-keys variant: B teases hats only before the drop, A rides top-only after it. */
+    private val clashDD = trueDD && plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM] == 1.0
+
+    // Clashing-keys variant (owner-approved python CL branch): when
     // ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM is stamped, the trueDD branches below diverge —
-    // IN filter/fader pre-roll becomes hats-only (pass >~4.2 kHz, bass and mids shut) and the
-    // OUT filter after the strike keeps only the top end (>~1.7 kHz rising to ~5 kHz at bar 12).
-    // Reference: double-drop/build_general.py CL branch. Branch points: filterLane (!out and
-    // out doubleDrop arms), fader trueDD arm, rackLanes trueDD arm.
+    // IN filter/fader pre-roll is hats-only (HPF 4.2 kHz) and the OUT filter after the strike
+    // keeps only the top end (HPF 1.7 kHz rising to 5 kHz at the release).
     /** Planner found B singing through a loop roll: keep B closed until the slam (ClubEnginePlanner). */
     val rollIncomingClosed = technique == DjTechnique.LOOP_ROLL_DROP_SLAM &&
         plan.recipeParams["rollIncomingClosed"] == 1.0
@@ -510,6 +511,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 if (out) listOf(0.0 to 20f, riserStart to 20f, strike to 1200f, release to 1200f)
                 else listOf(0.0 to 350f, hold to 350f, strike to 20f, handover to 20f)
             }
+        } else if (!out && doubleDrop && clashDD) {
+            // Hats-only tease before the shared drop; fully open from the strike.
+            kind = EnvelopeKind.HIGH_PASS_HZ
+            anchors = listOf(0.0 to 4200f, (strike - beat * .5) to 4200f, strike to 20f, handover to 20f)
         } else if (!out && doubleDrop) {
             kind = EnvelopeKind.LOW_PASS_HZ
             val start = audibleStart.coerceAtMost(strike)
@@ -581,7 +586,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         } else if (out && doubleDrop) {
             kind = EnvelopeKind.HIGH_PASS_HZ
             val hpfStart = maxOf(approach, strike - beat * .5)
-            anchors = if (trueDD) listOf(0.0 to 20f, (strike - beat * .5) to 20f, strike to 190f,
+            anchors = if (clashDD) listOf(0.0 to 20f, (strike - beat * .5) to 20f, strike to 1700f,
+                (strike + 32 * beat) to 2300f, release to 5000f)
+            else if (trueDD) listOf(0.0 to 20f, (strike - beat * .5) to 20f, strike to 190f,
                 (strike + 16 * beat) to 350f, release to 700f)
             else if (hpfStart < strike - .02) {
                 listOf(0.0 to 20f, hpfStart to 20f, strike to 320f, release to 700f)
@@ -783,7 +790,16 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                         fun tucked(kind: Vc109LaneKind, held: Float, settle: Float) =
                             band(kind, 0.0 to 1f, strike to held, at4 to held,
                                 *ramp(at4, at8, held, settle).toTypedArray(), release to settle)
-                        add(tucked(Vc109LaneKind.LR4_LOW_MID_GAIN, .45f, 1f))
+                        if (clashDD) {
+                            // Mid boost over the drop (+5 dB to bar 3.5, easing to +1 dB),
+                            // carrying the lead while A rides top-only above it.
+                            add(band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, strike to 1.778f,
+                                (strike + 3.5 * barSec) to 1.778f,
+                                *ramp(strike + 3.5 * barSec, strike + 4.5 * barSec, 1.778f, 1.122f).toTypedArray(),
+                                release to 1.122f))
+                        } else {
+                            add(tucked(Vc109LaneKind.LR4_LOW_MID_GAIN, .45f, 1f))
+                        }
                         add(tucked(Vc109LaneKind.LR4_HIGH_MID_GAIN, .45f, 1f))
                         add(tucked(Vc109LaneKind.LR4_AIR_GAIN, .65f, 1f))
                     }
@@ -1224,15 +1240,32 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     add(airOpen, .708f)
                     add(airShut, 0f)
                     add(airEnd, 0f)
-                    add(strike, 1f)
-                    add(strike + 4 * barSec, 1f)
-                    points += ramp(strike + 4 * barSec, strike + 8 * barSec, 1f, .70f)
-                    points += ramp(strike + 8 * barSec, release, .70f, 0f)
+                    if (clashDD) {
+                        // Top end only over the drop: +5 dB at the strike easing to +3 dB by
+                        // bar 8 and -20 dB at the release (the HPF lane carries the thinning).
+                        add(strike, 1.778f)
+                        add(strike + 4 * barSec, 1.585f)
+                        add(strike + 8 * barSec, 1.413f)
+                        add(release, .1f)
+                    } else {
+                        add(strike, 1f)
+                        add(strike + 4 * barSec, 1f)
+                        points += ramp(strike + 4 * barSec, strike + 8 * barSec, 1f, .70f)
+                        points += ramp(strike + 8 * barSec, release, .70f, 0f)
+                    }
                 } else {
-                    if (start > 0.0) add(start, 0f)
-                    points += ramp(start, strike - 4 * barSec, 0f, .398f)
-                    points += ramp(strike - 4 * barSec, strike - barSec, .398f, .562f)
-                    points += ramp(strike - barSec, airOpen, .562f, .708f)
+                    if (clashDD) {
+                        // Hats-only tease: buried at entry, opens to +3 dB by the air.
+                        if (start > 0.0) add(start, 0f)
+                        points += ramp(start, strike - 7 * barSec, .063f, .631f)
+                        points += ramp(strike - 7 * barSec, strike - 4 * barSec, .631f, 1f)
+                        points += ramp(strike - 4 * barSec, airOpen, 1f, 1.413f)
+                    } else {
+                        if (start > 0.0) add(start, 0f)
+                        points += ramp(start, strike - 4 * barSec, 0f, .398f)
+                        points += ramp(strike - 4 * barSec, strike - barSec, .398f, .562f)
+                        points += ramp(strike - barSec, airOpen, .562f, .708f)
+                    }
                     add(airShut, 0f)
                     add(airEnd, 0f)
                     add(strike, 1f)

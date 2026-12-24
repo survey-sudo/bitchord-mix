@@ -68,6 +68,22 @@ class TrueDoubleDropPlannerTest {
         ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
             .firstOrNull { it.choreography?.technique == DjTechnique.DOUBLE_DROP }
 
+    @Test fun clashingKeysPairProducesTheClashStampedShape() {
+        val request = request(
+            out = track("a", 120.0, payoffBar = 90, key = "8A"),
+            incoming = track("b", 126.0, payoffBar = 20, key = "11A"),
+        )
+        val plan = assertNotNull(doubleDrop(request), "clash-shaped double drop for a clashing verified pair")
+        assertEquals(1.0, plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM])
+        assertEquals(1.0, plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM])
+        assertEquals(null, ForbiddenFxGuard.doubleDropRefusal(request, plan))
+    }
+
+    @Test fun fittingKeysNeverTakeTheClashStamp() {
+        val plan = assertNotNull(doubleDrop(request()))
+        assertEquals(null, plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM])
+    }
+
     @Test fun verifiedPairProducesTheSharedDropShape() {
         val request = request()
         val outPayoff = 180_000L
@@ -107,7 +123,9 @@ class TrueDoubleDropPlannerTest {
         val wide = request(incoming = track("b", 140.0, payoffBar = 20))
         assertNull(doubleDrop(wide), "tempo gap beyond 6% folds no true double drop")
         val clashing = request(incoming = track("b", 126.0, payoffBar = 20, key = "2A"))
-        assertNull(doubleDrop(clashing), "confident key clash folds no true double drop")
+        // A confident key clash takes the clash shape instead of the aligned one.
+        val clashPlan = assertNotNull(doubleDrop(clashing), "key clash folds the clash-shaped double drop")
+        assertEquals(1.0, clashPlan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM])
         val noBreakdown = request(incoming = track("b", 126.0, payoffBar = 20, breakdown = false))
         assertNull(doubleDrop(noBreakdown), "no bass breakdown before the drop: no true double drop")
         // A CHORUS_PAYOFF with a bass breakdown counts as a real landing (reach rule).
