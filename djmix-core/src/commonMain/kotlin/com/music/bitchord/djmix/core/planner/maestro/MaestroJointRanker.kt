@@ -531,6 +531,11 @@ internal object MaestroJointRanker {
                 if (!(spaced || kind == CraftMove.CROSSING_FILTERS)) return "not-spaced"
                 if (!(cleanBest == null || !collapsesLongBlend(plan, cleanBest.first) ||
                         score.total >= scoreFloor - tolerance)) return "collapse-long-blend"
+                // The married floor is a long blend too. Crossing filters is itself a smooth blend with no
+                // drop or loop to pay for a shorter overlap, so the same competitiveness test applies to it.
+                // Counted in bars: tempo rounding puts an exact half a millisecond either side of the line.
+                if (kind == CraftMove.CROSSING_FILTERS && marriedBars(plan) * 2 <= marriedBars(replacement.first) &&
+                    !(score.total >= replacement.second.total - tolerance)) return "collapse-married-blend"
                 if (!(score.parts["simulatedEnergyCost"] == 0.0)) return "energy-cost"
                 if (!(score.parts["dualVocalCost"] == 0.0)) return "vocal-cost"
                 if (!(score.parts["inLandsOnBar"] == 1.0)) return "not-on-bar"
