@@ -1379,10 +1379,15 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         }
         add(release, if (out) 0f else 1f)
         val sorted = points.toMap().toList().sortedBy { it.first }
+        // True double drops carry 3 dB of master headroom on both faders: with two full
+        // songs landing together the limiter otherwise sits on the ceiling for the whole
+        // blend and eats the drop step. Relative shape (ride, air, trades) is unchanged.
+        val headroom = if (trueDD) .708f else 1f
         return EnvelopeLane(deck, EnvelopeKind.GAIN, sorted.map { it.first }, sorted.map { (time, gain) ->
             val phase = ((time - approach) / duration.coerceAtLeast(.001)).coerceIn(0.0, 1.0)
-            if (arrivalContinuity || craft != null) gain
+            val shaped = if (arrivalContinuity || craft != null) gain
             else (gain * 10.0.pow(move.energyCompensationDb * sin(PI * phase) / 20)).toFloat()
+            shaped * headroom
         })
     }
 

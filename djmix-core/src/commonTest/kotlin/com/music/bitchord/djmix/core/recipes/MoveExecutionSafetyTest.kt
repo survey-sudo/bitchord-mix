@@ -252,7 +252,7 @@ class MoveExecutionSafetyTest {
         assertTrue(at(outLowMid, c.strike + 32 * c.beat) in .50f.. .60f,
             "OUT low-mid should yield by bar 8: ${at(outLowMid, c.strike + 32 * c.beat)}")
         val outGain = c.fader(DeckTarget.OUT)
-        assertTrue(at(outGain, c.strike) >= .80f && at(outGain, c.strike + c.beat) >= .70f)
+        assertTrue(at(outGain, c.strike) >= .65f && at(outGain, c.strike + c.beat) >= .60f)
         val echo = c.landingSend(EnvelopeKind.ECHO_SEND)
         val reverb = c.landingSend(EnvelopeKind.REVERB_SEND)
         assertEquals(0f, at(echo, c.strike - .1))
