@@ -1607,7 +1607,7 @@ void scheduledLoopRepeats(int rate) {
   assert(std::abs(steady.microSeamMs - 32.0) < 1e-9);
   // Non-unity stem mix at a scheduled seam ducks the tail lows (no doubled sub).
   {
-    std::vector<float> drumsL(size_t(length)), drumsR(size_t(length));
+    std::vector<float> drumsL(size_t(length > 0 ? length : 0)), drumsR(size_t(length > 0 ? length : 0));
     for (int f = 0; f < length; ++f) drumsL[size_t(f)] = drumsR[size_t(f)] = deck.left[size_t(f)];
     assert(renderer.setDeckStem(0, 1, drumsL.data(), drumsR.data(), length));
     assert(renderer.setVc108Rack(config));
