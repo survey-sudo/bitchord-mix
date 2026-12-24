@@ -89,6 +89,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val dropSwap = technique == DjTechnique.DROP_SWAP
     val dropArrival = tensionDrop || dropSwap
     private val doubleDrop = technique == DjTechnique.DOUBLE_DROP
+    /** Planner found B singing through a loop roll: keep B closed until the slam (ClubEnginePlanner). */
+    val rollIncomingClosed = technique == DjTechnique.LOOP_ROLL_DROP_SLAM &&
+        plan.recipeParams["rollIncomingClosed"] == 1.0
     private val hookTease = technique == DjTechnique.HOOK_INTERPOLATION_TEASE
     /** The whole handover is one crossover sliding down the spectrum, dry: see [Vc108Choreography.longSweep]. */
     val longSweep = move.longSweep
@@ -518,7 +521,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             val squeezed = !move.beatMatched && move.nativeDrop && !dropArrival && !muffle && buildStart == null &&
                 reply == null && arrivalImpact - minOf(audibleStart, arrivalStart) < inBar
             val openedAt = (arrivalImpact + inBar).coerceAtMost(handover)
-            anchors = if (squeezed && openedAt > arrivalImpact + .02) {
+            anchors = if (rollIncomingClosed) {
+                // B stays muffled until the slam, then opens with the arrival that follows it.
+                listOf(0.0 to startHz, arrivalImpact to startHz, arrivalEnd to 20000f, handover to 20000f)
+            } else if (squeezed && openedAt > arrivalImpact + .02) {
                 listOf(0.0 to startHz, minOf(audibleStart, arrivalStart) to startHz, arrivalImpact to openHz,
                     openedAt to 20000f) + (if (handover > openedAt + 1e-6) listOf(handover to 20000f) else emptyList())
             } else listOf(0.0 to startHz, minOf(audibleStart, arrivalStart) to startHz) +
@@ -1174,7 +1180,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 if (!out) {
                     add(start, 0f)
                     val first = bedWindow?.start ?: reply?.start ?: buildStart ?: arrivalStart
-                    add(maxOf(secondStage, start + beat).coerceAtMost(first), preGain)
+                    if (!rollIncomingClosed) add(maxOf(secondStage, start + beat).coerceAtMost(first), preGain)
                 }
                 if (reply != null) {
                     // Trade power, not two full bodies on top of each other.
@@ -1192,7 +1198,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 val build = buildStart?.let { ramp(it, arrivalStart, preGain, buildGain).dropLast(1) } ?: emptyList()
                 val incoming = build + ramp(arrivalStart, arrivalImpact, launch, impactGain) +
                     exchange(arrivalImpact, arrivalEnd, impactGain, 1f).drop(1)
-                if (arrivalStart == arrivalImpact) {
+                if (arrivalStart == arrivalImpact || rollIncomingClosed) {
                     // The incoming transport is held until this onset. Hold Deck B
                     // silent until 1 ms before the impact (48-sample anti-click fade-in,
                     // avoiding both a 1 us hard step and pre-strike bleed), then let the

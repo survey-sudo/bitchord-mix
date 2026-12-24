@@ -13,16 +13,25 @@ object TeaseMaskResolver {
     /** Same scale as PerBeatFeatures' clash test (minor 2nd 1.0, tritone .50, major 2nd .45). */
     private const val ROUGHNESS_THRESHOLD = .30
     private const val GROOVE_CLASH_THRESHOLD = .38
+    // Spec Stage 3: G_AB = .7*(1-cos) + .3*min(1, |swingA-swingB|/.15). The .10 divisor this
+    // replaced was born undocumented in the first craft commit (6ea05f127) beside otherwise
+    // spec-exact constants; aligning to .15 stops moderate swing differences alone from
+    // pushing borderline groove pairs over the clash threshold.
+    private const val GROOVE_SWING_DIVISOR = .15
     private const val VOCAL_ACTIVE = .45f
     private const val VOCAL_CLASH_MAX_SEC = 1.2
+    private const val VOCAL_CLEAN_MAX_SEC = .8
+    private const val VOCAL_TRADE_MIN_EACH_SEC = 2.0
     private const val VOCAL_STEP_MS = 20.0
 
     fun resolve(out: TrackAnalysisV3, incoming: TrackAnalysisV3, plan: TransitionPlanV1): TeaseMask {
         if (plan.overlapDurationMs <= 0L) return TeaseMask()
+        val vocal = vocalTiers(out, incoming, plan)
         return TeaseMask(
             keyClash = keyClash(out, incoming, plan),
             grooveClash = grooveClash(out.craft, incoming.craft),
-            vocalClash = vocalClash(out, incoming, plan),
+            vocalClash = vocal.first,
+            vocalTrading = vocal.second,
         )
     }
 
@@ -97,22 +106,37 @@ object TeaseMaskResolver {
         if (normA <= 1e-12 || normB <= 1e-12) return false
         val cosine = (dot / sqrt(normA * normB)).coerceIn(-1.0, 1.0)
         val swing = abs(a.swing.toDouble() - b.swing.toDouble())
-        val g = .7 * (1.0 - cosine) + .3 * minOf(1.0, swing / .10)
+        val g = .7 * (1.0 - cosine) + .3 * minOf(1.0, swing / GROOVE_SWING_DIVISOR)
         return g >= GROOVE_CLASH_THRESHOLD
     }
 
-    private fun vocalClash(out: TrackAnalysisV3, incoming: TrackAnalysisV3, plan: TransitionPlanV1): Boolean {
+    /** Spec three-tier vocal policy: (submerged, trading) from one pass over the overlap. */
+    private fun vocalTiers(out: TrackAnalysisV3, incoming: TrackAnalysisV3, plan: TransitionPlanV1): Pair<Boolean, Boolean> {
         val duration = plan.overlapDurationMs.toDouble()
-        if (duration <= 0.0 || out.vocalPresence50fps.isEmpty() || incoming.vocalPresence50fps.isEmpty()) return false
+        if (duration <= 0.0 || out.vocalPresence50fps.isEmpty() || incoming.vocalPresence50fps.isEmpty()) return false to false
         var bothSec = 0.0
+        var outSec = 0.0
+        var inSec = 0.0
+        var bothSingSec = 0.0
+        var outSingSec = 0.0
+        var inSingSec = 0.0
         var t = 0.0
         while (t < duration) {
             val a = TrackSignalOps.vocalAtMs(out, plan.outgoingRhythmAt(t)) ?: 0f
             val b = TrackSignalOps.vocalAtMs(incoming, plan.incomingAt(t)) ?: 0f
+            val step = VOCAL_STEP_MS / 1000.0
+            if (a >= MusicalEventAlignment.VOCAL_SINGING) outSingSec += step
+            if (b >= MusicalEventAlignment.VOCAL_SINGING) inSingSec += step
+            if (a >= MusicalEventAlignment.VOCAL_SINGING && b >= MusicalEventAlignment.VOCAL_SINGING) bothSingSec += step
+            if (a > VOCAL_ACTIVE) outSec += step
+            if (b > VOCAL_ACTIVE) inSec += step
             // Alternating phrases never put both voices in the same frame/window.
-            if (a > VOCAL_ACTIVE && b > VOCAL_ACTIVE) bothSec += VOCAL_STEP_MS / 1000.0
+            if (a > VOCAL_ACTIVE && b > VOCAL_ACTIVE) bothSec += step
             t += VOCAL_STEP_MS
         }
-        return bothSec > VOCAL_CLASH_MAX_SEC
+        val submerged = bothSec > VOCAL_CLASH_MAX_SEC
+        val trading = !submerged && bothSingSec > VOCAL_CLEAN_MAX_SEC &&
+            outSingSec >= VOCAL_TRADE_MIN_EACH_SEC && inSingSec >= VOCAL_TRADE_MIN_EACH_SEC
+        return submerged to trading
     }
 }

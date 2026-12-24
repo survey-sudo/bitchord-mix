@@ -23,6 +23,7 @@ import com.music.bitchord.djmix.core.contracts.SongStructureV3
 import com.music.bitchord.djmix.core.contracts.StructureSectionV3
 import com.music.bitchord.djmix.core.contracts.TimeRangeMs
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -97,6 +98,76 @@ class MarriedBlendTest {
         }
         assertTrue(8 to 8 in seen && (8 to 4 in seen || 4 to 4 in seen), "$seen")
     }
+
+    /**
+     * Wide-tier second pass geometry (164.04 -> 130.03 BPM): grids on one steady line with
+     * isolated stray beats (+55 ms on ~2% of beats, spaced so every 16-bar window holds one).
+     * Strict evidence yields no
+     * MARRIED candidate at all (peak stray veto), so a sub-two-bar unearned winner may be
+     * stood in for by a relaxed-evidence MARRIED — and only then.
+     */
+    @Test fun relaxedStandInFiresOnlyForUnearnedShortWideSwap() {
+        fun strayed(id: String, bpm: Double): TrackAnalysisV3 {
+            val t = track(id, bpm)
+            val beats = t.beatsMs.mapIndexed { i, ms -> if (i % 41 == 3) ms + 55 else ms }
+            return t.copy(beatsMs = beats)
+        }
+        val request = PlannerRequest(1, strayed("a", 164.04), strayed("b", 130.03),
+            djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val strict = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+        assertTrue(strict.none { it.choreography?.craft?.move == CraftMove.MARRIED },
+            "strict evidence must yield no MARRIED on this geometry")
+        val winner = shortWinner()
+        val standIn = PairPlanner.relaxedMarriedStandIn(request, BuiltInRecipeCatalog.entries,
+            strict, winner, mapOf("bothAudibleBars" to 0.41))
+        assertTrue(!standIn.isNullOrEmpty(), "relaxed stand-in must fire for the unearned short wide swap")
+        assertTrue(standIn!!.all {
+            val craft = assertNotNull(it.choreography?.craft)
+            craft.move == CraftMove.MARRIED && craft.teaseBars == 8 && craft.carryBars == 8
+        })
+
+        // Never displaces a blend heard together for two or more bars.
+        assertEquals(null, PairPlanner.relaxedMarriedStandIn(request, BuiltInRecipeCatalog.entries,
+            strict, winner, mapOf("bothAudibleBars" to 3.0)))
+        // Never displaces an earned short move (measured natural fade here).
+        val faded = winner.copy(recipeParams = winner.recipeParams + ("naturalFadeOut" to 1.0))
+        assertEquals(null, PairPlanner.relaxedMarriedStandIn(request, BuiltInRecipeCatalog.entries,
+            strict, faded, mapOf("bothAudibleBars" to 0.41)))
+        // Never fires when strict evidence already generated a MARRIED candidate.
+        val tightRequest = PlannerRequest(1, track("a", 100.0), track("b", 110.0),
+            djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val withMarried = ClubEnginePlanner.generateCandidates(tightRequest, BuiltInRecipeCatalog.entries).candidates
+        assertTrue(withMarried.any { it.choreography?.craft?.move == CraftMove.MARRIED })
+        assertEquals(null, PairPlanner.relaxedMarriedStandIn(
+            // Wide request, but the strict pool already carries a MARRIED candidate.
+            request, BuiltInRecipeCatalog.entries, withMarried, winner, mapOf("bothAudibleBars" to 0.41)))
+    }
+
+    /**
+     * Same steady line, but strays in runs of five beats (about a bar) every 32 beats:
+     * percentile evidence alone passes, yet the relaxed evidence must still refuse —
+     * the kicks would drift apart for a bar at a time.
+     */
+    @Test fun relaxedStandInRefusesConsecutiveStrayRuns() {
+        fun runStrayed(id: String, bpm: Double): TrackAnalysisV3 {
+            val t = track(id, bpm)
+            val beats = t.beatsMs.mapIndexed { i, ms -> if (i % 32 in 10..14) ms + 55 else ms }
+            return t.copy(beatsMs = beats)
+        }
+        val request = PlannerRequest(1, runStrayed("a", 164.04), runStrayed("b", 130.03),
+            djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val strict = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+        assertEquals(null, PairPlanner.relaxedMarriedStandIn(request, BuiltInRecipeCatalog.entries,
+            strict, shortWinner(), mapOf("bothAudibleBars" to 0.41)))
+    }
+
+    private fun shortWinner(): TransitionPlanV1 = TransitionPlanV1(
+        planId = "short-swap", generation = 1, outTrackId = "a", inTrackId = "b",
+        djLevel = DjLevel.FESTIVAL, geometry = TransitionGeometry.STRAIGHT,
+        frozenExitMs = 170_000, frozenEntryMs = 25_000, swapDownbeatMs = 176_000,
+        overlapDurationMs = 6_000, barDurationMs = 1_463, recipeId = "S2", recipeName = "swap",
+        choreography = Vc108Choreography(DjTechnique.MUFFLE_FILTER_OPEN),
+    )
 
     @Test fun wideGapsOnlyGetTheLongestBlend() {
         assertEquals(listOf(8 to 8), MarriedTiming.lengths(.25))

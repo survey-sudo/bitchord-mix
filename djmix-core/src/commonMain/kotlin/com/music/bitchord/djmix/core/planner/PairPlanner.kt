@@ -6,6 +6,7 @@ import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.djmix.core.contracts.RefusalReason
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionPortfolio
+import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.TempoKnot
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
@@ -64,12 +65,55 @@ object PairPlanner {
         if (limit == 0) return TransitionPortfolio(emptyList()) to ""
         val trace = PlanTrace()
         val pool = ClubEnginePlanner.candidatePool(request, catalog, trace)
-        val candidates = MaestroJointRanker.rankWithEvidence(pool.request, pool.candidates, limit, trace,
+        val ranked = MaestroJointRanker.rankWithEvidence(pool.request, pool.candidates, limit, trace,
             pool.counterfactual, pool.readinessLabel)?.withEvidence().orEmpty()
+        // Second pass, only for the abrupt wide-tempo swap: strict beat evidence runs first
+        // and is unchanged for every other pair. When it yields no MARRIED candidate at all
+        // and the winner is an unearned sub-two-bar swap at a wide tempo gap, one relaxed
+        // married search may stand in for that swap alone. Ordinary pairs pay only the
+        // trigger checks (one gap computation and a parts lookup); the extra generation
+        // runs only on trigger pairs, so planning time there is unchanged elsewhere.
+        val winner = ranked.firstOrNull()
+        val standIn = winner?.let {
+            relaxedMarriedStandIn(pool.request, catalog, pool.candidates, it, it.scoreParts)
+                ?.let { poolStandIn ->
+                    MaestroJointRanker.rankWithEvidence(pool.request, poolStandIn, 1, trace)
+                        ?.withEvidence()?.firstOrNull()
+                }
+        }
+        val candidates = if (standIn != null && winner != null) {
+            (listOf(standIn) + ranked.filter { it.planId != winner.planId }).take(limit)
+        } else ranked
         val detail = trace.detail(request)
         val portfolio = if (candidates.isNotEmpty()) TransitionPortfolio(candidates)
         else pool.generated.copy(candidates = emptyList(), refusalDetail = pool.generated.refusalDetail ?: detail)
         return portfolio to detail
+    }
+
+    /**
+     * Relaxed-evidence MARRIED candidates to stand in for an unearned short swap, or null
+     * when no stand-in applies. All of: wide tempo tier (folded log gap in (0.16, 0.287]);
+     * the strict-evidence pool contains no MARRIED candidate at all; the current winner is
+     * heard together with the other song for under two bars and has no earned reason
+     * (verified drop, natural fade, hook build, prepared stems). A stand-in therefore can
+     * never displace a blend of two or more heard bars. Shared by PlanSurvey so host
+     * surveys report the same winner the app would play.
+     */
+    internal fun relaxedMarriedStandIn(
+        request: PlannerRequest,
+        catalog: List<RecipeCatalogEntry>,
+        strictCandidates: List<TransitionPlanV1>,
+        winner: TransitionPlanV1,
+        winnerParts: Map<String, Double>,
+    ): List<TransitionPlanV1>? {
+        val gap = MarriedTiming.gap(request.outTrack.bpm, request.inTrack.bpm) ?: return null
+        if (gap <= MarriedTiming.STANDARD_GAP) return null
+        if ((winnerParts["bothAudibleBars"] ?: 0.0) >= 2.0) return null
+        if (MaestroJointRanker.earnedShortSwap(winner, winnerParts)) return null
+        if (strictCandidates.any { it.choreography?.craft?.move == CraftMove.MARRIED }) return null
+        val relaxed = ClubEnginePlanner.generateCandidates(request, catalog, relaxedMarried = true)
+            .candidates.filter { it.choreography?.craft?.move == CraftMove.MARRIED }
+        return relaxed.takeIf { it.isNotEmpty() }
     }
 
     /** A dry Club-engine floor at the already chosen musical moment. Never reranks the refused move. */

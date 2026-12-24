@@ -517,6 +517,11 @@ class PairPreparer(
     private val recentRecipeIds = ArrayDeque<String>()
     private var transitionsSinceLastAbrupt: Int = 999
     private var lastRecordedDoneGen: Long = -1L
+    // The craft loop move of the armed plan, until its completion is recorded. Next-pair
+    // planning snapshots history while the armed transition is still playing (its DONE
+    // recording happens at handover/release), so without this the snapshot misses the
+    // bold move in flight and CraftPlanner.spaced cannot pace the following transition.
+    private var pendingCraftMove: Pair<Long, String>? = null
 
     @Volatile private var mixExecutor: MixExecutor? = null
     @Volatile private var inLevelProvider: (String, String) -> Float = { _, _ -> 1f }
@@ -558,6 +563,7 @@ class PairPreparer(
         val plan = pair.transitionPlanV1 ?: return
         val current = mixExecutor?.currentState() ?: return
         if (current.generation != pair.generation || current.plan?.planId != plan.planId) return
+        noteArmedCraftMove(plan)
         retainedMixOwner?.retainPreparedPairAsync(pair, retainedPlayerEpoch)
     }
 
@@ -629,7 +635,8 @@ class PairPreparer(
         override fun freshStemDeferReason(plan: TransitionPlanV1?, positionSec: Double): String? =
             this@PairPreparer.freshStemDeferReason(plan, positionSec)
         override fun capabilities(): Int = this@PairPreparer.capabilities()
-        override fun recentRecipeIdsSnapshot(): List<String> = this@PairPreparer.recentRecipeIdsSnapshot()
+        override fun recentRecipeIdsSnapshot(planningGeneration: Long): List<String> =
+            this@PairPreparer.recentRecipeIdsSnapshot(planningGeneration)
         override fun currentTransitionsSinceLastAbrupt(): Int = this@PairPreparer.currentTransitionsSinceLastAbrupt()
         override fun tasteWeights(
             outTrackId: String,
@@ -749,7 +756,9 @@ class PairPreparer(
         inLevel: (String, String) -> Float = { _, _ -> 1f },
         highQuality: () -> Boolean = { true },
     ) {
+        mixExecutor?.onArmedMixExited = null
         mixExecutor = executor
+        executor?.onArmedMixExited = { generation -> clearPendingCraftMove(generation) }
         inLevelProvider = inLevel
         highQualityProvider = highQuality
     }
@@ -767,7 +776,53 @@ class PairPreparer(
         }
     }
 
-    private fun recentRecipeIdsSnapshot(): List<String> = synchronized(historyLock) { recentRecipeIds.toList() }
+    /**
+     * Completed-recipe history for planning [planningGeneration]. The armed craft loop move is
+     * appended only while still armed (or running) for a pair other than [planningGeneration]:
+     * replanning this same pair (remix probe, refined re-plan, engine UPGRADE/retake) must not see
+     * its own bold move as the previous transition. Compared by generation equality only, because
+     * machine and standalone generations belong to disjoint ID spaces and have no shared ordering.
+     */
+    internal fun recentRecipeIdsSnapshot(planningGeneration: Long): List<String> = synchronized(historyLock) {
+        val done = recentRecipeIds.toList()
+        val pending = pendingCraftMove
+        if (pending != null && pending.first != planningGeneration) {
+            done + pending.second
+        } else done
+    }
+
+    /** Remembers the armed plan's craft loop move (if any) for history snapshots until it is recorded done. */
+    internal fun noteArmedCraftMove(plan: TransitionPlanV1?) {
+        val name = craftLoopMoveName(plan)
+        synchronized(historyLock) {
+            pendingCraftMove = if (name != null && plan != null) plan.generation to name else null
+        }
+    }
+
+    /**
+     * Drops the pending armed move for [generation] (cancelled, invalidated, skipped, or
+     * fallen back before it ever played). A stale clear for an older generation is a no-op
+     * and never removes a newer pending move.
+     */
+    internal fun clearPendingCraftMove(generation: Long) {
+        synchronized(historyLock) {
+            if (pendingCraftMove?.first == generation) pendingCraftMove = null
+        }
+    }
+
+    /** Engine disarmed its mix without completing or falling back: the armed move never played. */
+    internal fun clearEngineArmedCraftMove() {
+        synchronized(historyLock) {
+            pendingCraftMove = null
+        }
+    }
+
+    private fun craftLoopMoveName(plan: TransitionPlanV1?): String? = when (plan?.choreography?.craft?.move) {
+        com.music.bitchord.djmix.core.contracts.CraftMove.PHRASE_LOOP_CARRY,
+        com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP ->
+            plan.choreography?.craft?.move?.name
+        else -> null
+    }
 
     private fun currentTransitionsSinceLastAbrupt(): Int = synchronized(historyLock) { transitionsSinceLastAbrupt }
 
@@ -1116,7 +1171,7 @@ class PairPreparer(
                     mixEnergy = request.mixEnergy,
                     positionMs = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong().coerceAtLeast(0L),
                     minExitMs = request.minExitMs,
-                    recentRecipeIds = recentRecipeIdsSnapshot(),
+                    recentRecipeIds = recentRecipeIdsSnapshot(current.generation),
                     transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
                     excludedRecipeIds = excludedCodes,
                     preferNoStemVariant = !liveStemsExpected(request),
@@ -1349,7 +1404,7 @@ class PairPreparer(
                     mixEnergy = request.mixEnergy,
                     positionMs = (positionSecProvider().coerceAtLeast(request.positionSec) * 1000.0).roundToLong().coerceAtLeast(0L),
                     minExitMs = request.minExitMs,
-                    recentRecipeIds = recentRecipeIdsSnapshot(),
+                    recentRecipeIds = recentRecipeIdsSnapshot(pair.generation),
                     transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
                     excludedRecipeIds = request.excludedRecipeIds + request.excludedRecipes.map { it.code },
                     preferNoStemVariant = !liveStemsExpected(request),
@@ -1514,15 +1569,13 @@ class PairPreparer(
         recordCompletedPlan(updated.generation, updated.transitionPlanV1, updated.script?.recipeId)
     }
 
-    private fun recordCompletedPlan(generation: Long, plan: TransitionPlanV1?, fallbackRecipeId: String? = null) {
-        if (generation == lastRecordedDoneGen) return
-        lastRecordedDoneGen = generation
-        val craft = plan?.choreography?.craft?.move
-        recordCompletedRecipe(when (craft) {
-            com.music.bitchord.djmix.core.contracts.CraftMove.PHRASE_LOOP_CARRY,
-            com.music.bitchord.djmix.core.contracts.CraftMove.HOOK_BUILD_DROP -> craft.name
-            else -> plan?.recipeId ?: fallbackRecipeId
-        })
+    internal fun recordCompletedPlan(generation: Long, plan: TransitionPlanV1?, fallbackRecipeId: String? = null) {
+        synchronized(historyLock) {
+            if (generation == lastRecordedDoneGen) return
+            lastRecordedDoneGen = generation
+            if (pendingCraftMove?.first == generation) pendingCraftMove = null
+            recordCompletedRecipe(craftLoopMoveName(plan) ?: plan?.recipeId ?: fallbackRecipeId)
+        }
     }
 
     fun recordTiming(
@@ -1616,6 +1669,7 @@ class PairPreparer(
 
     /** Cancels machine work while retaining only an eligible planless refusal's upgrade subscription. */
     fun cancelPreparation(gen: Long) {
+        clearPendingCraftMove(gen)
         if (_state.value?.generation != gen) return
         val failed = (mixExecutor?.currentState() as? MixState.Failed)?.takeIf { it.generation == gen }
         val retainUpgrade = failed?.plan == null && failed?.reason in setOf(
@@ -1627,6 +1681,7 @@ class PairPreparer(
     }
 
     fun invalidate(reason: String = "", keepAnalysis: Boolean = false) {
+        synchronized(historyLock) { pendingCraftMove = null }
         refusedRequest = null
         generation.set(-1L)
         stemWindowPlanner.cancel()
@@ -1660,6 +1715,7 @@ class PairPreparer(
     fun release() {
         clearVerifiedPortfolio()
         released = true
+        synchronized(historyLock) { pendingCraftMove = null }
         retainedMixOwner = null
         generation.set(-1L)
         stemWindowPlanner.cancel()
@@ -1670,6 +1726,7 @@ class PairPreparer(
         activeRequest = null
         refusedRequest = null
         val cur = _state.value
+        mixExecutor?.onArmedMixExited = null
         collectorJob?.cancel()
         collectorJob = null
         sessionManager.closeSupersededSession(cur, -1L)
@@ -1852,7 +1909,7 @@ class PairPreparer(
             lyricsIn = request.lyricsIn,
             upcomingTracks = request.upcomingTracks,
             caps = capabilities(),
-            recentRecipeIds = recentRecipeIdsSnapshot(),
+            recentRecipeIds = recentRecipeIdsSnapshot(current.generation),
             transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
             minExitMs = request.minExitMs,
             preferNoStemVariant = request.preferNoStemVariant || !stemsExpected,
@@ -2216,6 +2273,7 @@ class PairPreparer(
      */
     internal fun retainEngineMix(pair: PreparedPair) {
         if (released) return
+        noteArmedCraftMove(pair.transitionPlanV1)
         retainedMixOwner?.retainPreparedPairAsync(pair.copy(state = PrepState.ARMED), retainedPlayerEpoch)
         // The engine never drives [_state], so the Inspector would keep showing the pair the legacy
         // path was preparing when the engine took over, and its flag/thumbs would match no retained
@@ -2231,7 +2289,12 @@ class PairPreparer(
     /** The engine reached the handover (or fell back after arming): the retained mix becomes the last completed one. */
     internal fun completeEngineMix(plan: TransitionPlanV1, outcome: String = "DONE", receipt: EngineMixReceipt? = null) {
         if (released) return
-        if (outcome == "DONE" && receipt?.safetyNet != true) recordCompletedPlan(plan.generation, plan)
+        if (outcome == "DONE" && receipt?.safetyNet != true) {
+            recordCompletedPlan(plan.generation, plan)
+        } else {
+            // Fallback (or safety-net) played instead of the armed plan: its move never sounded.
+            clearPendingCraftMove(plan.generation)
+        }
         if (receipt != null) {
             synchronized(heardReceipts) {
                 heardReceipts[plan.planId to plan.generation] = receipt
@@ -2252,7 +2315,7 @@ class PairPreparer(
         if (!released) mixExecutor?.recordEngineFeedback(plan, signal, fromMs, toMs)
     }
 
-    private fun abandonPreparation(
+    internal fun abandonPreparation(
         gen: Long,
         request: PrepRequest,
         reason: RefusalReason,
@@ -2277,6 +2340,7 @@ class PairPreparer(
                 timings = cur.timings.copy(fallbackReason = detail),
             )
         }
+        if (abandoned) clearPendingCraftMove(gen)
         val idleForGeneration = _state.value?.let { it.generation == gen && it.state == PrepState.IDLE } == true
         if ((abandoned || idleForGeneration) && generation.get() == gen) {
             cancelAnalysisWait(gen)
@@ -2561,7 +2625,7 @@ class PairPreparer(
                 mixEnergy = liveReq.mixEnergy,
                 positionMs = livePosMs,
                 minExitMs = liveReq.minExitMs,
-                recentRecipeIds = recentRecipeIdsSnapshot(),
+                recentRecipeIds = recentRecipeIdsSnapshot(targetGen),
                 transitionsSinceLastAbrupt = currentTransitionsSinceLastAbrupt(),
                 excludedRecipeIds = liveReq.excludedRecipeIds + liveReq.excludedRecipes.map { it.code },
                 preferNoStemVariant = !liveStemsExpected(liveReq),
