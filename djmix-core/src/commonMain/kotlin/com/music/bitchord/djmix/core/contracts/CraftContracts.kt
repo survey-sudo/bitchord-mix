@@ -37,6 +37,8 @@ data class HookLoop(
     /** Original beat-aligned start when [startMs] was dip-shifted to a vocal dip (the deck
      *  still exits on this beat; only the loop cut point moves). -1 = no shift. */
     val beatStartMs: Long = -1,
+    /** Reserved slot appended by the detector for hook-and-drop only; loop-carry never anchors on it. */
+    val reservedSlot: Boolean = false,
 ) {
     /** The beat the deck exits on: [beatStartMs] when dip-shifted, else [startMs]. */
     val exitBeatMs: Long get() = beatStartMs.takeIf { it > 0 } ?: startMs

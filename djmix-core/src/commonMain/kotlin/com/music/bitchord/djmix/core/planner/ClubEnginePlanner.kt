@@ -796,8 +796,12 @@ internal object ClubEnginePlanner {
                 } else {
                     // PHRASE_LOOP_CARRY keeps the hard exit/routine/landing take-off floor:
                     // it carries A's phrase under B's tease and never had a selection bug.
+                    // The reserved detector slot is hook-and-drop eligibility only: feeding
+                    // it to loop-carry shortened earned blends (survey-proven), so it never
+                    // anchors a carry.
                     hooks.filter {
-                        it.startMs >= maxOf(exitFloor, routineFloor, landingFloor) && it.endMs <= context.outEnd
+                        !it.reservedSlot &&
+                            it.startMs >= maxOf(exitFloor, routineFloor, landingFloor) && it.endMs <= context.outEnd
                     }
                 }
             } else hooks

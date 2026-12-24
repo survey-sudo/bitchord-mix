@@ -220,6 +220,8 @@ class CraftFeatureExtractorTest {
         val loops = assertNotNull(extract(pcm, vocal)).loops
         val reserved = loops.lastOrNull()
         assertNotNull(reserved, "an isolated ad-lib slot is reserved: $loops")
+        assertTrue(reserved.reservedSlot, "reserved slot is flagged hook-only: $reserved")
+        assertTrue(loops.dropLast(1).none { it.reservedSlot }, "score-kept loops are never flagged: $loops")
         assertTrue(reserved.barBarsWholeGrid(), "bar-aligned reserved slot stays on grid: $reserved")
     }
 

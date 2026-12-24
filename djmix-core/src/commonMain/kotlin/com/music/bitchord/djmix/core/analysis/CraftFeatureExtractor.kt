@@ -950,7 +950,8 @@ object CraftFeatureExtractor {
             }
         for ((_, cand) in ranked) {
             val shifted = dipShifted(s, beatsMs, vocal50, cand) ?: continue
-            if (kept.none { shifted.startMs < it.endMs && it.startMs < shifted.endMs }) kept += shifted
+            if (kept.none { shifted.startMs < it.endMs && it.startMs < shifted.endMs })
+                kept += shifted.copy(reservedSlot = true)
             break
         }
         s.loops = kept
