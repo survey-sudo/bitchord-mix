@@ -116,7 +116,7 @@ class MixStatusDescriberTruthfulnessTest {
     @Test
     fun countdownAndMixNowKeepTheTier0Session() {
         val countdown = describeCommitted(
-            CommittedExecutionFacts(phase = CommittedPhase.READY, overlapMs = 16_000L, overlapBars = 8, secondsLeft = 14),
+            CommittedExecutionFacts(phase = CommittedPhase.READY, overlapMs = 16_000L, overlapBars = 8, secondsLeft = 14, audibleOverlapSec = 16.0, audibleOverlapBars = 8.0),
         )
         assertEquals("Mix in 0:14 · 8 bars", countdown.headline)
         assertTrue(mixNowPermitted(canMixNow = true, phase = MixInspectorPhase.PREPARED, nativeSessionReady = true))

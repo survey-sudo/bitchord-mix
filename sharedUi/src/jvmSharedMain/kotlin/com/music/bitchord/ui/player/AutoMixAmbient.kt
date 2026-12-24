@@ -49,6 +49,17 @@ internal class AutoMixAmbient(
     fun snapKey(targetReady: Boolean): Pair<Long, QueueEntryIdentity>? = settled.takeIf { cancelled || targetReady }
 }
 
+/**
+ * The backdrop's incoming share at the hand-over, or null to follow the reveal.
+ *
+ * With an artwork window, cover and backdrop dissolve together after the swap,
+ * so the backdrop follows that reveal. When too little of the overlap is left
+ * after the swap there is no window and the cover cuts at once; the backdrop
+ * then switches with it instead of staying on the old song until the mix ends.
+ */
+internal fun ambientHandoverEase(swapped: Boolean, currentIsIncoming: Boolean, hasWindow: Boolean): Float? =
+    if (swapped && currentIsIncoming && !hasWindow) 1f else null
+
 /** Keep the reset epoch after leaving a promoted track, so the next ordinary skip still tweens. */
 @Composable
 internal fun <T : Any> rememberAmbientSnapKey(requested: T?): T? {
@@ -160,6 +171,13 @@ internal fun rememberAutoMixAmbient(entry: QueueEntryIdentity?, resolvedUrl: Str
                 val observed = sample.value
                 val live = feed.value
                 when {
+                    live?.let {
+                        ambientHandoverEase(
+                            swapped = it.swapSeconds != null,
+                            currentIsIncoming = currentEntry.value == visual.incoming.identity,
+                            hasWindow = it.artworkWindow != null,
+                        )
+                    } == 1f -> 1f
                     live?.followsArtwork(visual.generation, visual.incoming.identity) == true -> 1f
                     live == null || live.generation != visual.generation -> 0f
                     live.phase == AutoMixVisualPhase.CANCELLED ->

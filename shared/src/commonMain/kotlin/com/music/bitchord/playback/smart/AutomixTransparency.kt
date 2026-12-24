@@ -56,6 +56,13 @@ data class AutomixReceiptUi(
     val generation: Long = 0L,
     val plannedOverlapMs: Long? = null,
     val actualHeardOverlapMs: Long? = null,
+    /**
+     * Seconds both songs are audible together (plan lane evidence, `scoreParts`).
+     * Null when absent — shown as not measured, never replaced by the planned window.
+     */
+    val audibleOverlapSec: Double? = null,
+    /** [audibleOverlapSec] in bars. Null alongside it when unmeasured. */
+    val audibleOverlapBars: Double? = null,
     val move: String = "",
     val archetype: String = "",
     val dspAssist: AutomixDspAssist = AutomixDspAssist.FILTER,
@@ -69,10 +76,24 @@ data class AutomixReceiptUi(
  * Total mapping from the engine's closed verdict to the one live pill. Null means the engine
  * does not have a closed verdict yet (preparing), so legacy/preparing copy remains untouched.
  */
+/** Both-audible length from the plan's simulated lane evidence; null when never measured. */
+fun TransitionPlanV1?.audibleOverlapSec(): Double? =
+    this?.scoreParts?.get("audibleOverlapSec")?.takeIf { it.isFinite() && it >= 0.0 }
+
+/** Both-audible length in bars from the plan's simulated lane evidence; null when absent. */
+fun TransitionPlanV1?.audibleOverlapBars(): Double? =
+    this?.scoreParts?.get("bothAudibleBars")?.takeIf { it.isFinite() && it >= 0.0 }
+
+/** A swap where both songs are audible together for under one bar is a quick swap, never seamless. */
+fun isQuickSwapAudible(audibleBars: Double?): Boolean = audibleBars != null && audibleBars < 1.0
+
 fun automixStatusPill(verdict: MixVerdict?): AutomixStatusPill? = when (verdict) {
     null -> null
-    is MixVerdict.Planned -> AutomixStatusPill(AutomixPillTier.PLANNED, "Seamless Mix")
-    is MixVerdict.Floor -> AutomixStatusPill(AutomixPillTier.FLOOR, "Smooth Floor")
+    is MixVerdict.Planned -> AutomixStatusPill(
+        AutomixPillTier.PLANNED,
+        if (isQuickSwapAudible(verdict.plan.audibleOverlapBars())) "Quick Swap" else "DJ Mix",
+    )
+    is MixVerdict.Floor -> AutomixStatusPill(AutomixPillTier.FLOOR, "Simple Crossfade")
     is MixVerdict.AbstainGapless -> AutomixStatusPill(
         AutomixPillTier.ABSTAIN_GAPLESS,
         "Clean Cut",
@@ -80,7 +101,7 @@ fun automixStatusPill(verdict: MixVerdict?): AutomixStatusPill? = when (verdict)
     )
     is MixVerdict.ThermalDeferred -> AutomixStatusPill(
         AutomixPillTier.THERMAL_DEFERRED,
-        "Cooling Down · Gapless",
+        "Cooling Down · Straight Through",
     )
 }
 

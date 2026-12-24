@@ -66,6 +66,12 @@ jobs:
               native/analyzer/vocal_spectrogram.cpp \
               -o /tmp/vocal_spectrogram_test
           /tmp/vocal_spectrogram_test
+          echo "--- resampler range against the frozen original ---"
+          g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native/analyzer \
+              native/analyzer/resampler_range_test.cpp \
+              native/analyzer/resampler.cpp \
+              -o /tmp/resampler_range_test
+          /tmp/resampler_range_test
           echo "--- section features test ---"
           g++ -std=c++17 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native/analyzer \
               native/analyzer/section_features_test.cpp \
@@ -151,6 +157,13 @@ jobs:
               native/loopmix/tape_idle_release_test.cpp \
               -o /tmp/tape_idle_release_test
           /tmp/tape_idle_release_test "$PWD"
+          echo "--- post-handover solo ring regression ---"
+          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
+              native/loopmix/loop_mix_renderer.cpp \
+              native/loopmix/continuous_engine.cpp \
+              native/loopmix/handover_solo_regression_test.cpp \
+              -o /tmp/handover_solo_regression_test
+          /tmp/handover_solo_regression_test
 
       # Batch 8B: 24-band ERB vocal unmasker unit checks + callback budget
       # (master plan: ERB callback delta <= 0.6 ms; host gate uses budget / 2.5).
@@ -240,6 +253,16 @@ jobs:
                native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
                native/loopmix/solo_ring_move_test.cpp -o /tmp/solo_ring_move_test_asan
            /tmp/solo_ring_move_test_asan
+           echo "--- continuous engine: post-handover solo prime top-up (ASan/UBSan) ---"
+           g++ $CXXFLAGS -pthread -I native -I native/third_party \
+               native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
+               native/loopmix/handover_solo_regression_test.cpp -o /tmp/handover_solo_regression_test_asan
+           /tmp/handover_solo_regression_test_asan
+           echo "--- idle tape page release (ASan/UBSan) ---"
+           g++ $CXXFLAGS -pthread -I native -I native/third_party \
+               native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
+               native/loopmix/tape_idle_release_test.cpp -o /tmp/tape_idle_release_test_asan
+           /tmp/tape_idle_release_test_asan "$PWD"
            echo "--- loopmix 48 kHz probe-vs-playback parity (ASan/UBSan) ---"
            g++ $CXXFLAGS -pthread -I native -I native/third_party \
                native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
@@ -344,6 +367,13 @@ jobs:
 
       - name: app unit tests
         run: ./gradlew :app:testProdDebugUnitTest --max-workers=2 --no-daemon --stacktrace
+
+      # The tape writer's bit-exact case needs the host analysis library, which the suite above
+      # deliberately lacks. It runs in its own JVM with the library required, so a missing
+      # library fails here instead of skipping silently.
+      - name: Tape writer bit-exact (host analysis library required)
+        if: always()
+        run: ./gradlew :app:testTapePcmWriter --max-workers=2 --no-daemon --stacktrace
 
       # Capture-QA policy tests (branch-only): the qa flavor exists for the
       # signed device capture on test/qa-batch11-gates-vc170; pin its pure bounds and

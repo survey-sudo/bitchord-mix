@@ -194,7 +194,9 @@ internal fun UpcomingTransitionChip(mixing: Boolean) {
         status?.state == "mixing" ||
         status?.state == "echo" ||
         inspector?.phase == MixInspectorPhase.RUNNING
-    val livePill = automixStatusPillLabel(status)
+    // A planned mix is described by its countdown/move below; the tier pill only
+    // takes the chip over for a floor, gapless or cooling-down verdict.
+    val livePill = automixStatusPillLabel(status).takeIf { automixPillWins(status) }
     val inactiveInspector = livePill == null && !isMixing && inspector != null && inspector?.phase in INACTIVE_CHIP_PHASES
     val activeView = mixView ?: mixPreview
     val liveMoveName = preferredAutomixMove(
@@ -207,9 +209,17 @@ internal fun UpcomingTransitionChip(mixing: Boolean) {
     // One name per mix: the one it carried when it started. Partway through, the player already
     // names B and the status moves on to the next pair, which left only the plan's catalogue
     // recipe name to fall back on ("Dub-Echo Bridge" became "Filter wash + echo" mid-mix).
-    val mixName = remember { arrayOfNulls<String>(1) }
-    if (!isMixing) mixName[0] = null else if (mixName[0] == null && liveMoveName != null) mixName[0] = liveMoveName
-    val moveName = if (isMixing) mixName[0] ?: liveMoveName else liveMoveName
+    // The held name is tied to its mix key, so a skip into the next mix cannot inherit it.
+    val mixName = remember { arrayOfNulls<String>(2) }
+    val liveMixKeyId = inspector?.key?.let { "${it.generation}:${it.outId}->${it.inId}" }
+    if (!isMixing) {
+        mixName[0] = null; mixName[1] = null
+    } else if (liveMoveName != null &&
+        (mixName[1] == null || (mixName[0] != null && liveMixKeyId != null && mixName[0] != liveMixKeyId))
+    ) {
+        mixName[0] = liveMixKeyId; mixName[1] = liveMoveName
+    }
+    val moveName = if (isMixing) mixName[1] ?: liveMoveName else liveMoveName
 
     val fallbackChip = rememberAutomixChipLabel(status, inspector)
     val label = when {
@@ -421,13 +431,28 @@ internal fun AutomixStatusLine(
     // or "locked" tag on the headline. The rung/reason line survives only in
     // the expanded diagnostics below (behind the tap).
     val chip = rememberAutomixChipLabel(status, inspector)
-    val livePill = automixStatusPillLabel(status)
-    val shownChip = livePill ?: chip
+    val liveChip = automixCardHeadline(status, chip)
+    // Held until the mix being heard ends: after the hand-over the live status
+    // already describes the next pair (its tempo numbers included), while the
+    // finished mix is still sounding. See [automixCaptionDisplay].
+    var heldCaption by remember { mutableStateOf<AutomixCaptionHeld?>(null) }
+    val liveDetail = automixCardDetail(status)
+    val (caption, nextHeld) = automixCaptionDisplay(
+        statusState = status?.state,
+        inspectorPhase = inspector?.phase,
+        liveMixKey = inspector?.key,
+        liveHeadline = liveChip ?: status?.headline ?: fallback,
+        liveDetail = liveDetail,
+        held = heldCaption,
+        liveCurrentId = inspector?.current?.mediaId,
+    )
+    if (heldCaption != nextHeld) heldCaption = nextHeld
+    val shownChip = caption.headline
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .semantics {
-                val visibleLabel = shownChip ?: status?.headline ?: fallback
+                val visibleLabel = shownChip ?: fallback
                 contentDescription = status?.let {
                     val progress = it.progress.takeIf { value -> value.isFinite() && value >= 0f }
                         ?.coerceIn(0f, 1f)?.let { value -> " Progress ${(value * 100f).roundToInt()}%." }.orEmpty()
@@ -447,7 +472,7 @@ internal fun AutomixStatusLine(
             AutomixMark(color = color, progress = status?.progress ?: -1f)
             Spacer(Modifier.width(6.dp))
             Text(
-                text = shownChip ?: status?.headline ?: fallback,
+                text = shownChip ?: fallback,
                 style = textStyle,
                 color = Color.White.copy(alpha = 0.72f),
                 maxLines = 1,
@@ -455,15 +480,13 @@ internal fun AutomixStatusLine(
                 textAlign = TextAlign.Center,
             )
         }
-        val currentStatus = status
-        if (expanded && currentStatus != null) {
+        if (expanded && caption.detail != null) {
             Spacer(Modifier.height(2.dp))
-            val why = automixReasonLine(currentStatus)
             Text(
-                text = (if (why.isNotEmpty()) "$why · " else "") + currentStatus.detail,
+                text = caption.detail,
                 style = textStyle,
                 color = Color.White.copy(alpha = 0.5f),
-                maxLines = 6,
+                maxLines = 4,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
             )

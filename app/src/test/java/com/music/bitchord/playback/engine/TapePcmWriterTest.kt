@@ -33,7 +33,12 @@ class TapePcmWriterTest {
     // Arena: put :djmix-analysis:buildHostAnalysis output on LD_LIBRARY_PATH.
     // Use the production sinc kernel, not a test interpolation or a 48 kHz bypass.
     @Test fun earlyStereoWindowsAreBitExactAcrossPhaseAndPacketBoundaries() {
-        assumeTrue("Requires the host analysis JNI library", MelSpectrogram.available)
+        // :app:testTapePcmWriter sets this: there a missing library must fail, not skip.
+        if (System.getProperty("bitchord.requireAnalysisLib") == "true") {
+            assertTrue("Requires the host analysis JNI library", MelSpectrogram.available)
+        } else {
+            assumeTrue("Requires the host analysis JNI library", MelSpectrogram.available)
+        }
         val random = Random(44100)
         // The largest packets fill a whole window.
         for ((hz, largest) in listOf(44100 to 4097, 96000 to 4097, 44100 to 200_000, 32000 to 70_000)) {

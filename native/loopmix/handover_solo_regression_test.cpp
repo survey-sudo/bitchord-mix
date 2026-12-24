@@ -2,14 +2,17 @@
 // Exercises repeated handovers, cancelled scripts, shared-owner lifetime,
 // post-handover seek, instrumentation counters, and bit-exact PCM continuity.
 #include "loopmix/continuous_engine.h"
+#include "loopmix/tape_file.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <pthread.h>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace bitchord::loopmix;
@@ -77,6 +80,72 @@ std::shared_ptr<PreparedScript> makeScript(const std::shared_ptr<TapeSource>& ou
   s->horizonEngineFrame += originEngineFrame;
   s->endEngineFrame += originEngineFrame;
   return s;
+}
+
+// Script with an explicit handoverInSourceFrame and unity-rate decks (source span == mix length),
+// for file-tape legs where inStart != 0. handoverIn must equal inStartFrame + mixFrames.
+std::shared_ptr<PreparedScript> makeScriptUnity(const std::shared_ptr<TapeSource>& out,
+                                                const std::shared_ptr<TapeSource>& in,
+                                                int64_t originEngineFrame, int64_t mixFrames,
+                                                int64_t outStartFrame, int64_t inStartFrame,
+                                                const std::string& id, int64_t generation,
+                                                std::string& err) {
+  auto r = std::make_unique<Renderer>(kRate);
+  Vc108RackSettings club;
+  club.unified = true;
+  club.beatSec = 0.5;
+  if (!r->setVc108Rack(club)) { err = "rack"; return {}; }
+  const double mixSec = double(mixFrames) / kRate;
+  const int64_t handoverInFrame = inStartFrame + mixFrames;
+  for (int d = 0; d < 2; ++d) {
+    auto& deck = r->deck(d);
+    const int64_t start = d ? inStartFrame : outStartFrame;
+    deck.bindTape((d ? in : out)->data() + start * 2, mixFrames);
+    deck.regionStart = double(start) / kRate;
+    deck.runOn = true;
+    deck.level = 1.0;
+    deck.stopAt = d ? 1e9 : mixSec;
+    deck.knotTimes = {0.0, mixSec};
+    deck.knotPositions = {0.0, mixSec};
+    deck.prepareKnotRateCurves();
+    for (int k = 0; k <= 8; ++k) {
+      const double u = k / 8.0;
+      deck.gain.times.push_back(u * mixSec);
+      deck.gain.values.push_back(float(d ? std::sin(u * M_PI / 2.0) : std::cos(u * M_PI / 2.0)));
+    }
+  }
+  if (!r->setExternalLimiter(true)) { err = "limiter"; return {}; }
+  r->prepare();
+  auto s = prepareContinuousScript(std::move(r), id, generation, 0, mixSec,
+                                   double(handoverInFrame) / kRate, out, in, err);
+  if (!s) return {};
+  s->outToken = 1;
+  s->inToken = 2;
+  s->anchorToActiveDeck = true;
+  s->originEngineFrame = originEngineFrame;
+  s->horizonEngineFrame += originEngineFrame;
+  s->endEngineFrame += originEngineFrame;
+  return s;
+}
+
+std::vector<float> tapePcm(double baseHz, int64_t frames) {
+  std::vector<float> pcm(static_cast<size_t>(frames) * 2);
+  for (int64_t i = 0; i < frames; ++i) {
+    const double t = double(i) / kRate;
+    pcm[2 * i] = float(0.28 * std::sin(2.0 * M_PI * baseHz * t));
+    pcm[2 * i + 1] = float(0.28 * std::cos(2.0 * M_PI * baseHz * 1.003 * t));
+  }
+  return pcm;
+}
+
+std::shared_ptr<TapeSource> openFileTape(const std::string& path) {
+  auto tape = std::make_shared<TapeSource>();
+  std::string err;
+  if (!tape->openMmap(path, kRate, err)) {
+    std::fprintf(stderr, "openFileTape %s: %s\n", path.c_str(), err.c_str());
+    return {};
+  }
+  return tape;
 }
 
 struct Stats {
@@ -547,19 +616,128 @@ void testStalePinPrevTapeCleanup() {
         (unsigned long long)hits, (unsigned long long)fb);
 }
 
-}  // namespace
+// 7) Prime limited at arm time by the incoming tape's decoded watermark: the
+//    script inTape covers exactly up to handoverIn when armScript primes the
+//    standby slot, so the synchronous prime fills ZERO blocks. The rest of the
+//    tape is decoded immediately afterwards, long before the handover. The
+//    standby producer is pinned-stalled on the pre-command deck tape for the
+//    whole script, so without topping the prime up from the worker the
+//    handover block itself must direct-read the frames after completion
+//    (made mid-block by the +240 origin offset, deterministically).
+void testDecodedLimitedPrimeTopUp() {
+  const int64_t inStart = 2 * kRate;
+  const int64_t mixFrames = 8 * kRate;
+  const int64_t handoverIn = inStart + mixFrames;
+  const int64_t totalB = 48 * kRate;
+  const std::string pathB =
+      "/tmp/bitchord-handover-solo-" + std::to_string(::getpid()) + "-b.pcm";
+  ::unlink(pathB.c_str());
+  TapeFileWriter writer;
+  std::string werr;
+  CHECK(writer.create(pathB, totalB, nullptr, kRate, werr), "writer create: %s", werr.c_str());
+  const std::vector<float> pcmB = tapePcm(330.0, totalB);
+  CHECK(writer.append(pcmB.data(), handoverIn), "writer append prefix");
+  // No finish(): the watermark stays at handoverIn while the writer lives.
 
-int main() {
+  auto tapeA_deck = makeTape("A", 220.0, 48);
+  auto tapeA_script = makeTape("A", 220.0, 48);
+  auto tapeB_deck = openFileTape(pathB);
+  auto tapeB_script = openFileTape(pathB);
+  CHECK(tapeB_deck && tapeB_script, "file tapes opened");
+  if (!tapeB_deck || !tapeB_script) { writer.close(false); return; }
+  CHECK(tapeB_script->decodedFrames() == handoverIn,
+        "script inTape decoded=%lld want %lld", (long long)tapeB_script->decodedFrames(),
+        (long long)handoverIn);
+
+  ContinuousEngine engine(kRate);
+  engine.setPreRenderEnabled(true);
+  engine.loadActiveDeck(tapeA_deck, 0, 1.0f, 1);
+  CHECK(engine.loadNextDeck(tapeB_deck, inStart, 1.0f, 2), "limited: loadNextDeck failed");
+  paceWorker(true);
+
+  std::vector<float> buf(static_cast<size_t>(kBlock) * 2);
+  auto renderFrames = [&](int64_t frames) {
+    for (int64_t done = 0; done < frames; done += kBlock) {
+      const int n = static_cast<int>(std::min<int64_t>(kBlock, frames - done));
+      engine.renderBlock(buf.data(), n, nullptr);
+      paceWorker(true);
+    }
+    engine.collectRetired();
+  };
+
+  renderFrames(kRate / 2);
+  const int64_t origin = engine.engineFrame() + kRate / 2 + 240;
+  const int64_t outStart = engine.currentSourceFrame() + kRate / 2 + 240;
+  std::string err;
+  auto s = makeScriptUnity(tapeA_script, tapeB_script, origin, mixFrames, outStart, inStart,
+                           "s_limited", 50, err);
+  CHECK(s != nullptr, "limited: script prepare failed: %s", err.c_str());
+  if (!s) { writer.close(false); return; }
+  CHECK(engine.armScript(s), "limited: armScript failed");
+  // The rest of the incoming tape decodes now, seconds before the handover.
+  CHECK(writer.append(pcmB.data() + handoverIn * 2, totalB - handoverIn), "writer append rest");
+  CHECK(writer.finish(totalB), "writer finish");
+  writer.close(true);
+
+  const Stats atArm = snap(engine);
+  renderFrames(kRate / 2 + 240 + mixFrames + kBlock);
+  const Stats atHandover = snap(engine);
+  int handovers = 0;
+  { EngineEvent ev; while (engine.popEvent(ev)) if (ev.type == EngineEvent::Type::HANDOVER) ++handovers; }
+  CHECK(handovers == 1, "limited: expected 1 handover, got %d", handovers);
+  renderFrames(kRate);
+  const Stats afterSolo = snap(engine);
+
+  const uint64_t fbToHandover = atHandover.soloFallbacks - atArm.soloFallbacks;
+  const uint64_t fbSolo = afterSolo.soloFallbacks - atHandover.soloFallbacks;
+  const uint64_t hitsSolo = afterSolo.soloHits - atHandover.soloHits;
+  std::printf("[decoded_limited_prime] fbToHandover=%llu fbSolo=%llu hitsSolo=%llu\n",
+              (unsigned long long)fbToHandover, (unsigned long long)fbSolo,
+              (unsigned long long)hitsSolo);
+  CHECK(fbToHandover == 0,
+        "limited: handover block direct-read %llu frames (prime was not topped up)",
+        (unsigned long long)fbToHandover);
+  CHECK(fbSolo == 0 && hitsSolo >= static_cast<uint64_t>(kRate),
+        "limited: post-handover solo missed ring (fb=%llu hits=%llu)",
+        (unsigned long long)fbSolo, (unsigned long long)hitsSolo);
+  ::unlink(pathB.c_str());
+}
+
+int g_exitCode = 1;
+
+void* runAllTests(void*) {
   testRepeatedHandovers();
   testCancelledScript();
   testSharedOwnerLifetime();
   testPostHandoverSeek();
   testArmRefusalCleanup();
   testStalePinPrevTapeCleanup();
+  testDecodedLimitedPrimeTopUp();
   if (failures) {
     std::fprintf(stderr, "HANDOVER_SOLO_REGRESSION_FAIL failures=%d\n", failures);
-    return 1;
+    g_exitCode = 1;
+    return nullptr;
   }
   std::printf("HANDOVER_SOLO_REGRESSION_PASS\n");
-  return 0;
+  g_exitCode = 0;
+  return nullptr;
+}
+
+}  // namespace
+
+int main() {
+  // Legs construct ContinuousEngine on the stack; under ASan its frame (solo
+  // rings included) can exceed the default 8 MiB main-thread stack. Run the
+  // legs on a thread with an explicitly large stack.
+  pthread_attr_t attr;
+  pthread_t thread;
+  if (pthread_attr_init(&attr) != 0 ||
+      pthread_attr_setstacksize(&attr, size_t(512) * 1024 * 1024) != 0 ||
+      pthread_create(&thread, &attr, &runAllTests, nullptr) != 0) {
+    runAllTests(nullptr);
+    return g_exitCode;
+  }
+  pthread_attr_destroy(&attr);
+  pthread_join(thread, nullptr);
+  return g_exitCode;
 }

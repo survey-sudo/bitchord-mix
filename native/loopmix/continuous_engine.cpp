@@ -735,7 +735,20 @@ bool ContinuousEngine::produceSoloBlock(int slot) {
       if (targetTape == prod.pinTape && targetFrame >= prod.pinFrame) {
         prod.pinned = false;  // render thread published the primed target
       } else if (targetTape == prod.pinPrevTape) {
-        return false;  // pre-command published target: stall until apply
+        // Pre-command published target: stall the retarget until apply, but top
+        // the primed epoch up toward the standby half-ring in the meantime. The
+        // synchronous prime at arm time fills only what the decoded watermark
+        // and ring space allow at that instant (possibly nothing); without this
+        // the handover starts with exactly that, however long the script runs
+        // and however much decoded since. Fill gate still enforces ring-full.
+        std::shared_ptr<TapeSource> pinTape;
+        for (const auto& item : soloRegistry_) {
+          if (item.first == prod.pinTape) { pinTape = item.second; break; }
+        }
+        if (!pinTape) return false;
+        const uint64_t epochBaseSeq = solo_[slot].epochBase.load(std::memory_order_acquire);
+        if (prod.seqNext - epochBaseSeq >= static_cast<uint64_t>(kSoloBlocks / 2)) return false;
+        return fillSoloBlockLocked(slot, *pinTape);
       } else {
         prod.pinned = false;  // superseded by an unrelated published tape
       }
