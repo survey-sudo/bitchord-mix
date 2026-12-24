@@ -2361,6 +2361,16 @@ class TrackAnalyzer(
     ): BeatVerificationResult? {
         val verifier = beatGridVerifier ?: return null
         if (shouldAbort() || !runCatching { verifier.isAvailable() }.getOrDefault(false)) return null
+        // On this analysis thread, directly before the checker opens its
+        // model (verify -> tracker.track): freed native pages from the stages
+        // already run must not stack under the Beat This footprint. Live
+        // allocations are untouched; the duration tells the phone run what
+        // the call itself costs.
+        runCatching {
+            val purgeBegan = elapsedNow()
+            val purgeIssued = NativeMemoryTrim.purgeNativeHeap()
+            Log.i(TAG, "analysis.beat_verify.purge ms=${elapsedNow() - purgeBegan} issued=$purgeIssued")
+        }
         val result = runCatching {
             if (verifier is BeatThisGridVerifier) {
                 verifier.verify(request, spectrogram, shouldAbort)
