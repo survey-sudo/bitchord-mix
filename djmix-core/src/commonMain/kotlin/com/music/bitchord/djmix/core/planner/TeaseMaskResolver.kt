@@ -13,6 +13,11 @@ object TeaseMaskResolver {
     /** Same scale as PerBeatFeatures' clash test (minor 2nd 1.0, tritone .50, major 2nd .45). */
     private const val ROUGHNESS_THRESHOLD = .30
     private const val GROOVE_CLASH_THRESHOLD = .38
+    // Spec Stage 3: G_AB = .7*(1-cos) + .3*min(1, |swingA-swingB|/.15). The .10 divisor this
+    // replaced was born undocumented in the first craft commit (6ea05f127) beside otherwise
+    // spec-exact constants; aligning to .15 stops moderate swing differences alone from
+    // pushing borderline groove pairs over the clash threshold.
+    private const val GROOVE_SWING_DIVISOR = .15
     private const val VOCAL_ACTIVE = .45f
     private const val VOCAL_CLASH_MAX_SEC = 1.2
     private const val VOCAL_CLEAN_MAX_SEC = .8
@@ -101,7 +106,7 @@ object TeaseMaskResolver {
         if (normA <= 1e-12 || normB <= 1e-12) return false
         val cosine = (dot / sqrt(normA * normB)).coerceIn(-1.0, 1.0)
         val swing = abs(a.swing.toDouble() - b.swing.toDouble())
-        val g = .7 * (1.0 - cosine) + .3 * minOf(1.0, swing / .10)
+        val g = .7 * (1.0 - cosine) + .3 * minOf(1.0, swing / GROOVE_SWING_DIVISOR)
         return g >= GROOVE_CLASH_THRESHOLD
     }
 

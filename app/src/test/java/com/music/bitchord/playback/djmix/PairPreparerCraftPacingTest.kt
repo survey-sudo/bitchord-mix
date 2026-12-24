@@ -42,6 +42,7 @@ class PairPreparerCraftPacingTest {
             analysisFor = { TrackAnalysis(trackId = it) },
             analysisUpdates = MutableSharedFlow(),
             canUseStems = { false },
+            planSelector = TransitionPlanSelector { null },
             capabilities = { 0 },
             decodeRegion = { _, _, _, _ -> null },
             separateStems = { _, _, _, _, _, _ -> null },

@@ -572,6 +572,31 @@ class CraftCurvesTest {
     }
 
     @Test
+    fun grooveSwingTermUsesTheSpecDivisor() {
+        // hats cosine ~0.827 (contribution .7*(1-cos) ~ .121) with a .12 swing difference:
+        // spec divisor .15 gives G ~ .361 (no clash); the old .10 divisor gave ~ .421 (clash).
+        fun craft(hats: List<Float>, swing: Float) = CraftFeaturesV1(
+            barStartMs = List(110) { it * 2_000L }, endMs = 220_000L, phraseOffset = 0, phraseOffset8 = 0,
+            phraseConfidence = .8f, subDb = List(110) { -12f }, lowMidDb = List(110) { -14f },
+            midDb = List(110) { -14f }, highDb = List(110) { -16f }, rmsDb = List(110) { -12f },
+            onsetRate = List(110) { 2f }, vocal = List(110) { 0f }, payoff = List(110) { 0f },
+            coreRmsDb = -12f, hats16 = hats, swing = swing,
+        )
+        fun analysis(craft: CraftFeaturesV1) = TrackAnalysisV3(
+            trackId = "t", durationMs = 220_000L, analysisLevel = AnalysisLevel.FULL, bpm = 120.0,
+            gridConfidence = .95f, beatsMs = (0 until 440).map { it * 500L },
+            downbeatsMs = (0 until 440 step 4).map { it * 500L }, craft = craft,
+        )
+        val p = plan(4, 4, 120.0, CraftBlend(CraftMove.MARRIED, 4, 4))
+        val hatsA = List(16) { if (it % 4 == 0) 1f else 0f }
+        val hatsB = List(16) { when { it % 4 == 0 -> 1f; it % 4 == 2 -> .68f; else -> 0f } }
+        assertTrue(!TeaseMaskResolver.resolve(analysis(craft(hatsA, .5f)), analysis(craft(hatsB, .62f)), p).grooveClash,
+            "swing difference .12 under the spec divisor must not clash at this hats cosine")
+        // A full straight-to-triplet swing difference saturates the term and still clashes.
+        assertTrue(TeaseMaskResolver.resolve(analysis(craft(hatsA, .5f)), analysis(craft(hatsB, .67f)), p).grooveClash)
+    }
+
+    @Test
     fun tradingTierNotchesOnlyTheInactiveDeckByThreeDb() {
         val timing = CraftTiming(strike = 16.0, release = 32.0, beat = .5, bar = 2.0)
         // A alone 2-6 s, B alone 20-24 s; everywhere else both or neither sing.
