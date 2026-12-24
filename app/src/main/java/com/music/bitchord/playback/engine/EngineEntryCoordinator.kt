@@ -141,12 +141,25 @@ internal class EngineMidSongSwitch(
             }
 
             // Let the output latency converge over a continuous-play stretch (the engine is
-            // silent at this stage; ExoPlayer keeps sounding). Head-minus-heard only reads as
-            // the true latency once the head has run past the post-flush backlog; until then
-            // the estimate is the HAL fallback. Proceeding on timeout is fine either way.
-            waitForSignal(primeTimeoutMs, next, exo) {
-                next.outputStretchFrames >= OutputBuffering.LATENCY_STRETCH_FRAMES ||
-                    prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)
+            // silent at this stage; ExoPlayer keeps sounding). Head-minus-heard opens up to
+            // the true latency as the head runs past the post-flush backlog, so wait until
+            // the estimate stops moving (or the stretch is long enough to cover Bluetooth).
+            // Proceeding on timeout is fine either way: the estimate is then the HAL fallback.
+            var lastEstMs = -1L
+            var stableSinceMs = System.currentTimeMillis()
+            val stretchDeadline = System.currentTimeMillis() + primeTimeoutMs * 2
+            while (System.currentTimeMillis() < stretchDeadline) {
+                if (prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)) break
+                val nowMs = System.currentTimeMillis()
+                val estNow = next.outputLatencyMs
+                if (estNow != lastEstMs) { lastEstMs = estNow; stableSinceMs = nowMs }
+                if (next.outputStretchFrames >= OutputBuffering.LATENCY_STRETCH_FRAMES) break
+                if (next.outputStretchFrames >= OutputBuffering.LATENCY_SAMPLE_FRAMES &&
+                    nowMs - stableSinceMs >= 100L) break
+                waitForSignal(25L, next, exo) {
+                    next.outputLatencyMs != lastEstMs || prewarmFailed || !next.isPlaying ||
+                        !valid(exo, item, startSeekEpoch)
+                }
             }
             // ExoPlayer reports the heard position (timestamp/latency compensated), so the
             // engine's raw head must aim this far ahead of it, or every takeover repeats the
@@ -437,8 +450,9 @@ internal class EngineEntryCoordinator(
     }
 
     fun cancelForTransition() {
+        // Keep the reference: the next start()/wake() joins this job before building anew
+        // (runPasses' finally nulls it only if it is still the current job).
         attemptJob?.cancel()
-        attemptJob = null
         wakeAgain = false
         lastNoteKey = null
     }

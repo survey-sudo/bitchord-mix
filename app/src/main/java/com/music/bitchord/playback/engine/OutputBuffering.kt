@@ -63,6 +63,9 @@ internal object OutputBuffering {
     /** Continuous-play frames after a flush before head-minus-heard reads as the true output latency. */
     const val LATENCY_STRETCH_FRAMES = 14_400L // 300 ms @ 48 kHz
 
+    /** Stretch from which the head-minus-heard delta is sampled as the latency estimate (it then follows the delta up to convergence). */
+    const val LATENCY_SAMPLE_FRAMES = 4_800L // 100 ms @ 48 kHz
+
     data class TrackProfile(val performanceMode: Int, val targetFrames: Int, val bufferBytes: Int)
 
     /**

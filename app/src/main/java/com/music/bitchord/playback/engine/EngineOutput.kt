@@ -444,9 +444,11 @@ internal class EngineOutput(
                 // pipeline latency (Media3 measures an equivalent latency reflectively).
                 (played - latencyFallbackFrames).coerceAtLeast(trackStartFrames)
             }
-            // Converged latency only reads true once the head has run well past any backlog
-            // since the flush; before that the delta is still opening up.
-            if (played - trackStartFrames >= OutputBuffering.LATENCY_STRETCH_FRAMES) {
+            // Converged latency only reads true once the head has run past the backlog since
+            // the flush; before that the delta is still opening up toward the true latency.
+            // Sample from 100 ms of stretch on: the estimate then follows the delta up to
+            // convergence (callers wait for it to stop moving).
+            if (played - trackStartFrames >= OutputBuffering.LATENCY_SAMPLE_FRAMES) {
                 latencyEstimateFrames = played - heardPlayed
             }
             // Together: a reader must not pair the next song's frame with a head still before the boundary.
