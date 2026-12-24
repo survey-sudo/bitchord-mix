@@ -854,8 +854,9 @@ object CraftFeatureExtractor {
             val attack = voiceAttackBoundary(vocal50, from, max(1L, (until - from) / 4))
             val isolation = isolationOf(vocal50, from, until, end, peak, attack = attack)
             // Slot rank: isolation times how exactly the phrase repeats a bar later, per bar of
-            // length — short complete phrases that loop cleanly beat long or loose ones.
-            if (isolation >= .35f && (peak >= .35f || (attack && peak >= .30f))) isolated += (isolation * repetition / len) to loop
+            // length, times sustained voice in the span — a sung phrase beats a near-instrumental
+            // vamp bar whose single blip peak saturates the peak factor but sings almost nothing.
+            if (isolation >= .35f && (peak >= .35f || (attack && peak >= .30f))) isolated += (isolation * repetition / len * clamp01(loop.vocal / .30f)) to loop
         }
         // Beat-offset candidates: whole bars starting on a pickup beat inside a bar. An adlib
         // phrase often begins on the last beat of a bar (its attack landing just before the
@@ -910,8 +911,9 @@ object CraftFeatureExtractor {
                 val salience = clamp01(matches / 4f) * loud
                 val score = .35f * repetition + .25f * seam + .20f * closure + .20f * salience
                 if (score < .65f) continue
-                isolated += (iso * beatRep / (lenBeats / 4)) to HookLoop(b, lenBeats / 4, from, until, r2(score), r2(closure), r2(salience),
-                    r2(mean(s.vocal, b, b + spanBars)), offset)
+                val spanVocal = r2(mean(s.vocal, b, b + spanBars))
+                isolated += (iso * beatRep / (lenBeats / 4) * clamp01(spanVocal / .30f)) to HookLoop(b, lenBeats / 4, from, until, r2(score), r2(closure), r2(salience),
+                    spanVocal, offset)
             }
         }
         val kept = ArrayList<HookLoop>()
