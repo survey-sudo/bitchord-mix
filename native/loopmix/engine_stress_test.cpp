@@ -217,15 +217,9 @@ struct Listener {
       // off-callback prebuffering, so let the producer advance the old script meanwhile as EngineOutput does.
       pumping.store(true, std::memory_order_release);
       pump = std::thread([&] {
-        while (pumping.load(std::memory_order_acquire)) {
-          while (ring.ready.load(std::memory_order_acquire) - ring.played.load(std::memory_order_acquire) <
-                     OutputRing::kFrames && ring.produce()) {}
-          const int64_t head = ring.played.load(std::memory_order_acquire);
-          if (ring.ready.load(std::memory_order_acquire) - head < OutputRing::kBlock) continue;
-          last = ring.data(head + OutputRing::kBlock - 1)[0];
-          haveLast = true;
-          ring.advance(head + OutputRing::kBlock);
-        }
+        // The listener's normal play() updates what is sounding, settles checks and processes
+        // handover events. Keep doing that while control waits, not just release ring slots.
+        while (pumping.load(std::memory_order_acquire)) play(OutputRing::kBlock);
       });
     }
     const bool armed = ring.engine.armScript(std::move(script));
