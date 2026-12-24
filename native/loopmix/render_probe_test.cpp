@@ -60,6 +60,23 @@ void checks() {
   }
   check((top + 999) / 1000 == hist[3], "the slowest entry is the histogram's maximum");
   check(v[3] == getpriority(PRIO_PROCESS, 0), "granted nice");
+  // Gap vs duration, fed synthetic timestamps: late entry with fast execution, then on-time entry
+  // with slow execution. Each maximum must name the other quantity of its own block.
+  CallbackGapProbe gap;
+  int64_t g[CallbackGapProbe::kExport] = {};
+  gap.onBlock(0, 1'000'000);          // 1 ms execution, no previous block
+  gap.onBlock(20'000'000, 21'000'000);  // 19 ms late entry, 1 ms execution
+  gap.snapshot(g);
+  check(g[0] == 2 && g[1] == 19'000'000 && g[2] == 1'000'000, "late entry: gap maximum carries its fast duration");
+  check(g[3] == 1'000'000 && g[4] == 0, "late entry: duration maximum untouched");
+  gap.onBlock(21'000'000, 31'000'000);  // on time, 10 ms execution
+  gap.snapshot(g);
+  check(g[3] == 10'000'000 && g[4] == 0, "on-time slow block: duration maximum carries its zero gap");
+  check(g[1] == 19'000'000 && g[2] == 1'000'000 && g[0] == 3, "on-time slow block: gap maximum stands");
+  // The produce() loop above fed the ring's own probe once per successful block.
+  int64_t rg[CallbackGapProbe::kExport] = {};
+  ring.gapProbe.snapshot(rg);
+  check(rg[0] == 4000 && rg[3] > 0, "ring gap probe saw every produced block");
 }
 
 template <class F> double nsPer(F f, int n = 200000) {

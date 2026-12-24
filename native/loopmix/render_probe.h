@@ -155,4 +155,54 @@ struct RenderProbe {
   int snapshot(int64_t*) const { return 0; }
 #endif
 };
+
+/**
+ * Separates the two ways one produce() can look slow: it started late (gap since the previous
+ * block's exit) or it ran long (its own entry-to-exit duration, the histogram's interval). The
+ * histogram max alone cannot tell them apart. QA-only like RenderProbe: one writer (the render
+ * thread), relaxed atomics, no allocation or logging; compiled out unless BITCHORD_RENDER_PROBE.
+ */
+struct CallbackGapProbe {
+  static constexpr int kExport = 5;  // blocks, maxGapNs, durAtMaxGapNs, maxDurNs, gapAtMaxDurNs
+
+  /** Render thread only, once per successful produce(), with the same steady_clock epoch both ends. */
+  void onBlock(int64_t entryNs, int64_t exitNs) {
+#if BITCHORD_RENDER_PROBE
+    const uint64_t gap = prevExitNs_ != 0 && entryNs > prevExitNs_ ? uint64_t(entryNs - prevExitNs_) : 0;
+    const uint64_t dur = exitNs > entryNs ? uint64_t(exitNs - entryNs) : 0;
+    if (gap > maxGapNs_.load(std::memory_order_relaxed)) {
+      maxGapNs_.store(gap, std::memory_order_relaxed);
+      durAtMaxGapNs_.store(dur, std::memory_order_relaxed);
+    }
+    if (dur > maxDurNs_.load(std::memory_order_relaxed)) {
+      maxDurNs_.store(dur, std::memory_order_relaxed);
+      gapAtMaxDurNs_.store(gap, std::memory_order_relaxed);
+    }
+    prevExitNs_ = exitNs;
+    blocks_.fetch_add(1, std::memory_order_relaxed);
+#else
+    (void)entryNs;
+    (void)exitNs;
+#endif
+  }
+
+  /** Any thread. */
+  void snapshot(int64_t* out) const {
+#if BITCHORD_RENDER_PROBE
+    out[0] = blocks_.load(std::memory_order_relaxed);
+    out[1] = int64_t(maxGapNs_.load(std::memory_order_relaxed));
+    out[2] = int64_t(durAtMaxGapNs_.load(std::memory_order_relaxed));
+    out[3] = int64_t(maxDurNs_.load(std::memory_order_relaxed));
+    out[4] = int64_t(gapAtMaxDurNs_.load(std::memory_order_relaxed));
+#else
+    for (int i = 0; i < kExport; ++i) out[i] = 0;
+#endif
+  }
+
+ private:
+#if BITCHORD_RENDER_PROBE
+  int64_t prevExitNs_ = 0;  // render thread only
+  std::atomic<uint64_t> blocks_{0}, maxGapNs_{0}, durAtMaxGapNs_{0}, maxDurNs_{0}, gapAtMaxDurNs_{0};
+#endif
+};
 }  // namespace bitchord::loopmix

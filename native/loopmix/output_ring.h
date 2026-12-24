@@ -41,6 +41,7 @@ class OutputRing {
   std::atomic<uint64_t> callbackCount_{0};
   std::atomic<uint64_t> callbackMaxNs_{0};
   [[no_unique_address]] RenderProbe probe;  // empty outside qa builds
+  [[no_unique_address]] CallbackGapProbe gapProbe;  // empty outside qa builds
 
   void recordCallbackNs(uint64_t ns) {
     const uint64_t us = ns / 1000;
@@ -103,6 +104,12 @@ class OutputRing {
     const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - callbackStarted).count();
     if (elapsedNs > 0) recordCallbackNs(uint64_t(elapsedNs));
+#if BITCHORD_RENDER_PROBE
+    // Same two readings the histogram used, so entry gap and duration share one epoch; no extra clock read.
+    const int64_t entryNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(callbackStarted.time_since_epoch()).count();
+    gapProbe.onBlock(entryNs, entryNs + elapsedNs);
+#endif
     probe.end(engine, elapsedNs);
     return true;
   }
