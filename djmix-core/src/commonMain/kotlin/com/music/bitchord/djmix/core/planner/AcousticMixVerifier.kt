@@ -834,7 +834,11 @@ object AcousticMixVerifier {
         val move = plan.choreography ?: return plan.copy(acousticVerification = report)
         if (report.source != AcousticProbeSource.NATIVE_PCM)
             return plan.copy(acousticVerification = report)
-        val trim = report.recommendedDeckBAutoTrimDb?.takeIf { abs(it - move.deckBAutoTrimDb) >= .25f } ?: move.deckBAutoTrimDb
+        // A stamped true double drop keeps the planner's drop-window level match: the
+        // whole-overlap recommendation would quiet B's drop against A's again.
+        val trueDD = plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
+        val trim = if (trueDD) move.deckBAutoTrimDb
+            else report.recommendedDeckBAutoTrimDb?.takeIf { abs(it - move.deckBAutoTrimDb) >= .25f } ?: move.deckBAutoTrimDb
         val gains = report.energyCorrection.ifEmpty { move.energyGain }
         val tuned = move.copy(deckBAutoTrimDb = trim, energyGain = gains,
             bassBreathFloor = report.recommendedBassBreathFloor ?: move.bassBreathFloor)
