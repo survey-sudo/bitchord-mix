@@ -12,6 +12,7 @@
 #error This standalone test requires assertions enabled
 #endif
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace bitchord::loopmix;
@@ -208,7 +210,30 @@ struct Listener {
     script->originEngineFrame = ring.engine.engineFrame() + (from - ring.engine.currentSourceFrame());
     script->horizonEngineFrame += script->originEngineFrame;
     script->endEngineFrame += script->originEngineFrame;
-    ring.engine.armScript(std::move(script));
+    std::atomic<bool> pumping{false};
+    std::thread pump;
+    if (callbackPrepared) {
+      // This harness otherwise interleaves control and producer on one thread. Strict arm waits for
+      // off-callback prebuffering, so let the producer advance the old script meanwhile as EngineOutput does.
+      pumping.store(true, std::memory_order_release);
+      pump = std::thread([&] {
+        while (pumping.load(std::memory_order_acquire)) {
+          while (ring.ready.load(std::memory_order_acquire) - ring.played.load(std::memory_order_acquire) <
+                     OutputRing::kFrames && ring.produce()) {}
+          const int64_t head = ring.played.load(std::memory_order_acquire);
+          if (ring.ready.load(std::memory_order_acquire) - head < OutputRing::kBlock) continue;
+          last = ring.data(head + OutputRing::kBlock - 1)[0];
+          haveLast = true;
+          ring.advance(head + OutputRing::kBlock);
+        }
+      });
+    }
+    const bool armed = ring.engine.armScript(std::move(script));
+    if (pump.joinable()) {
+      pumping.store(false, std::memory_order_release);
+      pump.join();
+    }
+    if (callbackPrepared && !armed) fail("callback-prepared arm refused");
     note("arm" + std::to_string(from) + "+" + std::to_string(len));
     // Mostly, be somewhere inside the mix (or just past it) when the next thing happens.
     if (pick(4)) play(int(from - ring.engine.currentSourceFrame()) + OutputRing::kFrames + pick(len * 3 / 2));
