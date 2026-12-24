@@ -34,7 +34,13 @@ data class HookLoop(
     /** Beat offset of the loop start inside [startBar] (0 = bar-aligned). Beat-offset loops are
      *  whole bars starting on a pickup beat; only hook-and-drop may use them. */
     val startBeatInBar: Int = 0,
-)
+    /** Original beat-aligned start when [startMs] was dip-shifted to a vocal dip (the deck
+     *  still exits on this beat; only the loop cut point moves). -1 = no shift. */
+    val beatStartMs: Long = -1,
+) {
+    /** The beat the deck exits on: [beatStartMs] when dip-shifted, else [startMs]. */
+    val exitBeatMs: Long get() = beatStartMs.takeIf { it > 0 } ?: startMs
+}
 
 /**
  * What a DJ would mark on a song, measured once per track. Arrays hold one entry per bar of [barStartMs];

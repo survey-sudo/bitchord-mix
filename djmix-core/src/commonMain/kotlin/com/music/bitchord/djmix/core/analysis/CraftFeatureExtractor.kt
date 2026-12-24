@@ -986,7 +986,8 @@ object CraftFeatureExtractor {
         var startBar = bar
         if (offset == 4) { startBar = bar + 1; offset = 0 }
         if (offset !in 0..3 || startBar !in 0 until s.bars) return null
-        return loop.copy(startBar = startBar, startMs = dipMs, endMs = newEnd, startBeatInBar = offset)
+        return loop.copy(startBar = startBar, startMs = dipMs, endMs = newEnd, startBeatInBar = offset,
+            beatStartMs = loop.exitBeatMs)
     }
 
     /** Phrase isolation of a loop span (shared shape with the planner's copy): decays at its end,

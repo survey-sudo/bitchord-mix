@@ -779,11 +779,11 @@ internal object ClubEnginePlanner {
                     // instead of silently discarding every earlier hook.
                     val share = if (out.durationMs > 300_000L) .50 else .55
                     val hard = hooks.filter {
-                        it.startMs >= exitFloor && it.endMs <= context.outEnd &&
+                        it.exitBeatMs >= exitFloor && it.endMs <= context.outEnd &&
                             it.startBar + tease >= share * (out.craft?.bars ?: 0)
                     }
-                    hard.filter { it.startMs >= landingFloor }.ifEmpty { hard }
-                        .let { preferred -> preferred.filter { it.startMs >= routineFloor }.ifEmpty { preferred } }
+                    hard.filter { it.exitBeatMs >= landingFloor }.ifEmpty { hard }
+                        .let { preferred -> preferred.filter { it.exitBeatMs >= routineFloor }.ifEmpty { preferred } }
                 } else {
                     // PHRASE_LOOP_CARRY keeps the hard exit/routine/landing take-off floor:
                     // it carries A's phrase under B's tease and never had a selection bug.
@@ -867,7 +867,10 @@ internal object ClubEnginePlanner {
                         if (isHook) ht?.hit("pair-ratio")
                         continue
                     }
-                    val exit = hook?.startMs ?: (pulseA.beatAtMs.roundToLong() - timing.outLeadMs)
+                    // Exit stays on the loop's beat; a dip-shifted cut point moves only the
+                    // loop bounds (choreography below), so the first pass plays naturally
+                    // from the beat and every repeat lands back on the grid.
+                    val exit = hook?.exitBeatMs ?: (pulseA.beatAtMs.roundToLong() - timing.outLeadMs)
                     val cue = pulseB.beatAtMs.roundToLong() - timing.inLeadMs
                     // Under a loud A, B does not start from a mellow intro: it is teased from its groove, as in a blend.
                     // A hook build is the exception by design: B's quiet build bars are the runway the
@@ -928,13 +931,7 @@ internal object ClubEnginePlanner {
                     // when relaxed: the same slice beats repeat every cycle.
                     val signedLags = AcousticMixVerifier.gridKickLags(request, frozen)
                     val lagRefused = if (!relaxed || looping) {
-                        // A constant signed offset on every repeat is a phase choice, not drift:
-                        // hook loops cut at a vocal dip sit a fixed fraction of a beat off the
-                        // grid by design (the wanted phrase starts there). Exempt when every lag
-                        // agrees within the limit and the offset stays under 100 ms.
-                        val constantOffset = looping && signedLags.isNotEmpty() &&
-                            (signedLags.max() - signedLags.min()) <= limit && abs(signedLags.average()) <= 100.0
-                        !constantOffset && signedLags.maxOfOrNull { abs(it) }?.let { it > limit } == true
+                        signedLags.maxOfOrNull { abs(it) }?.let { it > limit } == true
                     } else {
                         val absLags = signedLags.map { abs(it) }.sorted()
                         val lagP80 = absLags.getOrNull(((absLags.size - 1) * .8).toInt())
