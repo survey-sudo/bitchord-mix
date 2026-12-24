@@ -928,7 +928,13 @@ internal object ClubEnginePlanner {
                     // when relaxed: the same slice beats repeat every cycle.
                     val signedLags = AcousticMixVerifier.gridKickLags(request, frozen)
                     val lagRefused = if (!relaxed || looping) {
-                        signedLags.maxOfOrNull { abs(it) }?.let { it > limit } == true
+                        // A constant signed offset on every repeat is a phase choice, not drift:
+                        // hook loops cut at a vocal dip sit a fixed fraction of a beat off the
+                        // grid by design (the wanted phrase starts there). Exempt when every lag
+                        // agrees within the limit and the offset stays under 100 ms.
+                        val constantOffset = looping && signedLags.isNotEmpty() &&
+                            (signedLags.max() - signedLags.min()) <= limit && abs(signedLags.average()) <= 100.0
+                        !constantOffset && signedLags.maxOfOrNull { abs(it) }?.let { it > limit } == true
                     } else {
                         val absLags = signedLags.map { abs(it) }.sorted()
                         val lagP80 = absLags.getOrNull(((absLags.size - 1) * .8).toInt())
