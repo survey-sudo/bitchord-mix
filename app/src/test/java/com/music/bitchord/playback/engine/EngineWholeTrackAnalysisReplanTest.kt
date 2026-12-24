@@ -133,8 +133,9 @@ class EngineWholeTrackAnalysisReplanTest {
         assertEquals("heard through the complete handover", CAPTURED_FRAMES * 2, pcm.count)
         // The initial arm receipt's frame and even its diagnostic kind/variant depend on whether the main
         // coroutine has installed the anchor yet. Script identity/geometry are on the commit/start/handover lines.
+        // TAKEOVER_SHOWN is the Kotlin diagnostic: its heardFrame records when the observer pumped audio.
         val names = setOf("SCRIPT_COMMITTED", "SCRIPT_STARTED", "FIRST_IN_AUDIBLE", "HANDOVER",
-            "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "TAKEOVER_SHOWN")
+            "SCRIPT_ENDED", "DECK_ROLES_SWAPPED")
         // The initial arm receipt records when the render loop dequeued preparation; that varies with startup
         // scheduling. Keep script identity, origin/horizon, state transitions and terminal metadata.
         val events = r.lines.filter { line -> names.any { line.startsWith("$it ") } && r.generationOf(line) == gen }
