@@ -79,8 +79,17 @@ internal object CraftPlanner {
                     refusal == "forbidden_loop_low_hook_salience"
                 ) trace.hookDrop.noteLoop(loop)
             }
-            loop.bars in 1..2 && a.isPhraseStart(loop.startBar) && loop.startMs == a.barStartMs.getOrNull(loop.startBar) &&
-                loop.endMs == (a.barStartMs.getOrNull(end) ?: a.endMs) && loop.endMs > loop.startMs &&
+            // Beat-offset loops (pickup-beat starts) are hook-and-drop only: phrase alignment is
+            // replaced by beat alignment, verified against the track's measured beats. Loop-carry
+            // keeps the bar-aligned phrase rule untouched.
+            loop.bars in 1..2 &&
+                if (loop.startBeatInBar == 0) {
+                    a.isPhraseStart(loop.startBar) && loop.startMs == a.barStartMs.getOrNull(loop.startBar) &&
+                        loop.endMs == (a.barStartMs.getOrNull(end) ?: a.endMs)
+                } else {
+                    drop && out.beatsMs.any { abs(it - loop.startMs) <= 15L }
+                } &&
+                loop.endMs > loop.startMs &&
                 loop.vocalClosure >= ForbiddenFxGuard.LOOP_MIN_VOCAL_CLOSURE &&
                 refusal == null &&
                 loop.score >= (if (drop) .75f else .72f) &&
@@ -106,12 +115,14 @@ internal object CraftPlanner {
         }
         val end = meanMs(endMs - 150, endMs)
         val beatMs = (endMs - startMs) / 4
-        val pre = meanMs(startMs - beatMs, startMs)
-        var peak = 0f
+        val start150 = meanMs(startMs, startMs + 150)
+        var peak = 0f; var prePeak = 0f
         val lo = (startMs / 20).toInt().coerceIn(0, v.size); val hi = (endMs / 20).toInt().coerceIn(lo, v.size)
         for (i in lo until hi) if (v[i] > peak) peak = v[i]
+        val plo = ((startMs - beatMs) / 20).toInt().coerceIn(0, v.size)
+        for (i in plo until lo) if (v[i] > prePeak) prePeak = v[i]
         fun clamp01(x: Float) = x.coerceIn(0f, 1f)
-        return clamp01(1f - end / .35f) * clamp01(peak / .30f) * clamp01(1f - pre / .60f)
+        return clamp01(1f - end / .35f) * clamp01(peak / .30f) * clamp01(1f - start150 / maxOf(prePeak, .30f))
     }
 
     fun loopIsolation(track: TrackAnalysisV3, loop: HookLoop): Float =

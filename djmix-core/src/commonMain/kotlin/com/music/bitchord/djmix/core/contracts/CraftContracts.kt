@@ -31,6 +31,9 @@ data class HookLoop(
     val hookSalience: Float,
     /** Average voice presence inside the loop. */
     val vocal: Float,
+    /** Beat offset of the loop start inside [startBar] (0 = bar-aligned). Beat-offset loops are
+     *  whole bars starting on a pickup beat; only hook-and-drop may use them. */
+    val startBeatInBar: Int = 0,
 )
 
 /**

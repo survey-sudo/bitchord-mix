@@ -786,7 +786,7 @@ object CraftFeatureExtractor {
         val sims = s.sims!!
         val bars = s.bars
         val found = ArrayList<HookLoop>()
-        val isolated = ArrayList<Pair<Float, Int>>()
+        val isolated = ArrayList<Pair<Float, HookLoop>>()
         for (len in 1..2) for (start in s.bars / 2 until s.bars - len) {
             if ((start - s.phrase).mod(2) != 0) continue
             val from = s.start[start]
@@ -825,14 +825,59 @@ object CraftFeatureExtractor {
             val salience = clamp01(matches / 4f) * loud
             val score = .35f * repetition + .25f * seam + .20f * closure + .20f * salience
             if (score < .65f) continue
-            found += HookLoop(start, len, from, until, r2(score), r2(closure), r2(salience), r2(mean(s.vocal, start, start + len)))
+            val loop = HookLoop(start, len, from, until, r2(score), r2(closure), r2(salience), r2(mean(s.vocal, start, start + len)))
+            found += loop
             // Phrase isolation: a short complete phrase that decays to near-silence at its end and
-            // is not sung straight into from the beat before. Adlib hooks sit there; cuts out of
-            // continuous singing do not. Recorded beside the candidate for the reserved slot below.
-            val beatMs = (until - from) / (len * 4)
-            val preVocal = mean(vocal50, (from - beatMs) / 20, from / 20)
-            val isolation = clamp01(1f - end / .35f) * clamp01(peak / .30f) * clamp01(1f - preVocal / .60f)
-            if (isolation >= .35f) isolated += isolation to found.size - 1
+            // enters on its own decay (voice already falling from the beat before, or quiet entry),
+            // not sung straight through. Adlib hooks sit there; cuts out of continuous singing do
+            // not. Recorded beside the candidate for the reserved slot below.
+            val isolation = isolationOf(vocal50, from, until, end, peak)
+            if (isolation >= .35f) isolated += isolation to loop
+        }
+        // Beat-offset candidates: whole bars starting on a pickup beat inside a bar. An adlib
+        // phrase often begins on the last beat of a bar (its attack landing just before the
+        // downbeat, decay ringing into the next bar), which a bar-aligned scan cannot represent.
+        // Scored with the same weights over the enclosing bars; eligible only for the reserved
+        // isolated slot, never for the score-kept top set loop-carry selects from.
+        for (b in s.bars / 2 until s.bars - 1) {
+            val barBeat = beatsMs.indexOfFirst { it >= s.start[b] }
+            if (barBeat < 0) continue
+            for (offset in 1..3) for (lenBeats in intArrayOf(4, 8)) {
+                val bi = barBeat + offset
+                if (bi + lenBeats >= beatsMs.size) continue
+                val from = beatsMs[bi]; val until = beatsMs[bi + lenBeats]
+                if (!steadyBeats(beatsMs, from, until)) continue
+                val spanBars = (offset + lenBeats + 3) / 4
+                if (b + spanBars > s.bars) continue
+                if ((b until b + spanBars).any { s.rms[it] < s.core - 6f }) continue
+                val end = mean(vocal50, (until - LAST_MS) / 20, until / 20)
+                var peak = 0f
+                for (i in (from / 20).toInt().coerceIn(0, vocal50.size) until (until / 20).toInt().coerceIn(0, vocal50.size)) peak = max(peak, vocal50[i])
+                if (end > .60f && end > .75f * peak) continue
+                val closure = when {
+                    peak < .25f -> .90f
+                    end < .25f || end <= .55f * peak -> 1f
+                    else -> 1f - clamp01(end)
+                }
+                if (closure < .65f) continue
+                val iso = isolationOf(vocal50, from, until, end, peak)
+                if (iso < .35f) continue
+                val repetition = max(
+                    (0 until spanBars).map { i -> if (b + 1 + i < s.bars) sims[(b + i) * bars + b + 1 + i].coerceIn(0f, 1f) else 0f }.average().toFloat(),
+                    (0 until spanBars).map { i -> if (b - 1 + i >= 0) sims[(b + i) * bars + b - 1 + i].coerceIn(0f, 1f) else 0f }.average().toFloat(),
+                )
+                val seam = if (b + 1 < s.bars) s.alike(b, b + 1) else 0f
+                var matches = 0
+                for (j in 0 until s.bars) if (abs(j - b) >= 1 && sims[b * bars + j].coerceIn(0f, 1f) >= .85f) matches++
+                var level = 0f
+                for (bb in b until b + spanBars) level += s.rms[bb]
+                val loud = clamp01((level / spanBars - s.core + 6f) / 6f)
+                val salience = clamp01(matches / 4f) * loud
+                val score = .35f * repetition + .25f * seam + .20f * closure + .20f * salience
+                if (score < .65f) continue
+                isolated += iso to HookLoop(b, lenBeats / 4, from, until, r2(score), r2(closure), r2(salience),
+                    r2(mean(s.vocal, b, b + spanBars)), offset)
+            }
         }
         val kept = ArrayList<HookLoop>()
         // Generation order by descending score, ties to the earlier candidate: the
@@ -850,15 +895,27 @@ object CraftFeatureExtractor {
         }
         // Reserved slot: the most phrase-isolated candidate the score ranking capped out, appended
         // last so score-kept loops (and loop-carry selection over them) are unchanged. The planner
-        // prefers it only for hook-and-drop builds over continuous bars. Restricted to phrase
-        // starts, the only loop starts the planner's hook gate admits.
-        val bestIsolated = isolated.filter { (found[it.second].startBar - s.phrase).mod(4) == 0 }
+        // prefers it only for hook-and-drop builds over continuous bars. Bar-aligned candidates
+        // must start on a phrase (the planner's hook gate); beat-offset candidates are admitted
+        // on their beat alignment alone.
+        val bestIsolated = isolated
+            .filter { it.second.startBeatInBar > 0 || (it.second.startBar - s.phrase).mod(4) == 0 }
             .maxByOrNull { it.first }?.second
         if (bestIsolated != null) {
-            val l = found[bestIsolated]
-            if (kept.none { l.startBar < it.startBar + it.bars && it.startBar < l.startBar + l.bars }) kept += l
+            val l = bestIsolated
+            if (kept.none { l.startMs < it.endMs && it.startMs < l.endMs }) kept += l
         }
         s.loops = kept
+    }
+
+    /** Phrase isolation of a loop span (shared shape with the planner's copy): decays at its end,
+     *  contains a phrase peak, and enters on decay or quiet rather than sung straight through. */
+    private fun isolationOf(vocal50: FloatArray, from: Long, until: Long, end: Float, peak: Float): Float {
+        val beatMs = max(1L, (until - from) / 4)
+        val start150 = mean(vocal50, from / 20, (from + 150) / 20)
+        var prePeak = 0f
+        for (i in ((from - beatMs) / 20).toInt().coerceIn(0, vocal50.size) until (from / 20).toInt().coerceIn(0, vocal50.size)) prePeak = max(prePeak, vocal50[i])
+        return clamp01(1f - end / .35f) * clamp01(peak / .30f) * clamp01(1f - start150 / max(prePeak, .30f))
     }
 
     private fun mean(a: FloatArray, from: Int, until: Int): Float {
