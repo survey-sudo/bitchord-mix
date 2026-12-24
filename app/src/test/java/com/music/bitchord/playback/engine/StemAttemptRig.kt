@@ -138,7 +138,7 @@ internal class BuiltStem(val generation: Long, val pair: PreparedPair, val submi
  * [StemSchedule], [StemSeparator], stem cache and heavy-job permit. Faked: the separation model, the
  * planner/builder ([PairPreparer]), tape decoding and the speaker. Song position only moves in [tick].
  */
-internal class StemAttemptRig {
+internal class StemAttemptRig(private val callbackOptIn: Boolean = false) {
     private val app = RuntimeEnvironment.getApplication()
     val separator = FakeStemEngine()
     /** Holds the dry plan's preparation, so no target can be issued yet. */
@@ -247,7 +247,7 @@ internal class StemAttemptRig {
         every { controller.enginePreparer() } returns preparer
         player = EnginePlayer(app, analyzer, controller, DspChain(), null, loudness = { 1f }, enabled = { true },
             needsExoSource = { false }, fallback = { i, ms, id, failed -> error("left the engine at $i/$ms $id $failed") },
-            stopAfterTrack = { false })
+            stopAfterTrack = { false }, callbackPrepared = callbackOptIn)
         every { controller.engineRequest(any()) } answers {
             val a = player.currentMediaItem?.mediaId
             val b = player.nextMediaItemIndex.takeIf { it >= 0 }?.let { player.getMediaItemAt(it).mediaId }
@@ -483,12 +483,6 @@ internal class StemAttemptRig {
 
     /** A's deck position in ms, the clock the whole-track replan cutoff reads. */
     fun sourceMs(): Long = ((field(player, "output") as? EngineOutput)?.source ?: -1L) / 48
-
-    /** Host prototype only: opt the native producer in before its first script is armed. */
-    fun prepareCallback(enabled: Boolean) {
-        val out = field(player, "output") as? EngineOutput ?: error("output not constructed")
-        NativeEngine.setCallbackPrepared(out.handle, enabled)
-    }
 
     /** Measured native contract counters after draining playback; do not call from a render callback. */
     fun callbackContract(): LongArray {

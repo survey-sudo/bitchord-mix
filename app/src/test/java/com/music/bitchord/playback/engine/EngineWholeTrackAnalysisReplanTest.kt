@@ -64,8 +64,7 @@ class EngineWholeTrackAnalysisReplanTest {
         .map { it.substringAfter(" frame=").substringBefore(' ').toLong().also { assertNotEquals("$name has no frame", -1L, it) } }
 
     private fun run(arrival: Arrival, callbackPrepared: Boolean = false): Result {
-        val r = StemAttemptRig().also { rig = it }
-        r.prepareCallback(callbackPrepared)
+        val r = StemAttemptRig(callbackOptIn = callbackPrepared).also { rig = it }
         r.withoutStemUpgrades()
         r.replanShiftFrames = 24_000L
         if (arrival == Arrival.FINISH_AFTER_COMMIT) r.replanGate.hold()

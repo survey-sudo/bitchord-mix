@@ -158,6 +158,8 @@ internal class EnginePlayer(
     private val stopAfterTrack: () -> Boolean = { false },
     /** Optional notification that the track finished before a fallback (for REPEAT_MODE_ONE end-of-track hooks). */
     private val onBoundaryFallback: ((Int, Long, String?, Boolean, Boolean) -> Unit)? = null,
+    /** Default-off host prototype opt-in; normal playback leaves the native path unchanged. */
+    private val callbackPrepared: Boolean = false,
 ) : SimpleBasePlayer(Looper.getMainLooper()) {
     private class Entry(val item: MediaItem, var frames: Long = 0)
     private val items = mutableListOf<Entry>()
@@ -884,6 +886,7 @@ internal class EnginePlayer(
                             scope.launch { log("ENGINE_ERROR", error.toString()); fallback(index, position(), null, true) }
                         },
                         context = context,
+                        callbackPrepared = callbackPrepared,
                     ).also { created ->
                         output = created
                         pendingQaCaptureFile?.let { created.startQaPreSinkCapture(it) }

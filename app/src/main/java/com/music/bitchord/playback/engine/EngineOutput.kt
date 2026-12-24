@@ -119,6 +119,8 @@ internal class EngineOutput(
     private val failed: (Throwable) -> Unit,
     /** Only used to open the optional ADPF performance hint session; null keeps hints off. */
     private val context: Context? = null,
+    /** Default-off host prototype: prebuffer script handoffs before native publication. */
+    callbackPrepared: Boolean = false,
 ) {
     /** Applied to the live AudioTrack at once and to every AudioTrack built after a route replacement. */
     @Volatile var preferred: AudioDeviceInfo? = preferredDevice
@@ -127,7 +129,10 @@ internal class EngineOutput(
             // A track the writer thread is releasing right now just declines.
             runCatching { track?.setPreferredDevice(value) }
         }
-    val handle = NativeEngine.create().also { check(it != 0L) }
+    val handle = NativeEngine.create().also {
+        check(it != 0L)
+        if (callbackPrepared) NativeEngine.setCallbackPrepared(it, true)
+    }
     private var limiterCeiling = -1f
     fun setLimiterCeiling(ceilingDbtp: Float) {
         if (limiterCeiling == ceilingDbtp) return
