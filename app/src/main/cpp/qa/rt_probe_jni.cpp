@@ -395,6 +395,13 @@ public:
     // Stream health is reported via streamStateAtEnd instead.
 };
 
+// The callback registered with Oboe must outlive every stream that holds
+// its address. It is stateless (all state is in the global ProbeState g),
+// so a single process-lifetime instance is safe to reuse across runs;
+// every path that replaces/closes the stream (probeStart re-entry,
+// doTeardown, the start-failure path) closes it before the next open.
+ProbeCallback g_probeCallback;
+
 void wakeWatchdog() {
     { std::lock_guard<std::mutex> lock(g.evtM); }
     g.evtCv.notify_all();
@@ -1049,8 +1056,7 @@ std::string probeStart(int leg, int64_t durationSec, const std::string &outputPa
     g.hasNormal = leg != 1;
     g.everStarted = true;
 
-    ProbeCallback callback;
-    if (g.hasAaudio && !openAAudio(callback)) {
+    if (g.hasAaudio && !openAAudio(g_probeCallback)) {
         const std::string json = errorJson("aaudio_open_failed", g.aDetail);
         g.finalJson = json;
         g.finalized = true;
