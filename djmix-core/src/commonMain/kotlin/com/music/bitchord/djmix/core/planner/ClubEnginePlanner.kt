@@ -1720,6 +1720,10 @@ internal object ClubEnginePlanner {
                 .firstOrNull()
         } else null
         val roll = move.technique == DjTechnique.LOOP_ROLL_DROP_SLAM
+        // First outgoing-safe loop-roll placement whose incoming side sings through the roll,
+        // kept only as a fallback (executed with B closed until the slam) if no placement
+        // is vocal-free on both sides. See the beatRollSafe block below.
+        var rollClosedFallback: TransitionPlanV1? = null
         val pairedArrival = move.technique == DjTechnique.DOUBLE_DROP
         val needsArrival = move.technique.signatureMove in arrivalMoves ||
             (move.nativeDrop && move.technique == DjTechnique.CALL_RESPONSE_BASS_DRUM_TRADE)
@@ -2228,6 +2232,7 @@ internal object ClubEnginePlanner {
             // Final render geometry can then prove that it plays the chosen
             // musical event, including native-rate/open-format arrivals.
             val eventPlan = MusicalEventAlignment.freeze(plan, out, incoming)
+            var closeIncoming = false
             val safePlan = if (roll || move.technique == DjTechnique.HARMONIC_RISER) {
                 val curves = ClubEngineCurves(eventPlan, localMove)
                 val startMs = eventPlan.outgoingRhythmAt(curves.rollStart * 1000.0)
@@ -2238,7 +2243,22 @@ internal object ClubEnginePlanner {
                     out.lyricSpans.none { it.startMs < endMs && it.endMs > startMs }
                 if (!safe && roll) continue
                 if (safe && duringBlend) return legacyPlacement()
-                if (safe) eventPlan.copy(recipeParams = eventPlan.recipeParams + ("beatRollSafe" to 1.0)) else eventPlan
+                // B's fader and filter both open into the strike, so a voice in B over the
+                // same window sounds underneath A's roll even when A itself is clean. Apply
+                // the outgoing thresholds to B's mapped window: prefer a placement that is
+                // vocal-free on both sides, and only fall back to keeping B closed until
+                // the slam (rollIncomingClosed, executed in ClubEngineCurves) when none exists.
+                // An empty mapped window means B is still held silent before its hold point.
+                val inStartMs = eventPlan.incomingAt(curves.rollStart * 1000.0)
+                val inEndMs = eventPlan.incomingAt(curves.gapStart * 1000.0)
+                val inVocal = if (roll) loopVocalEvidence(incoming, inStartMs, inEndMs) else null
+                val inSafe = !roll || inEndMs <= inStartMs ||
+                    (incoming.gridConfidence >= .65f && inVocal != null &&
+                        inVocal.mean < .22f && inVocal.peak < .45f &&
+                        incoming.lyricSpans.none { it.startMs < inEndMs && it.endMs > inStartMs })
+                closeIncoming = roll && safe && !inSafe
+                if (safe) eventPlan.copy(recipeParams = eventPlan.recipeParams + ("beatRollSafe" to 1.0) +
+                    if (closeIncoming) mapOf("rollIncomingClosed" to 1.0) else emptyMap()) else eventPlan
             } else eventPlan
             val placed = harmonicAndBass(request, safePlan, localMove, swap, planRelease)
                 ?.let { arrangeMuffle(it, context) }
@@ -2257,9 +2277,13 @@ internal object ClubEnginePlanner {
             // is not on a real B drop is not placed at this length; keep searching.
             if (payoffGated && ForbiddenFxGuard.payoffScore(incoming,
                     ForbiddenFxGuard.planLandingMs(request, placed)) < ForbiddenFxGuard.REAL_DROP_MIN_SCORE) continue
+            if (closeIncoming) {
+                if (rollClosedFallback == null) rollClosedFallback = placed
+                continue
+            }
             return placed
         }
-        return if (duringBlend) legacyPlacement() else null
+        return rollClosedFallback ?: if (duringBlend) legacyPlacement() else null
     }
 
     private fun harmonicAndBass(
