@@ -429,7 +429,10 @@ object PlaybackPlanConcretizer {
         val recipeForStraight = requestedRecipe
 
         val bars = requestedBars
-        if (bars !in 1..16 || v1.barDurationMs <= 0L ||
+        // A stamped true double drop carries 8 bars of pre-roll plus 12 bars of carry-out;
+        // every other straight plan keeps the established 16-bar ceiling.
+        val maxBars = if (v1.recipeParams["trueDoubleDrop"] == 1.0) 20 else 16
+        if (bars !in 1..maxBars || v1.barDurationMs <= 0L ||
             (vc108Timing == null && v1.overlapDurationMs != bars * v1.barDurationMs)
         ) return null
         // This is the scheduling mean. Opted-in blends project each beat and each
