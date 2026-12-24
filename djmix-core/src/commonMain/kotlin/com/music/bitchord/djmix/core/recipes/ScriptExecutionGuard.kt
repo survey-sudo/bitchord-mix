@@ -340,6 +340,21 @@ object ScriptExecutionGuard {
                     ramp.startRate !in MIN_RATE..MAX_RATE || ramp.endRate !in MIN_RATE..MAX_RATE
                 ) return choreography("vc108_tempo_ramp")
             }
+            // Scheduled riser-chop repeats (hook-and-drop shape only): segment ends must lie
+            // inside the declared loop, seams must ring inside decoded audio. Anything else
+            // keeps the steady whole-loop path; ordinary short loops are unaffected.
+            val schedEnds = config.loopScheduleEnds
+            val schedSeams = config.loopScheduleSeams
+            if (schedEnds.isNotEmpty() || schedSeams.isNotEmpty()) {
+                val loopLen = deck.loopEndFrame - deck.loopStartFrame
+                if (schedEnds.size != schedSeams.size || schedEnds.size > 64 ||
+                    schedEnds.any { it <= 0 || it > loopLen } ||
+                    schedSeams.any { it < 0 } || (schedSeams.isNotEmpty() && schedSeams[0] != 0L) ||
+                    schedSeams.indices.any { k ->
+                        k > 0 && deck.loopStartFrame + schedEnds[k - 1] + schedSeams[k] > deck.frameCount
+                    }
+                ) return choreography("vc108_loop_schedule")
+            }
         }
         return null
     }

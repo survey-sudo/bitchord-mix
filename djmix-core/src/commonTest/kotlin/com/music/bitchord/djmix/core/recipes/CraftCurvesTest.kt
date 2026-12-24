@@ -556,6 +556,48 @@ class CraftCurvesTest {
     }
 
     @Test
+    fun scheduledHookRepeatsCompileAndMalformedSchedulesAreRefused() {
+        val recipe = assertNotNull(RecipeRegistry.builtIn("S2"))
+        val fixture = CanonicalFixture(release = 16.0, outLoop = true)
+        val g = fixture.geometry
+        val loopStartSec = g.out.regionStartSec + g.out.loopStartFrame / fixture.sr.toDouble()
+        val loopEndSec = g.out.regionStartSec + g.out.loopEndFrame / fixture.sr.toDouble()
+        val base = fixture.plan(recipe, DjLevel.FESTIVAL)
+        val p = base.copy(mixEnergy = 50,
+            swapDownbeatMs = base.frozenExitMs + 16_000,
+            recipeParams = base.recipeParams + mapOf("clubEngine" to 1.0),
+            choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, bassSwap = true, beatMatched = true,
+                craft = CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0),
+                outgoingLoopStartSec = loopStartSec, outgoingLoopEndSec = loopEndSec,
+                outgoingLoopStartMixSec = 0.0, outgoingLoopReleaseMixSec = 16.0,
+                loopRepeatLensSec = listOf(2.0, 2.0, 1.0, .5)))
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(p, g, fixture.sr)
+        val compiled = RecipeInterpreter.compileFrozen(recipe, p, geometry,
+            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry),
+            useNoStemVariant = true)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$compiled").value
+        assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, p), "scheduled guard")
+        val rack = assertNotNull(script.vc108Rack)
+        assertEquals(listOf(96_000L, 96_000L, 48_000L, 24_000L), rack.outgoing.loopScheduleEnds)
+        assertEquals(listOf(0L, 18_000L, 18_000L, 18_000L), rack.outgoing.loopScheduleSeams)
+        // A schedule reaching outside the declared loop is refused, never silently played.
+        val bad = script.copy(vc108Rack = rack.copy(outgoing = rack.outgoing.copy(
+            loopScheduleEnds = listOf(999_999_999L), loopScheduleSeams = listOf(0L))))
+        assertTrue(ScriptExecutionGuard.validateFrozen(bad, p) is MixOutcome.Refused<*>, "oversized schedule refused")
+        // Ordinary short stutters stay refused: beat-offset loops are hook-and-drop only.
+        val features = CraftFeaturesV1(
+            barStartMs = List(110) { it * 2_000L }, endMs = 220_000L, phraseOffset = 0, phraseOffset8 = 0,
+            phraseConfidence = .8f, subDb = List(110) { -12f }, lowMidDb = List(110) { -14f },
+            midDb = List(110) { -14f }, highDb = List(110) { -16f }, rmsDb = List(110) { -12f },
+            onsetRate = List(110) { 0f }, vocal = List(110) { 0f }, payoff = List(110) { 0f },
+            coreRmsDb = -12f,
+        )
+        val stutter = com.music.bitchord.djmix.core.contracts.HookLoop(10, 1, 20_500, 22_000, .9f, 1f, .8f, .3f, startBeatInBar = 1)
+        assertEquals("forbidden_loop_mid_phrase",
+            ForbiddenFxGuard.loopRefusal(stutter, features, null, CraftMove.PHRASE_LOOP_CARRY))
+    }
+
+    @Test
     fun outgoingLowMidRetiresWithBassAcrossMasksWhileIncomingKeepsBody() {
         for (move in listOf(CraftMove.MARRIED, CraftMove.CROSSING_FILTERS)) for (mask in masks) {
             val p = plan(4, 4, 120.0, CraftBlend(move, 4, 4, mask))

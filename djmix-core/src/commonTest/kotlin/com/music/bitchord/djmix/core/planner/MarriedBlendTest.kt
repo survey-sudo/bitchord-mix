@@ -239,11 +239,45 @@ class MarriedBlendTest {
         assertEquals(6.0, clock.advance(DeckTarget.OUT, clock.releaseSeconds) / 4.8, .00001)
         assertEquals(drop.timeMs, plan.incomingAt((plan.swapDownbeatMs - plan.frozenExitMs).toDouble()))
         assertTrue(candidates.any { it.choreography?.craft?.move == CraftMove.MARRIED })
+        // Verified rising build: the hook plan carries the riser-chop schedule (2-bar loop,
+        // 0.6 s beats: first repeat four beats, repeats covering thirty-one of thirty-two).
+        val lens = assertNotNull(plan.choreography?.loopRepeatLensSec, "riser chop stamped: ${plan.choreography}")
+        assertEquals(18, lens.size)
+        assertEquals(2.4, lens.first(), 1e-9)
+        assertEquals(31 * .6, lens.sum(), 1e-9)
         assertTrue(CraftPlanner.hooks(out.copy(craft = bars.copy(loops = listOf(hook.copy(vocalClosure = 0f)))),
             CraftMove.HOOK_BUILD_DROP).isEmpty())
         assertTrue(!CraftPlanner.landing(incoming.copy(craft = bars.copy(payoffs = listOf(drop.copy(buildTension = 0f)))),
             CraftAnchors.Anchor(16, 38400, 1.0), CraftMove.HOOK_BUILD_DROP))
         assertTrue(!CraftPlanner.spaced(request.copy(recentRecipeIds = listOf("HOOK_BUILD_DROP"))))
+    }
+
+    @Test fun riserChopScheduleShortensOverTheBuildAndLeavesTheLastBeatOpen() {
+        assertEquals(
+            listOf(4.0, 4.0, 4.0, 4.0, 2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, .5, .5, .5, .5, .5, .5),
+            MarriedTiming.riserChopLensBeats(32))
+        assertEquals(31.0, MarriedTiming.riserChopLensBeats(32).sum())
+        assertEquals(listOf(4.0, 4.0, 2.0, 2.0, 1.0, 1.0, .5, .5), MarriedTiming.riserChopLensBeats(16))
+        assertTrue(MarriedTiming.riserChopLensBeats(4).isEmpty())
+        // Rhythm mapping: every repeat restarts at the loop attack; past the scheduled
+        // repeats the source continues naturally through the open final beat.
+        val plan = TransitionPlanV1(
+            planId = "chop", generation = 1, outTrackId = "a", inTrackId = "b",
+            djLevel = DjLevel.FESTIVAL, geometry = TransitionGeometry.STRAIGHT,
+            frozenExitMs = 10_000, frozenEntryMs = 0, swapDownbeatMs = 18_000,
+            overlapDurationMs = 8_000, barDurationMs = 2_000, recipeId = "S2", recipeName = "Hook",
+            choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, beatMatched = true,
+                outgoingLoopStartSec = 10.0, outgoingLoopEndSec = 12.0,
+                outgoingLoopStartMixSec = 0.0, outgoingLoopReleaseMixSec = 8.0,
+                loopRepeatLensSec = listOf(.5, .5, .25)),
+        )
+        assertEquals(10_000L, plan.outgoingRhythmAt(0.0))
+        assertEquals(10_250L, plan.outgoingRhythmAt(250.0))
+        assertEquals(10_000L, plan.outgoingRhythmAt(500.0), "second repeat restarts at the attack")
+        assertEquals(10_100L, plan.outgoingRhythmAt(600.0))
+        assertEquals(10_000L, plan.outgoingRhythmAt(1_000.0), "third repeat restarts at the attack")
+        assertEquals(10_200L, plan.outgoingRhythmAt(1_200.0))
+        assertEquals(10_200L, plan.outgoingRhythmAt(1_450.0), "open beat continues the source naturally")
     }
 
     @Test fun vocalMaskedPhraseLoopCarryIsGeneratedButCrossingFiltersIsNot() {
