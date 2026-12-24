@@ -1605,6 +1605,11 @@ class EngineEntryCoordinatorTest {
                     assertTrue(abs(rig.commitPosDiffMs) <= 35L)
                 } else {
                     assertFalse(rig.fakeExoState.tornDown)
+                    // A missed-loss cleanup pause resumes only on a real gain (service listener).
+                    if (rig.fakeExoState.focusLossPaused) {
+                        rig.fakeExoState.focusGain()
+                        rig.pumpTicks(3)
+                    }
                     assertTrue("Exo must still be playing when switch aborted", rig.fakeExoState.playing)
                 }
             }
@@ -2222,7 +2227,8 @@ class EngineEntryCoordinatorTest {
             if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) heardPastGrace = true
             playing = false
             playWhenReady = false
-            if (focusHeldByOther) focusLossPaused = true
+            // Switch cleanup pauses Exo after a missed loss; the service resumes it on gain.
+            focusLossPaused = true
             emit()
         }
 

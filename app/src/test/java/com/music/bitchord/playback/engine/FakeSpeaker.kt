@@ -27,6 +27,10 @@ internal object Speaker {
     private var moved = 0L
     /** Every frame the listener heard, left and right. */
     var heard: (Float, Float) -> Unit = { _, _ -> }
+    /** DAC delay line: consumed frames are delivered to [heard] only after [latencyFrames], so the PCM tap measures heard (not head) alignment. */
+    private val delayQueue = ArrayDeque<Float>()
+    private var delayPushed = 0L
+    private var delayDelivered = 0L
     /**
      * Device back-pressure for the deterministic replay: while true the speaker is "playing" but consumes
      * nothing, as an AudioTrack does when its output stalls. [advance] returns 0, the ring fills up and the
@@ -43,6 +47,7 @@ internal object Speaker {
     @Synchronized fun reset() {
         queued = 0; read = 0; played = 0; playing = false; stalled = false; heard = { _, _ -> }
         writeDelayMs = 0; latencyFrames = 0; timestampValid = true
+        delayQueue.clear(); delayPushed = 0; delayDelivered = 0
     }
 
     /** Heard frame position (what Media3's AudioTrackPositionTracker reports): raw head minus output latency. */
@@ -80,7 +85,10 @@ internal object Speaker {
     }
     @Synchronized fun play() { playing = true }
     @Synchronized fun pause() { playing = false }
-    @Synchronized fun flush() { queued = 0; read = 0; played = 0; writer = Thread.currentThread() }
+    @Synchronized fun flush() {
+        queued = 0; read = 0; played = 0; writer = Thread.currentThread()
+        delayQueue.clear(); delayPushed = 0; delayDelivered = 0
+    }
     @Synchronized fun head(): Int { seen = moved; return played.toInt() }
     @Synchronized fun isPlaying() = playing
     @Synchronized fun queued() = queued
@@ -93,8 +101,17 @@ internal object Speaker {
             if (!playing || stalled) return 0
             n = minOf(frames, queued)
             for (i in 0 until n) {
-                heard(ring[read * 2], ring[read * 2 + 1])
+                delayQueue.addLast(ring[read * 2])
+                delayQueue.addLast(ring[read * 2 + 1])
                 read = (read + 1) % CAPACITY
+            }
+            delayPushed += n
+            var deliverable = (delayPushed - latencyFrames - delayDelivered).toInt()
+                .coerceIn(0, delayQueue.size / 2)
+            while (deliverable > 0) {
+                heard(delayQueue.removeFirst(), delayQueue.removeFirst())
+                deliverable--
+                delayDelivered++
             }
             queued -= n
             played += n
