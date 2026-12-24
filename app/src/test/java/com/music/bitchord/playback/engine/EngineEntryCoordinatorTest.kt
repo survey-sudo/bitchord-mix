@@ -81,6 +81,7 @@ import org.robolectric.annotation.ConscryptMode
 @Config(sdk = [34], application = Application::class, manifest = Config.NONE, shadows = [FakeSpeakerTrack::class])
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class EngineEntryCoordinatorTest {
+    private companion object { const val FRAMES: Long = 2_880_000L }
     private val app = RuntimeEnvironment.getApplication()
     private lateinit var dir: File
     private val songs = HashMap<String, Tape>()
@@ -144,7 +145,7 @@ class EngineEntryCoordinatorTest {
         val rig = Rig()
         try {
             rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
-            @Volatile var sourceReady = false
+            var sourceReady = false
             rig.preflightHook = { if (sourceReady) null else "no_playable_source" }
             val c = rig.coordinator()
             c.start("ea", 0)
@@ -180,7 +181,7 @@ class EngineEntryCoordinatorTest {
             rig.pumpUntil("planned mix to sound at handoff", maxTicks = 1_600) {
                 rig.completions.any { it.second == "DONE" }
             }
-            assertDoneMixUsed(rig, armed)
+            assertDoneMixUsed(rig, requireNotNull(armed))
         } finally {
             rig.close()
         }
@@ -212,7 +213,7 @@ class EngineEntryCoordinatorTest {
             rig.pumpUntil("planned mix to sound at handoff", maxTicks = 1_600) {
                 rig.completions.any { it.second == "DONE" }
             }
-            assertDoneMixUsed(rig, armed)
+            assertDoneMixUsed(rig, requireNotNull(armed))
         } finally {
             rig.close()
         }
@@ -244,7 +245,7 @@ class EngineEntryCoordinatorTest {
             rig.pumpUntil("planned mix to sound at handoff", maxTicks = 1_600) {
                 rig.completions.any { it.second == "DONE" }
             }
-            assertDoneMixUsed(rig, armed)
+            assertDoneMixUsed(rig, requireNotNull(armed))
         } finally {
             rig.close()
         }
@@ -275,7 +276,7 @@ class EngineEntryCoordinatorTest {
             it.playing = false
             it.playWhenReady = false
         }
-        val statuses = mutableListOf<String>()
+        val statuses = mutableListOf<String?>()
         val flow = MutableSharedFlow<String>(extraBufferCapacity = 8)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         val c = EngineEntryCoordinator(
@@ -1058,7 +1059,7 @@ class EngineEntryCoordinatorTest {
             }
             val armed = engine.upcomingMix ?: error("no planned mix armed\n${rig.dump()}")
             rig.pumpUntil("handover mix ($manual)", maxTicks = 1_600) { rig.completions.any { it.second == "DONE" } }
-            assertDoneMixUsed(rig, armed)
+            assertDoneMixUsed(rig, requireNotNull(armed))
             return PairResult(entryPos, rig.fakeExoState.userSeekCalls, rig.fakeExoState.prevNextCalls,
                 armed.frozenExitMs, armed.overlapDurationMs, armed.recipeId, armed.generation)
         } finally {
@@ -1377,8 +1378,9 @@ class EngineEntryCoordinatorTest {
 
         fun pumpFineUntil(maxVirtualMs: Int, cond: () -> Boolean) {
             val looper = shadowOf(Looper.getMainLooper())
-            val start = looper.currentTime
-            while (!cond() && looper.currentTime - start < maxVirtualMs) {
+            var elapsed = 0L
+            while (!cond() && elapsed < maxVirtualMs) {
+                elapsed += 2
                 looper.idleFor(Duration.ofMillis(2))
                 Thread.sleep(0, 150_000)
                 looper.idle()
@@ -1427,7 +1429,7 @@ class EngineEntryCoordinatorTest {
             Thread.sleep(0, 100_000)
             looper.idle()
             subStepAudio(480, 10)
-            lastLooperMs = looper.currentTime
+            lastLooperMs += 20
         }
 
         fun dump(): String {
@@ -1519,11 +1521,12 @@ class EngineEntryCoordinatorTest {
 
         fun proxy(): ExoPlayer {
             proxyInstance?.let { return it }
+            val selfRef = arrayOfNulls<ExoPlayer>(1)
             val p = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, args ->
                 val a = args ?: emptyArray()
                 when (method.name) {
-                    "equals" -> p === a.getOrNull(0)
-                    "hashCode" -> System.identityHashCode(p)
+                    "equals" -> selfRef[0] === a.getOrNull(0)
+                    "hashCode" -> System.identityHashCode(selfRef[0])
                     "toString" -> "FakeExo($posMs, playing=$playing)"
                     "getCurrentMediaItem" -> items.getOrNull(index)
                     "getCurrentMediaItemIndex" -> if (items.isEmpty()) C.INDEX_UNSET else index
@@ -1598,6 +1601,7 @@ class EngineEntryCoordinatorTest {
                     }
                 }
             } as ExoPlayer
+            selfRef[0] = p
             proxyInstance = p
             return p
         }
