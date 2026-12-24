@@ -277,7 +277,7 @@ class MarriedBlendTest {
         assertEquals(10_100L, plan.outgoingRhythmAt(600.0))
         assertEquals(10_000L, plan.outgoingRhythmAt(1_000.0), "third repeat restarts at the attack")
         assertEquals(10_200L, plan.outgoingRhythmAt(1_200.0))
-        assertEquals(10_200L, plan.outgoingRhythmAt(1_450.0), "open beat continues the source naturally")
+        assertEquals(10_450L, plan.outgoingRhythmAt(1_450.0), "open beat continues from the last repeat's end")
     }
 
     @Test fun vocalMaskedPhraseLoopCarryIsGeneratedButCrossingFiltersIsNot() {

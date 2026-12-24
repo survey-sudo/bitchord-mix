@@ -19,6 +19,7 @@ import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.VocalForegroundSpan
 import com.music.bitchord.djmix.core.contracts.Vc109AutomationLane
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
+import com.music.bitchord.djmix.core.planner.MusicalEventAlignment
 import com.music.bitchord.djmix.core.planner.TeaseMaskResolver
 import kotlin.math.abs
 import kotlin.math.ln
@@ -579,20 +580,6 @@ class CraftCurvesTest {
                 outgoingLoopStartSec = loopStartSec, outgoingLoopEndSec = loopEndSec,
                 outgoingLoopStartMixSec = 0.0, outgoingLoopReleaseMixSec = 16.0,
                 loopRepeatLensSec = listOf(2.0, 2.0, 1.0, .5)))
-        val geometry = RecipeInterpreter.freezeVc108DeckRates(p, g, fixture.sr)
-        val compiled = RecipeInterpreter.compileFrozen(recipe, p, geometry,
-            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry),
-            useNoStemVariant = true)
-        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$compiled").value
-        assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, p), "scheduled guard")
-        val rack = assertNotNull(script.vc108Rack)
-        assertEquals(listOf(96_000L, 96_000L, 48_000L, 24_000L), rack.outgoing.loopScheduleEnds)
-        assertEquals(listOf(0L, 18_000L, 18_000L, 18_000L), rack.outgoing.loopScheduleSeams)
-        // A schedule reaching outside the declared loop is refused, never silently played.
-        val bad = script.copy(vc108Rack = rack.copy(outgoing = rack.outgoing.copy(
-            loopScheduleEnds = listOf(999_999_999L), loopScheduleSeams = listOf(0L))))
-        assertTrue(ScriptExecutionGuard.validateFrozen(bad, p) is MixOutcome.Refused, "oversized schedule refused")
-        // Ordinary short stutters stay refused: beat-offset loops are hook-and-drop only.
         val features = CraftFeaturesV1(
             barStartMs = List(110) { it * 2_000L }, endMs = 220_000L, phraseOffset = 0, phraseOffset8 = 0,
             phraseConfidence = .8f, subDb = List(110) { -12f }, lowMidDb = List(110) { -14f },
@@ -600,6 +587,29 @@ class CraftCurvesTest {
             onsetRate = List(110) { 0f }, vocal = List(110) { 0f }, payoff = List(110) { 0f },
             coreRmsDb = -12f,
         )
+        fun track(id: String) = TrackAnalysisV3(
+            trackId = id, durationMs = 220_000L, analysisLevel = AnalysisLevel.FULL, bpm = 120.0,
+            gridConfidence = .95f, beatsMs = (0 until 440).map { it * 500L },
+            downbeatsMs = (0 until 440 step 4).map { it * 500L }, craft = features,
+        )
+        // Freeze stamps the strike events (release == strike here): validation must then
+        // agree with the scheduled strike position through the frozen geometry.
+        val frozen = MusicalEventAlignment.freeze(p, track("out"), track("in"))
+        assertNotNull(frozen.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS], "strike event stamped")
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(frozen, g, fixture.sr)
+        val compiled = RecipeInterpreter.compileFrozen(recipe, frozen, geometry,
+            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry),
+            useNoStemVariant = true)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$compiled").value
+        assertIs<MixOutcome.Ok<TransitionScriptV1>>(ScriptExecutionGuard.validateFrozen(script, frozen), "scheduled guard")
+        val rack = assertNotNull(script.vc108Rack)
+        assertEquals(listOf(96_000L, 96_000L, 48_000L, 24_000L), rack.outgoing.loopScheduleEnds)
+        assertEquals(listOf(0L, 18_000L, 18_000L, 18_000L), rack.outgoing.loopScheduleSeams)
+        // A schedule reaching outside the declared loop is refused, never silently played.
+        val bad = script.copy(vc108Rack = rack.copy(outgoing = rack.outgoing.copy(
+            loopScheduleEnds = listOf(999_999_999L), loopScheduleSeams = listOf(0L))))
+        assertTrue(ScriptExecutionGuard.validateFrozen(bad, frozen) is MixOutcome.Refused, "oversized schedule refused")
+        // Ordinary short stutters stay refused: beat-offset loops are hook-and-drop only.
         val stutter = com.music.bitchord.djmix.core.contracts.HookLoop(10, 1, 20_500, 22_000, .9f, 1f, .8f, .3f, startBeatInBar = 1)
         assertEquals("forbidden_loop_mid_phrase",
             ForbiddenFxGuard.loopRefusal(stutter, features, null, CraftMove.PHRASE_LOOP_CARRY))

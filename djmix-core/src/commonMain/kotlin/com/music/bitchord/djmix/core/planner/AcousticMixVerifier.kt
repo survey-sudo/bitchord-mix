@@ -210,11 +210,15 @@ internal fun TransitionPlanV1.outgoingRhythmAt(ms: Double): Long {
 internal fun scheduledSourcePosition(startMs: Double, lensMs: List<Double>, sourceMs: Double): Double {
     var elapsed = sourceMs - startMs
     if (elapsed < 0.0) return sourceMs
+    var lastLenMs = 0.0
     for (lenMs in lensMs) {
         if (elapsed < lenMs) return startMs + elapsed
         elapsed -= lenMs
+        lastLenMs = lenMs
     }
-    return startMs + elapsed
+    // Past the last repeat the source continues from the end of that repeat (the open
+    // final beat), matching native Deck::sampleAt's last-segment walk.
+    return startMs + lastLenMs + elapsed
 }
 
 internal fun acousticRoughness(request: PlannerRequest, plan: TransitionPlanV1, ms: Double): Double? {

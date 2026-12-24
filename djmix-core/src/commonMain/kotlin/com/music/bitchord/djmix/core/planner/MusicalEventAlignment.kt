@@ -317,12 +317,14 @@ object MusicalEventAlignment {
             // Scheduled riser-chop repeats: walk segment lengths in frames; past the last
             // segment the source continues naturally through the open final beat.
             var elapsed = unwrapped - deck.loopStartFrame
+            var lastLenFrames = 0.0
             for (lenSec in scheduledLensSec) {
                 val lenFrames = lenSec * sampleRate
                 if (elapsed < lenFrames) break
                 elapsed -= lenFrames
+                lastLenFrames = lenFrames
             }
-            deck.loopStartFrame + elapsed
+            deck.loopStartFrame + lastLenFrames + elapsed
         } else when {
             release != null && unwrapped >= release -> deck.loopEndFrame + unwrapped - release
             else -> deck.loopStartFrame + (unwrapped - deck.loopStartFrame) % length

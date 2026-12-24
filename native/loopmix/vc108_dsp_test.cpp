@@ -1582,6 +1582,7 @@ void scheduledLoopRepeats(int rate) {
   assert(deck.sampleAt(rate + rate / 2 - 1) == rate / 2 - 1);
   assert(deck.sampleAt(rate + rate / 2) == 0);         // segment 2 restarts at the attack
   assert(deck.sampleAt(rate + rate / 2 + rate / 4) == rate / 4);  // open continuation
+  assert(deck.sampleAt(rate + rate / 2 + rate / 4 + rate / 2) == rate / 4 + rate / 2);  // continues past last repeat
   assert(deck.sampleAt(int64_t(deck.releaseAt)) == deck.loopEnd);
   const int seam = int(.242 * rate);
   float a = 0, b = 0;
@@ -1600,6 +1601,33 @@ void scheduledLoopRepeats(int rate) {
   const auto& steady = renderer.deck(1);
   assert(steady.schedEnds.empty());
   assert(steady.sampleAt(2 * rate) == 0);  // legacy steady wrap unchanged
+  // Non-unity stem mix at a scheduled seam ducks the tail lows (no doubled sub).
+  {
+    std::vector<float> drumsL(size_t(length)), drumsR(size_t(length));
+    for (int f = 0; f < length; ++f) drumsL[size_t(f)] = drumsR[size_t(f)] = deck.left[size_t(f)];
+    assert(renderer.setDeckStem(0, 1, drumsL.data(), drumsR.data(), length));
+    assert(renderer.setVc108Rack(config));
+    renderer.prepare();
+    const auto& sdeck = renderer.deck(0);
+    assert(!sdeck.schedEnds.empty());
+    const float gains[4] = {1.f, .5f, 1.f, 1.f};  // vocal, drums, backing, other(dry)
+    const int64_t seamMid = rate + rate / 20;     // segment 1, half-way through its seam ring
+    float sl = 0.f, sr = 0.f;
+    sdeck.readStems(seamMid, seam, 0.0, gains, sl, sr);
+    int64_t hi = -1, ta = -1;
+    float wi = 1.f, wt = 0.f;
+    assert(sdeck.tapsPlain(seamMid, seam, hi, ta, wi, wt));
+    assert(ta >= 0);
+    auto mixAt = [&](int64_t at) {
+      const auto st = sdeck.stemAt(1, at);
+      const float c = gains[1] - gains[3];
+      return std::pair<float, float>{sdeck.sample(at, 0) + c * st.left, sdeck.sample(at, 1) + c * st.right};
+    };
+    const auto hd = mixAt(hi), tl = mixAt(ta);
+    const float noDuck = hd.first * wi + tl.first * wt;
+    assert(std::abs(sl - noDuck) > .05f);  // prepared low band ducked the tail
+    std::printf("stem-mix seam duck: %.4f vs unducked %.4f\n", sl, noDuck);
+  }
   std::printf("scheduled riser-chop: restarts at attack, seam step %.4f vs hard %.4f\n", seamStep, hardStep);
 }
 

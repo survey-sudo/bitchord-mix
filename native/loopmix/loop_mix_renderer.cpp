@@ -3312,6 +3312,12 @@ void Deck::readStems(int64_t unwrapped, int seamSamples, double mixSec, const fl
   }
   float l1 = 0.f, r1 = 0.f;
   mixAt(tail, l1, r1);
+  // Scheduled riser-chop seams duck the tail's lows to single-owner in read(); the stem
+  // mix must do the same or the previous repeat's sub sums with the restarted head.
+  if (!schedEnds.empty() && clubMicroSeam && microSeamMs > 32.0) {
+    l1 -= seamLowAt(tail, 0, 0.f) * wIndex * gO;
+    r1 -= seamLowAt(tail, 1, 0.f) * wIndex * gO;
+  }
   leftOut = l0 * wIndex + l1 * wTail;
   rightOut = r0 * wIndex + r1 * wTail;
 }
