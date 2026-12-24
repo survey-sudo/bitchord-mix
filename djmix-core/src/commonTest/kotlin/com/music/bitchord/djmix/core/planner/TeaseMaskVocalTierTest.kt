@@ -37,12 +37,12 @@ class TeaseMaskVocalTierTest {
         )
     }
 
-    /** Vocal presence .5 inside [fromSec, toSec), silent elsewhere in a 220 s track. */
-    private fun vocal(fromSec: Double, toSec: Double): List<Float> {
+    /** Vocal presence [level] inside [fromSec, toSec), silent elsewhere in a 220 s track. */
+    private fun vocal(fromSec: Double, toSec: Double, level: Float = .5f): List<Float> {
         val frames = 11_000
         val start = (fromSec * 50).roundToLong().toInt()
         val end = (toSec * 50).roundToLong().toInt()
-        return List(frames) { if (it in start until end) .5f else 0f }
+        return List(frames) { if (it in start until end) level else 0f }
     }
 
     private fun track(vocal: List<Float>) = TrackAnalysisV3(
@@ -96,6 +96,14 @@ class TeaseMaskVocalTierTest {
         val m = mask(vocal(0.0, 8.0), vocal(7.0, 8.5))
         assertFalse(m.vocalClash)
         assertFalse(m.vocalTrading)
+    }
+
+    @Test
+    fun tradingUsesTheLaneSungThresholdNotVocalActive() {
+        // .48 is above VOCAL_ACTIVE (.45) for vocalClash but below the lane's .50 sung threshold.
+        val m = mask(vocal(0.0, 7.0, .48f), vocal(6.0, 13.0, .48f))
+        assertFalse(m.vocalClash)
+        assertFalse(m.vocalTrading, "trading must use the lane's .50 sung threshold")
     }
 
     @Test

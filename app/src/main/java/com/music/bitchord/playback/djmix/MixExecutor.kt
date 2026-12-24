@@ -333,6 +333,9 @@ class MixExecutor(
     private val _stateFlow = MutableStateFlow(state)
     val stateFlow: StateFlow<MixState> = _stateFlow.asStateFlow()
 
+    /** Invoked synchronously when an Armed/Running/HandingOver mix stops being the live pair (except normal HandoverComplete to Done), with its generation. */
+    internal var onArmedMixExited: ((Long) -> Unit)? = null
+
     private val _isTransitioning = MutableStateFlow(false)
     val isTransitioningFlow: StateFlow<Boolean> = _isTransitioning.asStateFlow()
 
@@ -551,6 +554,16 @@ class MixExecutor(
             // resume/tick path, and uiStateFor is the single source of truth.
             _uiState.value = MixMachine.uiStateFor(finalNext, config)
             _isTransitioning.value = finalNext is MixState.Running || finalNext is MixState.HandingOver
+            if (previous is MixState.Armed || previous is MixState.Running || previous is MixState.HandingOver) {
+                val samePair = finalNext.generation == previous.generation &&
+                    finalNext.plan?.planId == previous.plan?.planId
+                val stillLive = samePair &&
+                    (finalNext is MixState.Armed || finalNext is MixState.Running || finalNext is MixState.HandingOver)
+                // BailFallbackHandler calls markDone (recordCompletedPlan) before HandoverComplete.
+                val settledByDone = samePair && previous is MixState.HandingOver &&
+                    finalNext is MixState.Done && event is MixEvent.HandoverComplete
+                if (!stillLive && !settledByDone) onArmedMixExited?.invoke(previous.generation)
+            }
 
             checkCountdownHonesty(previous, event, effects)
 
