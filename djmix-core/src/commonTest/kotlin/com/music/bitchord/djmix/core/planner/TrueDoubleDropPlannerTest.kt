@@ -59,7 +59,7 @@ class TrueDoubleDropPlannerTest {
     }
 
     private fun request(
-        out: TrackAnalysisV3 = track("a", 120.0, payoffBar = 80),
+        out: TrackAnalysisV3 = track("a", 120.0, payoffBar = 90),
         incoming: TrackAnalysisV3 = track("b", 126.0, payoffBar = 20),
     ) = PlannerRequest(1, out, incoming, djLevel = DjLevel.FESTIVAL, positionMs = 20_000,
         preferNoStemVariant = true, mixEnergy = 85)
@@ -70,7 +70,7 @@ class TrueDoubleDropPlannerTest {
 
     @Test fun verifiedPairProducesTheSharedDropShape() {
         val request = request()
-        val outPayoff = 160_000L
+        val outPayoff = 180_000L
         val inPayoff = request.inTrack.downbeatsMs[20]
         val trace = PlanTrace()
         val candidates = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries, trace).candidates
