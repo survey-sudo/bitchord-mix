@@ -199,8 +199,12 @@ class MixRouteAndLastMixTest {
             rung = "Drop Swap",
             overlapBars = 8,
             actualDeckOverlapMs = 16_000L,
+            audibleOverlapSec = 16.0,
+            audibleOverlapBars = 8.0,
         )
-        assertEquals("Drop Swap, 8 bars", automixStatusLine(planned))
+        assertEquals("Drop Swap, both songs together for about 8 bars", automixStatusLine(planned))
+        // Without audible evidence no planned length is borrowed for the heard claim.
+        assertEquals("Drop Swap", automixStatusLine(planned.copy(audibleOverlapSec = null, audibleOverlapBars = null)))
     }
 
     private fun plan() = TransitionPlanV1(

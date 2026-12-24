@@ -10,7 +10,10 @@ import com.music.bitchord.djmix.core.machine.RendererTier
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.playback.engine.EnginePlayer
 import com.music.bitchord.playback.smart.AutomixReceiptUi
+import com.music.bitchord.playback.smart.mixEnergyLabel
 import com.music.bitchord.playback.smart.AutomixStatus
+import com.music.bitchord.playback.smart.audibleOverlapBars
+import com.music.bitchord.playback.smart.audibleOverlapSec
 import com.music.bitchord.playback.smart.CommittedExecutionFacts
 import com.music.bitchord.playback.smart.CommittedPhase
 import com.music.bitchord.playback.smart.LastMixFeed
@@ -18,7 +21,6 @@ import com.music.bitchord.playback.smart.automixDspAssistFor
 import com.music.bitchord.playback.smart.describeCommitted
 import com.music.bitchord.playback.smart.attachedStemKinds
 import com.music.bitchord.playback.smart.plannedStemKinds
-import com.music.bitchord.playback.smart.mixEnergyLabel
 import com.music.bitchord.playback.smart.DjEffect
 import com.music.bitchord.playback.smart.splitUserFacingCopy
 import com.music.bitchord.playback.MixDebug
@@ -162,6 +164,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         reason: String = "",
         overlapBars: Int = 0,
         actualDeckOverlapMs: Long = -1L,
+        audibleOverlapSec: Double? = null,
+        audibleOverlapBars: Double? = null,
         cleanHandover: Boolean = false,
         technicalDetail: String = "",
         honestMove: String = "",
@@ -182,6 +186,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
         reason = reason,
         overlapBars = overlapBars,
         actualDeckOverlapMs = actualDeckOverlapMs,
+        audibleOverlapSec = audibleOverlapSec,
+        audibleOverlapBars = audibleOverlapBars,
         cleanHandover = cleanHandover,
         technicalDetail = technicalDetail,
         honestMove = honestMove,
@@ -277,6 +283,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                     reason = "",
                     overlapBars = planBars,
                     actualDeckOverlapMs = described.facts.overlapMs,
+                    audibleOverlapSec = described.facts.audibleOverlapSec,
+                    audibleOverlapBars = described.facts.audibleOverlapBars,
                     cleanHandover = described.overlapCopy == "Clean Handover",
                     technicalDetail = described.technicalDiagnostics,
                     honestMove = described.honestMoveName,
@@ -316,6 +324,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                     reason = "",
                     overlapBars = planBars,
                     actualDeckOverlapMs = described.facts.overlapMs,
+                    audibleOverlapSec = described.facts.audibleOverlapSec,
+                    audibleOverlapBars = described.facts.audibleOverlapBars,
                     cleanHandover = described.overlapCopy == "Clean Handover",
                     technicalDetail = described.technicalDiagnostics,
                     honestMove = described.honestMoveName,
@@ -356,6 +366,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
                     reason = "",
                     overlapBars = planBars,
                     actualDeckOverlapMs = described.facts.overlapMs,
+                    audibleOverlapSec = described.facts.audibleOverlapSec,
+                    audibleOverlapBars = described.facts.audibleOverlapBars,
                     cleanHandover = described.overlapCopy == "Clean Handover",
                     technicalDetail = described.technicalDiagnostics,
                     honestMove = described.honestMoveName,
@@ -501,6 +513,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             rung = described.honestMoveName,
             overlapBars = bars,
             actualDeckOverlapMs = described.facts.overlapMs,
+            audibleOverlapSec = described.facts.audibleOverlapSec,
+            audibleOverlapBars = described.facts.audibleOverlapBars,
             cleanHandover = described.overlapCopy == "Clean Handover",
             technicalDetail = described.technicalDiagnostics,
             honestMove = described.honestMoveName,
@@ -640,6 +654,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             generation = plan?.generation ?: heardReceipt?.generation ?: last?.generation ?: 0L,
             plannedOverlapMs = planned,
             actualHeardOverlapMs = actualHeard,
+            audibleOverlapSec = plan.audibleOverlapSec(),
+            audibleOverlapBars = plan.audibleOverlapBars(),
             move = move.trim().ifBlank { plan?.recipeName.orEmpty().ifBlank { last?.moveHeard.orEmpty() } },
             archetype = archetype.trim(),
             dspAssist = assist,
@@ -703,6 +719,8 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             plannedStemKinds = plan.plannedStemKinds(),
             overlapMs = plan?.overlapDurationMs ?: -1L,
             overlapBars = overlapBars,
+            audibleOverlapSec = plan.audibleOverlapSec(),
+            audibleOverlapBars = plan.audibleOverlapBars(),
             placementCleanHandover = placementClean,
             recipeId = plan?.recipeId,
             recipeName = plan?.recipeName,
@@ -856,6 +874,8 @@ internal fun truthfulAutomixStatus(
     reason: String = "",
     overlapBars: Int = 0,
     actualDeckOverlapMs: Long = -1L,
+    audibleOverlapSec: Double? = null,
+    audibleOverlapBars: Double? = null,
     cleanHandover: Boolean = false,
     technicalDetail: String = "",
     honestMove: String = "",
@@ -885,6 +905,8 @@ internal fun truthfulAutomixStatus(
         reason = cleanReason,
         overlapBars = overlapBars,
         actualDeckOverlapMs = actualDeckOverlapMs,
+        audibleOverlapSec = audibleOverlapSec,
+        audibleOverlapBars = audibleOverlapBars,
         cleanHandover = cleanHandover,
         technicalDetail = technical,
         honestMove = cleanRung,

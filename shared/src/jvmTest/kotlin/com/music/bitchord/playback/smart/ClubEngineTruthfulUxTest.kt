@@ -54,6 +54,7 @@ class ClubEngineTruthfulUxTest {
 
     @Test fun musicalCountdownIsLiveAndClean() {
         val ready = facts(DjTechnique.DROP_SWAP).copy(secondsLeft = 18, barsRemaining = 8,
+            audibleOverlapSec = 16.0, audibleOverlapBars = 8.0,
             outgoingBpm = 124, incomingBpm = 126, rawDiagnostics = "renderMs=5 kickLagMs=2 lufsDelta=-1 cpuUs=3 tier=0 NATIVE_PCM")
         assertEquals("Mix in 0:18 · 8 bars · Drop Swap", describeCommitted(ready).headline)
         assertEquals("Approaching · 124→126 BPM", describeCommitted(ready.copy(phase = CommittedPhase.ARMED, secondsLeft = 8)).headline)

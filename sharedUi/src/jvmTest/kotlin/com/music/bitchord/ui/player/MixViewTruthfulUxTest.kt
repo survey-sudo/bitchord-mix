@@ -1,5 +1,6 @@
 package com.music.bitchord.ui.player
 
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.playback.smart.*
 import com.music.bitchord.playback.smart.choreo.DjLevel
 import kotlin.test.*
@@ -48,7 +49,60 @@ class MixViewTruthfulUxTest {
     @Test fun popupReasonKeepsTechnicalTokensOutOfMusicalCopy() {
         val reason = automixReasonLine(AutomixStatus("Mix in 0:18 · 8 bars · Drop Swap", "", "mix", .2f,
             honestMove = "Drop Swap · LR4 EQ", reason = "renderMs=20 kickLagMs=2 lufsDelta=0 cpuUs=300 tier=SAFE_TIER0 NATIVE_PCM",
-            actualDeckOverlapMs = 16_000, overlapBars = 8))
-        assertEquals("Drop Swap, 8 bars", reason)
+            actualDeckOverlapMs = 16_000, overlapBars = 8,
+            audibleOverlapSec = 16.0, audibleOverlapBars = 8.0))
+        assertEquals("Drop Swap, both songs together for about 8 bars", reason)
+    }
+
+    @Test fun captionHoldsThroughTheTailAfterTakeoverButNotAfterSkip() {
+        val heardKey = MixInspectorKey(7, "a", "b")
+        val held = AutomixCaptionHeld("Mixing · Muffle-In", "164 → 130 BPM", heardKey)
+        // Takeover shown: inspector already names the next pair, the incoming song
+        // is playing and its tail is still sounding — the heard caption stays.
+        val (shownTail, heldTail) = automixCaptionDisplay(
+            "ready", MixInspectorPhase.ARMED, MixInspectorKey(8, "b", "c"),
+            "Mix in 0:42", "130 → 100 BPM", held, liveCurrentId = "b",
+        )
+        assertEquals(held, shownTail); assertEquals(held, heldTail)
+        // Skip away from that song: the hold releases at once.
+        val (shownSkip, heldSkip) = automixCaptionDisplay(
+            "ready", MixInspectorPhase.ARMED, MixInspectorKey(9, "x", "y"),
+            "Mix in 0:42", "130 → 100 BPM", held, liveCurrentId = "x",
+        )
+        assertEquals("130 → 100 BPM", shownSkip.detail); assertNull(heldSkip)
+        // Seek back to the outgoing song: also releases (current is the out track).
+        val (shownBack, heldBack) = automixCaptionDisplay(
+            "ready", MixInspectorPhase.ARMED, heardKey,
+            "Mix in 0:18", "164 → 130 BPM", held, liveCurrentId = "a",
+        )
+        assertEquals("164 → 130 BPM", shownBack.detail); assertNull(heldBack)
+    }
+
+    @Test fun expandedDetailSaysTheMoveOnceAndCallsAQuickSwapQuick() {
+        val status = AutomixStatus(
+            headline = "Mixing · Muffle-In & Drop Open",
+            detail = "164 → 130 BPM · Muffle-In & Drop Open",
+            style = "mix", progress = 0.9f, state = "mixing",
+            honestMove = "Muffle-In & Drop Open", overlapBars = 4,
+            actualDeckOverlapMs = 6_314L, audibleOverlapSec = 0.6, audibleOverlapBars = 0.41,
+        )
+        val detail = automixCardDetail(status)
+        assertEquals(
+            "Muffle-In & Drop Open, both songs together for just 0.6 s — a quick swap · 164 → 130 BPM",
+            detail,
+        )
+        assertEquals(1, detail.split("Muffle-In & Drop Open").size - 1)
+        // No audible evidence: no planned length is borrowed, absence is said instead.
+        val unmeasured = automixCardDetail(status.copy(audibleOverlapSec = null, audibleOverlapBars = null))
+        assertTrue(unmeasured.contains("isn't measured here"))
+        assertFalse(unmeasured.contains("4 bars"))
+    }
+
+    @Test fun cardHeadlineUsesCountdownForPlannedMixesAndPillForOtherVerdicts() {
+        val planned = AutomixStatus("Mix in 0:18 · Drop Swap", "", "mix", .2f,
+            verdict = MixVerdict.ThermalDeferred())
+        assertEquals("Cooling Down · Straight Through", automixCardHeadline(planned, "Drop Swap in 0:18"))
+        val noVerdict = AutomixStatus("Mix in 0:18 · Drop Swap", "", "mix", .2f)
+        assertEquals("Drop Swap in 0:18", automixCardHeadline(noVerdict, "Drop Swap in 0:18"))
     }
 }

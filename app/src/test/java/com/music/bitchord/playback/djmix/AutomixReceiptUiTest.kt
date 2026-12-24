@@ -59,15 +59,21 @@ class AutomixReceiptUiTest {
     fun pillMapsAllFourEngineLadderStatesOneToOne() {
         val planned = plan()
         assertEquals(
-            "Seamless Mix",
+            "DJ Mix",
             automixStatusPill(MixVerdict.Planned(planned))!!.label,
         )
+        // A swap with both songs audible for under one bar is never called seamless.
+        val quick = planned.copy(scoreParts = mapOf("bothAudibleBars" to 0.41, "audibleOverlapSec" to 0.6))
         assertEquals(
-            "Smooth Floor",
+            "Quick Swap",
+            automixStatusPill(MixVerdict.Planned(quick))!!.label,
+        )
+        assertEquals(
+            "Simple Crossfade",
             automixStatusPill(MixVerdict.Floor(planned.copy(isFloor = true)))!!.label,
         )
         assertEquals(
-            "Smooth Floor",
+            "Simple Crossfade",
             automixStatusPill(MixVerdict.Floor(plan = null, detail = "fallback_crossfade"))!!.label,
         )
 
@@ -95,9 +101,9 @@ class AutomixReceiptUiTest {
         }
 
         val cooling = MixVerdict.ThermalDeferred()
-        assertEquals("Cooling Down · Gapless", automixStatusPill(cooling)!!.label)
+        assertEquals("Cooling Down · Straight Through", automixStatusPill(cooling)!!.label)
         assertEquals(
-            "Cooling Down · Gapless",
+            "Cooling Down · Straight Through",
             automixStatusPillLabel(AutomixStatus("", "", "wait", -1f, verdict = cooling)),
         )
         assertNull("preparing engine is not a pill state yet", automixStatusPill(null))
@@ -111,6 +117,8 @@ class AutomixReceiptUiTest {
             generation = 10L,
             plannedOverlapMs = 16_000L,
             actualHeardOverlapMs = 15_000L,
+            audibleOverlapSec = 11.9,
+            audibleOverlapBars = 8.0,
             move = "Bass Swap",
             archetype = "Bass Swap",
             dspAssist = AutomixDspAssist.SCNET_4_STEM,
@@ -119,12 +127,18 @@ class AutomixReceiptUiTest {
             outcome = "DONE",
         )
         val rows = automixReceiptRows(receipt, inspector = null).associate { it.label to it.value }
-        assertEquals("16.0 s", rows["Planned overlap"])
-        assertEquals("15.0 s", rows["Heard overlap"])
+        assertEquals("11.9 s · about 8 bars", rows["Both audible together"])
+        assertEquals("16.0 s", rows["Planned overlap window"])
         assertEquals("Bass Swap", rows["Move"])
-        assertEquals("Bass Swap", rows["Archetype"])
-        assertEquals("4-Stem SCNet", rows["DSP assist"])
-        assertEquals("CPU+XNNPACK", rows["Runtime"])
+        assertEquals("Song parts separated out", rows["How it was blended"])
+        assertFalse(rows.containsKey("Heard overlap"))
+        assertFalse(rows.containsKey("Archetype"))
+        assertFalse(rows.containsKey("Runtime"))
+        // A fallback receipt names the crossfade that was heard, not the planned move.
+        val fallbackRows = automixReceiptRows(
+            receipt.copy(safetyNet = true, outcome = "FALLBACK"), inspector = null,
+        ).associate { it.label to it.value }
+        assertEquals("Fallback crossfade", fallbackRows["Move"])
         assertEquals("—", formatReceiptOverlapMs(null))
         assertEquals("0.0 s", formatReceiptOverlapMs(0L))
 

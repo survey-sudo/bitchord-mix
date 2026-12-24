@@ -1,5 +1,6 @@
 package com.music.bitchord.ui.player
 
+import com.music.bitchord.djmix.core.contracts.MixVerdict
 import com.music.bitchord.playback.smart.AutomixStatus
 import com.music.bitchord.playback.smart.AutomixReceiptUi
 import com.music.bitchord.playback.smart.automixStatusPill
@@ -8,6 +9,7 @@ import com.music.bitchord.playback.smart.MixInspectorState
 import kotlin.math.abs
 import kotlin.math.round
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /** Show the frozen plan's delta, with locale-independent signed hundredths. */
 fun inspectorTasteBadge(tasteAdjustment: Double, learningEnabled: Boolean): String? {
@@ -96,6 +98,53 @@ fun automixChipLabel(
 fun automixStatusPillLabel(status: AutomixStatus?): String? =
     automixStatusPill(status?.verdict)?.label
 
+/**
+ * The tier pill names this moment only when the verdict is not a planned mix:
+ * a floor crossfade, a gapless pass or a thermal pause must be said plainly,
+ * while a planned mix is better described by its countdown or move name.
+ */
+internal fun automixPillWins(status: AutomixStatus?): Boolean = when (status?.verdict) {
+    is MixVerdict.Floor, is MixVerdict.AbstainGapless, is MixVerdict.ThermalDeferred -> true
+    else -> false
+}
+
+/** Card headline: countdown/move chip for a planned mix, tier pill for every other verdict. */
+internal fun automixCardHeadline(status: AutomixStatus?, chip: String?): String? =
+    if (automixPillWins(status)) automixStatusPillLabel(status) ?: chip else chip ?: automixStatusPillLabel(status)
+
+/**
+ * Expanded card detail: the reason line plus the status detail with the move name
+ * (and any repeated headline) removed, so nothing is said twice. When a length was
+ * planned but the audible length was never measured, that absence is said outright.
+ */
+internal fun automixCardDetail(status: AutomixStatus?): String {
+    if (status == null) return ""
+    val why = automixReasonLine(status)
+    var detail = status.detail.trim()
+    val headline = status.headline.trim()
+    if (headline.isNotEmpty() && detail.startsWith(headline)) {
+        detail = detail.removePrefix(headline).trim().trimStart('·', '-', '—').trim()
+    }
+    val moveNames = listOfNotNull(
+        automixMoveTitle(status.honestMove),
+        automixMoveTitle(status.rung),
+        automixMoveTitle(status.planType),
+        status.honestMove.takeIf { it.isNotBlank() },
+        status.rung.takeIf { it.isNotBlank() },
+    ).distinct()
+    for (move in moveNames) {
+        while (detail.endsWith(" · $move")) detail = detail.dropLast(move.length + 3).trimEnd()
+        if (detail == move) detail = ""
+    }
+    val parts = listOfNotNull(why.takeIf { it.isNotBlank() }, detail.takeIf { it.isNotBlank() })
+    val joined = parts.joinToString(" · ")
+    val audibleMissing = status.audibleOverlapSec == null && status.audibleOverlapBars == null &&
+        !status.cleanHandover && status.overlapBars > 0
+    return if (audibleMissing && joined.isNotBlank()) {
+        "$joined · how long both songs were audible isn't measured here"
+    } else joined
+}
+
 /** The caption shown while a mix runs: its headline and tempo line, tied to that mix's inspector key. */
 internal data class AutomixCaptionHeld(
     val headline: String?,
@@ -121,6 +170,7 @@ internal fun automixCaptionDisplay(
     liveHeadline: String?,
     liveDetail: String?,
     held: AutomixCaptionHeld?,
+    liveCurrentId: String? = null,
 ): Pair<AutomixCaptionHeld, AutomixCaptionHeld?> {
     val mixingNow = statusState == "mixing" || statusState == "echo"
     if (mixingNow) {
@@ -129,6 +179,15 @@ internal fun automixCaptionDisplay(
     }
     if (held != null && held.mixKey != null && held.mixKey == liveMixKey &&
         inspectorPhase == MixInspectorPhase.RUNNING
+    ) return held to held
+    // After the hand-over the inspector already describes the next pair, but the
+    // heard mix's tail is still sounding under the incoming song. Hold until that
+    // song stops being the playing track (skip/seek away), the next mix starts
+    // running, or this mix is captured again above. A seek back to the outgoing
+    // song has liveCurrentId == outId, so it releases instead of holding.
+    if (held != null && held.mixKey != null && liveCurrentId != null &&
+        held.mixKey.inId == liveCurrentId && liveMixKey != held.mixKey &&
+        inspectorPhase != MixInspectorPhase.RUNNING
     ) return held to held
     return AutomixCaptionHeld(liveHeadline, liveDetail) to null
 }
@@ -142,26 +201,54 @@ fun formatReceiptOverlapMs(ms: Long?): String {
     return "${tenths / 10}.${tenths % 10} s"
 }
 
-/** Read-only EngineMixReceipt sheet rows. Values come from the engine snapshot, not the UI. */
+/** Both-audible length in listener words; "—" when it was never measured. */
+internal fun formatAudibleOverlap(sec: Double?, bars: Double?): String {
+    if (sec == null && bars == null) return "—"
+    val secText = sec?.takeIf { it.isFinite() }?.let { formatReceiptOverlapMs((it * 1000.0).roundToLong()) }
+    return when {
+        bars != null && bars >= 1.0 -> {
+            val n = bars.roundToInt().coerceAtLeast(1)
+            val barsText = "about $n ${if (n == 1) "bar" else "bars"}"
+            if (secText != null) "$secText · $barsText" else barsText
+        }
+        else -> if (secText != null) "$secText · <1 bar" else "under 1 bar"
+    }
+}
+
+/** Plain words for how the blend was made; engine tier names stay out of the sheet. */
+internal fun receiptBlendWords(assist: com.music.bitchord.playback.smart.AutomixDspAssist?): String =
+    when (assist) {
+        com.music.bitchord.playback.smart.AutomixDspAssist.ERB_24_BAND -> "EQ shaping"
+        com.music.bitchord.playback.smart.AutomixDspAssist.VOCALS_2_STEM -> "Vocals separated out"
+        com.music.bitchord.playback.smart.AutomixDspAssist.SCNET_4_STEM -> "Song parts separated out"
+        com.music.bitchord.playback.smart.AutomixDspAssist.FILTER -> "Filter sweep"
+        com.music.bitchord.playback.smart.AutomixDspAssist.GAPLESS -> "No crossfade"
+        null -> "—"
+    }
+
+/**
+ * Read-only EngineMixReceipt sheet rows. Values come from the engine snapshot, not the UI.
+ * A fallback receipt names the crossfade that was heard, never the planned move.
+ */
 fun automixReceiptRows(
     receipt: AutomixReceiptUi?,
     inspector: MixInspectorState?,
 ): List<AutomixReceiptRow> {
-    val move = receipt?.move?.trim().orEmpty().ifBlank {
+    val fallback = receipt?.safetyNet == true || receipt?.outcome == "FALLBACK"
+    val plannedMove = receipt?.move?.trim().orEmpty().ifBlank {
         inspector?.honestMoveName?.trim().orEmpty().ifBlank {
             inspector?.recipeName?.trim().orEmpty().ifBlank { "—" }
         }
     }
-    val archetype = receipt?.archetype?.trim().orEmpty().ifBlank {
-        inspector?.archetypeFamily?.trim().orEmpty().ifBlank { "—" }
-    }
+    val move = if (fallback) "Fallback crossfade" else automixMoveTitle(plannedMove) ?: plannedMove
     return listOf(
-        AutomixReceiptRow("Planned overlap", formatReceiptOverlapMs(receipt?.plannedOverlapMs)),
-        AutomixReceiptRow("Heard overlap", formatReceiptOverlapMs(receipt?.actualHeardOverlapMs)),
+        AutomixReceiptRow(
+            "Both audible together",
+            formatAudibleOverlap(receipt?.audibleOverlapSec, receipt?.audibleOverlapBars),
+        ),
+        AutomixReceiptRow("Planned overlap window", formatReceiptOverlapMs(receipt?.plannedOverlapMs)),
         AutomixReceiptRow("Move", move),
-        AutomixReceiptRow("Archetype", archetype),
-        AutomixReceiptRow("DSP assist", receipt?.dspAssist?.label ?: "—"),
-        AutomixReceiptRow("Runtime", receipt?.executionProvider?.label ?: "—"),
+        AutomixReceiptRow("How it was blended", receiptBlendWords(receipt?.dspAssist)),
     )
 }
 
