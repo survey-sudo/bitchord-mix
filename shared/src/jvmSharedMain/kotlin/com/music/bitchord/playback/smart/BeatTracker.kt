@@ -193,6 +193,20 @@ class BeatTracker(
         onExecution: (Execution) -> Unit,
     ): Grid? = trackObserved(spectrogram, offsetSeconds, 0L, onExecution)
 
+    /** Diagnostic entry point: exposes domain-normalized 50 fps beat/downbeat logits before peak picking. */
+    fun trackWithEvidence(
+        pcm: FloatArray,
+        onEvidence: (beatLogits: FloatArray, downbeatLogits: FloatArray) -> Unit,
+        shouldAbort: () -> Boolean = { false },
+    ): Grid? {
+        if (shouldAbort() || Thread.currentThread().isInterrupted) return null
+        val started = System.currentTimeMillis()
+        val spectrogram = MelSpectrogram.compute(pcm) ?: return null
+        val melMs = System.currentTimeMillis() - started
+        if (shouldAbort()) return null
+        return trackObserved(spectrogram, 0.0, melMs, null, onEvidence = onEvidence, shouldAbort = shouldAbort)
+    }
+
     /** Records completed inference even when the audio has too few peaks for a grid. */
     fun trackWithInference(
         spectrogram: MelSpectrogram.Spectrogram,
@@ -207,6 +221,7 @@ class BeatTracker(
         onInference: ((Execution, List<Double>) -> Unit)? = null,
         shouldAbort: () -> Boolean = { false },
         intraOpThreads: Int? = null,
+        onEvidence: ((beatLogits: FloatArray, downbeatLogits: FloatArray) -> Unit)? = null,
     ): Grid? {
         synchronized(lock) {
         val previousThreads = callThreads
@@ -243,6 +258,7 @@ class BeatTracker(
 
         applyOutputDomain(beatLogits, active.outputDomain)
         applyOutputDomain(downbeatLogits, active.outputDomain)
+        onEvidence?.invoke(beatLogits, downbeatLogits)
 
         val fps = MelSpectrogram.frameRate
         val beatFrames = pickPeaks(beatLogits)
