@@ -355,6 +355,7 @@ jobs:
       # deliberately lacks. It runs in its own JVM with the library required, so a missing
       # library fails here instead of skipping silently.
       - name: Tape writer bit-exact (host analysis library required)
+        if: always()
         run: ./gradlew :app:testTapePcmWriter --max-workers=2 --no-daemon --stacktrace
 
       # Capture-QA policy tests (branch-only): the qa flavor exists for the
