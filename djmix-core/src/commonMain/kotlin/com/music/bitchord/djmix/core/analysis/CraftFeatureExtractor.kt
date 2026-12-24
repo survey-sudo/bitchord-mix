@@ -115,9 +115,57 @@ object CraftFeatureExtractor {
         vocal50: FloatArray,
         marks: List<Mark>,
         frames: BandFrames? = null,
+    ): CraftFeaturesV1? = extractCore(
+        pcm.size, pcm.size * 1000L / rate, rate, beatsMs, downbeatsMs, beatsPerBar,
+        perBeatChroma, vocal50, marks, frames, pcm,
+    )
+
+    /**
+     * Rebuilds craft from a stored row's perception output (band frames, chroma,
+     * vocal curve) with no PCM: the stored groove envelope stands in for the
+     * spectral pass, pcmSize is synthesized to satisfy the frames shape, and
+     * [durationMs] is the decode end (the same value fresh extraction derives
+     * from the PCM length). Returns null when any stored input is missing, so
+     * callers fall back to a full re-analysis instead of a degraded rebuild.
+     */
+    fun extractStored(
+        durationMs: Long,
+        rate: Int,
+        beatsMs: List<Long>,
+        downbeatsMs: List<Long>,
+        beatsPerBar: Int,
+        perBeatChroma: List<List<Float>>,
+        vocal50: FloatArray,
+        marks: List<Mark>,
+        frames: BandFrames,
     ): CraftFeaturesV1? {
-        if (beatsPerBar != 4 || rate < 8_000 || pcm.size < rate * 8) return null
-        val pcmEndMs = pcm.size * 1000L / rate
+        if (beatsPerBar != 4 || rate < 8_000 || durationMs < 8_000L) return null
+        if (beatsMs.isEmpty() || perBeatChroma.size != beatsMs.size) return null
+        if (frames.size != frameSizeForRate(rate)) return null
+        // With a stored groove envelope its block count sizes the synthesis;
+        // without one the frame count does (groove is then skipped; loops,
+        // the refresh graft target, do not depend on it).
+        val pcmSize = frames.grooveEnv?.let { it.size * grooveBlockSize(rate) }
+            ?: (frames.count * frames.size)
+        if (!frames.matches(pcmSize, rate)) return null
+        return extractCore(pcmSize, durationMs, rate, beatsMs, downbeatsMs, beatsPerBar,
+            perBeatChroma, vocal50, marks, frames, null)
+    }
+
+    private fun extractCore(
+        pcmSize: Int,
+        pcmEndMs: Long,
+        rate: Int,
+        beatsMs: List<Long>,
+        downbeatsMs: List<Long>,
+        beatsPerBar: Int,
+        perBeatChroma: List<List<Float>>,
+        vocal50: FloatArray,
+        marks: List<Mark>,
+        frames: BandFrames?,
+        pcm: FloatArray?,
+    ): CraftFeaturesV1? {
+        if (beatsPerBar != 4 || rate < 8_000 || pcmSize < rate * 8) return null
         // Primitive form of filter/distinct/sorted + gaps median + trailing filter below:
         // same values and order, without boxed lists and lambdas on the first calls.
         var nDowns = 0
@@ -150,14 +198,15 @@ object CraftFeatureExtractor {
         val endMs = min(pcmEndMs, starts[starts.size - 1] + medianBar)
         val s = Song(bars, starts, endMs)
 
-        val supplied = frames?.takeIf { it.matches(pcm.size, rate) }
-        val fr = supplied?.let { f -> Frames(f.size, f.count, f.ms, f.ssq, f.flux) } ?: analyseFrames(pcm, rate)
-        aggregate(s, fr, rate, vocal50, beatsMs, perBeatChroma, pcm)
+        val supplied = frames?.takeIf { it.matches(pcmSize, rate) }
+        val fr = supplied?.let { f -> Frames(f.size, f.count, f.ms, f.ssq, f.flux) }
+            ?: (pcm?.let { analyseFrames(it, rate) } ?: return null)
+        aggregate(s, fr, rate, vocal50, beatsMs, perBeatChroma, pcm ?: FloatArray(0))
         s.core = coreRms(s.rms)
         phrase(s, marks, medianBar)
         payoffs(s, marks, medianBar)
         loops(s, beatsMs, vocal50)
-        groove(s, pcm, rate, supplied?.grooveEnv)
+        groove(s, pcm, pcmSize, rate, supplied?.grooveEnv)
         s.percussive = supplied?.nativePercussiveShare ?: percussiveShare(fr)
         return s.toFeatures()
     }
@@ -736,11 +785,21 @@ object CraftFeatureExtractor {
             val post = median4(a, b)
             return min(post - pre, min(a[b] - pre, post - a[b - 1]))
         }
+        /** The same step against the window mean, which one bar of bass break in front of the landing does pull down. */
+        fun breakStep(a: FloatArray, b: Int): Float {
+            val pre = avg(a, b - 4, b)
+            val post = avg(a, b, b + 4)
+            return min(post - pre, min(a[b] - pre, post - a[b - 1]))
+        }
+        fun subTerm(rise: Float) = clamp01((rise - 2f) / 8f)
+        fun loudTerm(rise: Float) = clamp01((rise - 1.5f) / 4.5f)
+        fun brightTerm(rise: Float) = clamp01((rise - 1f) / 5f)
         val brightDb = FloatArray(s.bars) { 10f * kotlin.math.log10(s.bright[it] + 1e-6f) }
         val liftedChorus = BooleanArray(s.bars)
+        val breakDrop = BooleanArray(s.bars)
         for (b in 4..(s.bars - 4)) {
             val subRise = step(s.sub, b)
-            val sub = clamp01((subRise - 2f) / 8f)
+            val sub = subTerm(subRise)
             // Slope of the build over the eight bars before: more highs and onsets with less bass.
             val n = min(8, b)
             var sx = 0f; var sy = 0f; var sxy = 0f; var sxx = 0f
@@ -752,11 +811,25 @@ object CraftFeatureExtractor {
             val tension = clamp01(slope * 8f / 3f)
             val flux = clamp01(fluxZ[b] / 3f)
             val rise = step(s.rms, b)
-            val loud = clamp01((rise - 1.5f) / 4.5f)
+            val loud = loudTerm(rise)
             val jump = step(brightDb, b)
-            val bright = clamp01((jump - 1f) / 5f)
+            val bright = brightTerm(jump)
             val prior = if (hinted[b] != null) 1f else 0f
-            s.payoff[b] = clamp01(.30f * sub + .20f * tension + .18f * flux + .12f * loud + .10f * bright + .10f * prior)
+            fun composite(sub: Float, loud: Float, bright: Float) =
+                clamp01(.30f * sub + .20f * tension + .18f * flux + .12f * loud + .10f * bright + .10f * prior)
+            s.payoff[b] = composite(sub, loud, bright)
+            // The bass drops out for one bar and slams back: the level only returns to where it was, so the medians
+            // see no step, yet the section model hears a drop there and the re-entry proves it. It stays a drop, as
+            // two songs can land on it together. Its stored rise is the sustained one, so a move that needs a real
+            // build (hook-and-drop, 5.6 dB) still refuses it.
+            if (hinted[b] == Hint.DROP && sub < .45f) {
+                val breakSub = subTerm(breakStep(s.sub, b))
+                val score = composite(breakSub, loudTerm(breakStep(s.rms, b)), brightTerm(breakStep(brightDb, b)))
+                if (breakSub >= .45f && score >= .45f) {
+                    breakDrop[b] = true
+                    s.payoff[b] = max(s.payoff[b], score)
+                }
+            }
             s.subTerm[b] = sub; s.tension[b] = tension; s.subRise[b] = subRise
             liftedChorus[b] = hinted[b] == Hint.CHORUS && rise >= 1.5f
         }
@@ -776,6 +849,7 @@ object CraftFeatureExtractor {
                 // A drop that cuts in with no build before it: the section model hears one here and the bass proves it.
                 s.payoff[b] >= .45f && hinted[b] == Hint.DROP && s.subTerm[b] >= .45f &&
                     avg(s.cont, b, b + 4) >= .60f -> PayoffKind.DROP
+                breakDrop[b] && avg(s.cont, b, b + 4) >= .60f -> PayoffKind.DROP
                 s.payoff[b] >= .55f || liftedChorus[b] -> PayoffKind.CHORUS_PAYOFF
                 else -> continue
             }
@@ -1115,10 +1189,21 @@ object CraftFeatureExtractor {
     // ---- groove --------------------------------------------------------------------------------------------
 
     /** Hat positions on the sixteenth grid and the lean of the off-sixteenths, over the loud bars. */
-    private fun groove(s: Song, pcm: FloatArray, rate: Int, suppliedEnv: FloatArray?) {
+    private fun groove(s: Song, pcm: FloatArray?, pcmSize: Int, rate: Int, suppliedEnv: FloatArray?) {
         val block = grooveBlockSize(rate)
-        val count = pcm.size / block
-        val env = if (suppliedEnv != null && suppliedEnv.size == count) suppliedEnv else grooveEnvelope(pcm, block, count)
+        // Stored path (pcm == null): the supplied envelope is complete over its own
+        // block count; the PCM path keeps the exact-size match rule, else computes.
+        val supplied = suppliedEnv?.takeIf { it.size == pcmSize / block || pcm == null }
+        val env: FloatArray
+        val count: Int
+        if (supplied != null) {
+            env = supplied
+            count = supplied.size
+        } else {
+            val p = pcm ?: return
+            count = pcmSize / block
+            env = grooveEnvelope(p, block, count)
+        }
         grooveHistogram(s, env, count, block, rate)
     }
 

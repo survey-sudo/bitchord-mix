@@ -314,17 +314,13 @@ object MusicalEventAlignment {
         val release = deck.releaseAtFrame
         val physical = if (length <= 0 || unwrapped < deck.loopStartFrame) unwrapped else if (!scheduledLensSec.isNullOrEmpty() &&
             (release == null || unwrapped <= release + length)) {
-            // Scheduled riser-chop repeats: walk segment lengths in frames; past the last
-            // segment the source continues naturally through the open final beat.
-            var elapsed = unwrapped - deck.loopStartFrame
-            var lastLenFrames = 0.0
-            for (lenSec in scheduledLensSec) {
-                val lenFrames = lenSec * sampleRate
-                if (elapsed < lenFrames) break
-                elapsed -= lenFrames
-                lastLenFrames = lenFrames
-            }
-            deck.loopStartFrame + lastLenFrames + elapsed
+            // Scheduled riser-chop repeats use the one shared mapping (native sampleAt
+            // is the truth): segments restart at the loop attack, and past the last
+            // segment the source continues from that segment's end through the open beat.
+            val startMs = deck.regionStartSec * 1000.0 + deck.loopStartFrame * 1000.0 / sampleRate
+            val sourceMs = deck.regionStartSec * 1000.0 + unwrapped * 1000.0 / sampleRate
+            val physicalMs = scheduledSourcePosition(startMs, scheduledLensSec.map { it * 1000.0 }, sourceMs)
+            deck.loopStartFrame + (physicalMs - startMs) * sampleRate / 1000.0
         } else when {
             release != null && unwrapped >= release -> deck.loopEndFrame + unwrapped - release
             else -> deck.loopStartFrame + (unwrapped - deck.loopStartFrame) % length

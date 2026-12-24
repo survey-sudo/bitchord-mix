@@ -962,7 +962,9 @@ object RecipeInterpreter {
             val seams = ends.indices.map { k ->
                 if (k == 0 || beatFrames <= 0.0) 0L else {
                     val prevBeats = ends[k - 1] / beatFrames
-                    val seamBeats = if (prevBeats >= 1.0) minOf(.75, prevBeats * .5) else .12
+                    // Frame rounding can land a true 1-beat repeat a hair below 1.0
+                    // (up to ~5e-4 at low rates); the sub-beat repeat is 0.5, far away.
+                    val seamBeats = if (prevBeats >= 1.0 - 1e-3) minOf(.75, prevBeats * .5) else .12
                     (seamBeats * beatFrames).roundToLong().coerceIn(0L, ends[k - 1])
                 }
             }

@@ -629,7 +629,21 @@ vc108::Stereo Deck::stemGuide(int kind, int64_t position, int seam, double mixSe
   float in, out;
   const bool valid = loopRoll ? tapsEffective(position, seam, mixSec, head, tail, in, out) :
       tapsPlain(position, seam, head, tail, in, out);
-  return valid ? stemAt(kind, head) * in + stemAt(kind, tail) * out : vc108::Stereo{};
+  if (!valid) return {};
+  auto tailStem = stemAt(kind, tail);
+  if (!loopRoll && tail >= 0 && !schedEnds.empty() && clubMicroSeam && microSeamMs > 32.0) {
+    // Same single-owner seam as read()/readStems: duck this stem's share of the tail's
+    // prepared low band so gain steering does not see doubled lows at repeat seams.
+    auto ducked = [&](float stemCh, int ch) {
+      const float dry = sample(tail, ch);
+      const float share = std::abs(dry) > 1e-9f
+          ? std::clamp(std::abs(stemCh) / std::abs(dry), 0.f, 1.f) : 0.f;
+      return stemCh - seamLowAt(tail, ch, 0.f) * in * share;
+    };
+    tailStem.left = ducked(tailStem.left, 0);
+    tailStem.right = ducked(tailStem.right, 1);
+  }
+  return stemAt(kind, head) * in + tailStem * out;
 }
 
 void Deck::prepareLoopSchedule(double sampleRate) {
