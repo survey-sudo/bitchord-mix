@@ -5,6 +5,8 @@ import androidx.media3.common.Player
 import com.music.bitchord.playback.smart.StemGateDecision
 import io.mockk.unmockkAll
 import java.util.Random
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -39,6 +41,103 @@ class EngineStemAttemptTransportTest {
     @Test fun afterAMiss() = every(AttemptStage.AFTER_MISS)
     @Test fun onALateSeparation() = every(AttemptStage.LATE_STEMS)
     @Test fun onALateBuild() = every(AttemptStage.LATE_BUILD)
+
+    /**
+     * Deterministic virtual-clock race: the stem lane is held by a latch while the rig
+     * waits in [StemAttemptRig.await] for separation to start. A releaser thread frees
+     * the lane on an event: either the shown position is unchanged after 3 s (the
+     * admission freeze held the clock), or it has been carried past the cold-target
+     * lead (transitionStart 56800 - position < 45000, i.e. position > 11800), with a
+     * 25 s guard. Without the admission freeze in await/play/settle the wait itself
+     * advances virtual time past the lead, admission defers at the fresh-separation
+     * boundary and the separator is never called (the mock session still arms, which
+     * is why the call count is asserted, not just the arm). With the freeze the clock
+     * stays put while the lane is held, so separation starts on release. No CPU load.
+     */
+    @Test(timeout = 120_000)
+    fun heldLaneAdmissionSurvivesWaits() {
+        val r = StemAttemptRig().also { rig = it }
+        try {
+            r.blockStemLane()
+            r.separator.gate.hold()
+            r.start()
+            r.play("the target") { r.count("STEM_TARGET") == 1 }
+            val gen = r.tokens.first().generation
+            // Position is sampled by the await predicate on the test (main) thread;
+            // the releaser thread only reads the atomics (player reads are main-only).
+            val posNow = AtomicLong(-1)
+            val posAtRelease = AtomicLong(-1)
+            val released = AtomicBoolean(false)
+            val releaser = Thread {
+                val guardUntil = System.nanoTime() + 25_000_000_000L
+                // First main-thread position sample, then Event 1 (freeze held):
+                // position unchanged after 3 s of waiting -> release now.
+                while (posNow.get() < 0 && System.nanoTime() < guardUntil) {
+                    try { Thread.sleep(5) } catch (e: InterruptedException) { break }
+                }
+                val startPos = posNow.get()
+                try { Thread.sleep(3_000) } catch (e: InterruptedException) { /* fall through */ }
+                val frozen = startPos >= 0 && kotlin.math.abs(posNow.get() - startPos) <= 2L
+                if (!frozen) {
+                    // Event 2 (clock ran away): release once past the lead, or at the guard.
+                    while (!released.get() && System.nanoTime() < guardUntil) {
+                        if (posNow.get() > 12_500L) break
+                        try { Thread.sleep(10) } catch (e: InterruptedException) { break }
+                    }
+                }
+                posAtRelease.set(posNow.get())
+                released.set(true)
+                r.releaseLaneBlocker()
+            }.apply { isDaemon = true; start() }
+            r.await("separation to start after the lane frees") {
+                posNow.set(runCatching { r.player.currentPosition }.getOrDefault(-1L))
+                r.separator.running.get() == 1
+            }
+            releaser.join(5_000)
+            r.releaseAll()
+            r.settle()
+            assertTrue("separator never called (posAtRelease=${posAtRelease.get()})", r.separator.calls.get() > 0)
+            assertEquals("armed", 1, r.logged("STEM_UPGRADE_ARMED", gen))
+        } finally {
+            r.releaseAll()
+            r.close()
+            rig = null
+            unmockkAll()
+        }
+    }
+
+    /**
+     * Companion case: the freeze must not hide production's own rule. With the lane
+     * held, the song really seeks past the upgrade cutoff (position 40000 > 33800);
+     * on release the attempt must still end MISSED without separating, and the dry
+     * floor keeps playing.
+     */
+    @Test(timeout = 120_000)
+    fun heldLanePastCutoffMissesDry() {
+        val r = StemAttemptRig().also { rig = it }
+        try {
+            r.blockStemLane()
+            r.separator.gate.hold()
+            r.start()
+            r.play("the target") { r.count("STEM_TARGET") == 1 }
+            val gen = r.tokens.first().generation
+            r.player.seekTo(40_000)
+            r.await("the seek") { r.player.currentPosition >= 40_000 }
+            r.releaseLaneBlocker()
+            r.await("the deadline miss") { r.logged("STEM_UPGRADE_MISSED", gen) == 1 }
+            r.releaseAll()
+            r.settle()
+            assertEquals("separator called past cutoff", 0, r.separator.calls.get())
+            assertEquals("armed past cutoff", 0, r.logged("STEM_UPGRADE_ARMED", gen))
+            assertEquals("the miss", 1, r.logged("STEM_UPGRADE_MISSED", gen))
+            assertTrue("dry floor playing", r.player.planId()?.startsWith("dry") == true)
+        } finally {
+            r.releaseAll()
+            r.close()
+            rig = null
+            unmockkAll()
+        }
+    }
 
     private fun every(stage: AttemptStage) {
         val failures = mutableListOf<String>()
