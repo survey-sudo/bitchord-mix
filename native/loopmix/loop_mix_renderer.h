@@ -384,6 +384,17 @@ struct Deck {
   int64_t loopEnd = 0;
   double releaseAt = 1e18;
 
+  /** Prepared true-low-band of the seam tail (zero-phase FIR, stereo interleaved), covering
+   *  region frames [seamLowStart, seamLowStart + seamLow.size()/2). Filled once when the loop
+   *  is prepared for a long asymmetric seam; empty (no duck) for short seams. */
+  std::vector<float> seamLow;
+  int64_t seamLowStart = 0;
+  void prepareSeamLowBand(double sampleRate);
+  float seamLowAt(int64_t regionFrame, int channel, float fallback) const {
+    const int64_t i = regionFrame - seamLowStart;
+    return (i >= 0 && i < int64_t(seamLow.size() / 2)) ? seamLow[size_t(i) * 2 + channel] : fallback;
+  }
+
   /** Beat knots: mix frames, and the unwrapped position heard then (in region samples). */
   std::vector<double> knotTimes;
   std::vector<double> knotPositions;

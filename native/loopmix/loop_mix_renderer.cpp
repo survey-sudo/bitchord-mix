@@ -629,6 +629,49 @@ vc108::Stereo Deck::stemGuide(int kind, int64_t position, int seam, double mixSe
   return valid ? stemAt(kind, head) * in + stemAt(kind, tail) * out : vc108::Stereo{};
 }
 
+void Deck::prepareSeamLowBand(double sampleRate) {
+  seamLow.clear();
+  seamLowStart = loopEnd;
+  if (!clubMicroSeam || microSeamMs <= 32.0 || loopEnd <= loopStart || sampleRate <= 0 || frames() == 0) return;
+  const int64_t loopLen = loopEnd - loopStart;
+  const int64_t seamEff = std::min<int64_t>(std::max<int64_t>(1, loopLen / 2),
+      std::max<int64_t>(1, int64_t(microSeamMs * 0.001 * sampleRate)));
+  if (seamEff <= 1) return;
+  // True low band: zero-phase Blackman windowed-sinc FIR, design cutoff 190 Hz
+  // (|H| ~ -3 dB at 150 Hz, <= -40 dB above ~1 kHz; no periodic passbands).
+  const double fc = 190.0;
+  int taps = int(sampleRate * 0.0107) | 1;
+  taps = std::clamp(taps, 129, 1025);
+  const int half = taps / 2;
+  const double pi = 3.14159265358979323846;
+  std::vector<double> h(taps);
+  double sum = 0.0;
+  for (int i = 0; i < taps; ++i) {
+    const double x = double(i - half);
+    const double sinc = x == 0.0 ? 2.0 * fc / sampleRate
+        : std::sin(2.0 * pi * fc * x / sampleRate) / (pi * x);
+    const double win = 0.42 - 0.5 * std::cos(2.0 * pi * i / (taps - 1)) + 0.08 * std::cos(4.0 * pi * i / (taps - 1));
+    h[i] = sinc * win;
+    sum += h[i];
+  }
+  if (sum == 0.0) return;
+  for (double& v : h) v /= sum;
+  seamLow.assign(size_t(seamEff) * 2, 0.f);
+  const int64_t lastFrame = int64_t(frames()) - 1;
+  for (int64_t pos = 0; pos < seamEff; ++pos) {
+    const int64_t idx = loopEnd + pos;
+    for (int ch = 0; ch < 2; ++ch) {
+      double acc = 0.0;
+      for (int i = 0; i < taps; ++i) {
+        int64_t j = idx + (i - half);
+        j = j < 0 ? 0 : (j > lastFrame ? lastFrame : j);
+        acc += h[i] * sample(j, ch);
+      }
+      seamLow[size_t(pos) * 2 + ch] = float(acc);
+    }
+  }
+}
+
 void Deck::readEffective(int64_t unwrapped, int seamSamples, double mixSec, float& leftOut, float& rightOut) const {
   int64_t head, tail;
   float headGain, tailGain;
@@ -639,8 +682,16 @@ void Deck::readEffective(int64_t unwrapped, int seamSamples, double mixSec, floa
   leftOut = sample(head, 0) * headGain;
   rightOut = sample(head, 1) * headGain;
   if (tail >= 0) {
-    leftOut += sample(tail, 0) * tailGain;
-    rightOut += sample(tail, 1) * tailGain;
+    float tL = sample(tail, 0), tR = sample(tail, 1);
+    if (clubMicroSeam && microSeamMs > 32.0) {
+      // Same single-owner lows as Deck::read (prepared true low band, 1-frame lookup).
+      const float duck = 1.f - headGain;
+      const float lL = seamLowAt(tail, 0, 0.f), lR = seamLowAt(tail, 1, 0.f);
+      tL = (tL - lL) + lL * duck;
+      tR = (tR - lR) + lR * duck;
+    }
+    leftOut += tL * tailGain;
+    rightOut += tR * tailGain;
   }
 }
 
@@ -696,20 +747,11 @@ void Deck::read(int64_t unwrapped, int seamSamples, float& leftOut, float& right
   const float fromTail = std::cos(t * float(kPi / 2.0));
   float tL = sample(tail, 0), tR = sample(tail, 1);
   if (asym) {
-    // Lows stay single-owner across a long seam: the tail tap's low band (binomial
-    // extractor) ducks out as the head enters, so coincident kicks cannot sum.
-    auto tailLow = [&](int64_t idx, int ch) {
-      static const float w[9] = {1, 8, 28, 56, 70, 56, 28, 8, 1};
-      float acc = 0.f;
-      for (int i = 0; i < 9; ++i) {
-        int64_t j = idx + (i - 4) * 32;
-        j = j < 0 ? 0 : (j >= (int64_t)frames() ? (int64_t)frames() - 1 : j);
-        acc += w[i] * sample(j, ch);
-      }
-      return acc / 256.f;
-    };
+    // Lows stay single-owner across a long seam: the tail tap's prepared true low band
+    // (zero-phase FIR, computed once at loop preparation) ducks out as the head enters,
+    // so coincident kicks cannot sum. One lookup per sample/channel in the render path.
     const float duck = 1.f - intoLoop;
-    const float lL = tailLow(tail, 0), lR = tailLow(tail, 1);
+    const float lL = seamLowAt(tail, 0, 0.f), lR = seamLowAt(tail, 1, 0.f);
     tL = (tL - lL) + lL * duck;
     tR = (tR - lR) + lR * duck;
   }
@@ -1083,6 +1125,7 @@ void Renderer::prepareVc108() {
     }
     deck.clubMicroSeam = vc108Active_ && deck.loopEnd > deck.loopStart && config.microCrossfadeMs > 0;
     if (deck.clubMicroSeam) deck.microSeamMs = std::clamp(config.microCrossfadeMs, 4.0, 500.0);
+    deck.prepareSeamLowBand(sampleRate_);
     deck.approachRamp = config.tempoRamp;
     if (deck.finished || deck.approachRamp.rampStartFrame < deck.activeStartFrame ||
         deck.approachRamp.rampEndFrame > deck.knotTimes.back()) deck.approachRamp = {};
@@ -1461,6 +1504,12 @@ int64_t Renderer::firstFrame() const {
 void Renderer::render(int64_t frame, float* interleaved, int frames) {
   if (frames <= 0 || interleaved == nullptr) return;
   [[maybe_unused]] const vc108::ScopedFtz ftz;
+  // Prepare seam low bands once tapes are bound (host installs decks after setVc108Rack);
+  // the eager call there covers the phone order. Runs before the first block only.
+  for (auto& deck : decks_) {
+    if (deck.clubMicroSeam && deck.microSeamMs > 32.0 && deck.seamLow.empty() && deck.frames() > 0)
+      deck.prepareSeamLowBand(sampleRate_);
+  }
   if (mixLeft_.empty() || mixRight_.empty()) {
     std::fill(interleaved, interleaved + 2 * frames, 0.f);
     return;
