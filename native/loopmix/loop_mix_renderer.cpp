@@ -22,7 +22,9 @@ constexpr float kClubHeadroom = .6683439f;
 /** The incoming deck's last fade, to its own player: identical audio crossed this fast is heard as one. */
 constexpr double kFadeSeconds = 0.025;
 constexpr double kLoopSeamSeconds = 0.012;  // PR-5 minimum/default clickless seam
-constexpr double kMaxLoopSeamSeconds = 0.5;
+constexpr double kMaxLoopSeamSeconds = 0.032;
+/** Hook-and-drop long asymmetric seam ceiling (outgoing deck only, enforced at install). */
+constexpr double kHookMaxLoopSeamSeconds = 0.5;
 constexpr double kWetHpfQ = 0.7071067811865476;
 constexpr double kPi = 3.14159265358979323846;
 /** Bounded fallback wet-retirement window when no send/gain geometry exists. Ends at stopAt, so it adds no handoff delay. */
@@ -40,8 +42,9 @@ inline int loopSeamSamples(double sampleRate, double seamMs) {
 /** vc110: 5 ms micro-crossfade for Auto-Outro / Auto-Intro tease loops. */
 constexpr double kClubMicroSeamSeconds = 0.005;
 inline int microLoopSeamSamples(double sampleRate, double seamMs) {
+  // Ceiling is enforced once at deck install (prepareVc108); this helper only floors.
   const double safeMs = std::isfinite(seamMs)
-      ? std::clamp(seamMs, kClubMicroSeamSeconds * 1000.0, kMaxLoopSeamSeconds * 1000.0)
+      ? std::clamp(seamMs, kClubMicroSeamSeconds * 1000.0, kHookMaxLoopSeamSeconds * 1000.0)
       : kClubMicroSeamSeconds * 1000.0;
   return std::max(1, int(std::lround(safeMs * 0.001 * sampleRate)));
 }
@@ -1259,7 +1262,13 @@ void Renderer::prepareVc108() {
       deck.releaseAt = config.loopReleaseFrame >= 0 ? double(config.loopReleaseFrame) : 1e18;
     }
     deck.clubMicroSeam = vc108Active_ && deck.loopEnd > deck.loopStart && config.microCrossfadeMs > 0;
-    if (deck.clubMicroSeam) deck.microSeamMs = std::clamp(config.microCrossfadeMs, 4.0, 500.0);
+    // Seam ceiling enforced here only: 32 ms general; the outgoing hook shape (long
+    // asymmetric seam request or scheduled repeats) may ring up to the hook ceiling.
+    if (deck.clubMicroSeam) {
+      const double seamMaxMs = (index == 0 && (config.microCrossfadeMs > 32.0 ||
+          !config.loopScheduleEnds.empty())) ? kHookMaxLoopSeamSeconds * 1000.0 : 32.0;
+      deck.microSeamMs = std::clamp(config.microCrossfadeMs, 4.0, seamMaxMs);
+    }
     deck.schedEnds = config.loopScheduleEnds;
     deck.schedSeams = config.loopScheduleSeams;
     if (deck.loopRoll || deck.clubRoll) { deck.schedEnds.clear(); deck.schedSeams.clear(); }

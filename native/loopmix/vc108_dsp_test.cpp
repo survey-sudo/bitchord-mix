@@ -1601,6 +1601,10 @@ void scheduledLoopRepeats(int rate) {
   const auto& steady = renderer.deck(1);
   assert(steady.schedEnds.empty());
   assert(steady.sampleAt(2 * rate) == 0);  // legacy steady wrap unchanged
+  // Seam ceiling enforced at install: outgoing hook shape keeps its long seam,
+  // the incoming deck clamps to the 32 ms general limit.
+  assert(std::abs(deck.microSeamMs - 242.0) < 1e-9);
+  assert(std::abs(steady.microSeamMs - 32.0) < 1e-9);
   // Non-unity stem mix at a scheduled seam ducks the tail lows (no doubled sub).
   {
     std::vector<float> drumsL(size_t(length)), drumsR(size_t(length));
