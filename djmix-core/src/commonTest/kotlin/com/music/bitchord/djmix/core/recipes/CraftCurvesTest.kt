@@ -16,6 +16,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
+import com.music.bitchord.djmix.core.contracts.VocalForegroundSpan
 import com.music.bitchord.djmix.core.contracts.Vc109AutomationLane
 import com.music.bitchord.djmix.core.contracts.Vc109LaneKind
 import com.music.bitchord.djmix.core.planner.TeaseMaskResolver
@@ -137,6 +138,7 @@ class CraftCurvesTest {
         TeaseMask(grooveClash = true),
         TeaseMask(keyClash = true, grooveClash = true),
         TeaseMask(vocalClash = true),
+        TeaseMask(vocalTrading = true),
     )
 
     @Test
@@ -567,5 +569,62 @@ class CraftCurvesTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun grooveSwingTermUsesTheSpecDivisor() {
+        // hats cosine ~0.827 (contribution .7*(1-cos) ~ .121) with a .12 swing difference:
+        // spec divisor .15 gives G ~ .361 (no clash); the old .10 divisor gave ~ .421 (clash).
+        fun craft(hats: List<Float>, swing: Float) = CraftFeaturesV1(
+            barStartMs = List(110) { it * 2_000L }, endMs = 220_000L, phraseOffset = 0, phraseOffset8 = 0,
+            phraseConfidence = .8f, subDb = List(110) { -12f }, lowMidDb = List(110) { -14f },
+            midDb = List(110) { -14f }, highDb = List(110) { -16f }, rmsDb = List(110) { -12f },
+            onsetRate = List(110) { 2f }, vocal = List(110) { 0f }, payoff = List(110) { 0f },
+            coreRmsDb = -12f, hats16 = hats, swing = swing,
+        )
+        fun analysis(craft: CraftFeaturesV1) = TrackAnalysisV3(
+            trackId = "t", durationMs = 220_000L, analysisLevel = AnalysisLevel.FULL, bpm = 120.0,
+            gridConfidence = .95f, beatsMs = (0 until 440).map { it * 500L },
+            downbeatsMs = (0 until 440 step 4).map { it * 500L }, craft = craft,
+        )
+        val p = plan(4, 4, 120.0, CraftBlend(CraftMove.MARRIED, 4, 4))
+        val hatsA = List(16) { if (it % 4 == 0) 1f else 0f }
+        val hatsB = List(16) { when { it % 4 == 0 -> 1f; it % 4 == 2 -> .68f; else -> 0f } }
+        assertTrue(!TeaseMaskResolver.resolve(analysis(craft(hatsA, .5f)), analysis(craft(hatsB, .62f)), p).grooveClash,
+            "swing difference .12 under the spec divisor must not clash at this hats cosine")
+        // A full straight-to-triplet swing difference saturates the term and still clashes.
+        assertTrue(TeaseMaskResolver.resolve(analysis(craft(hatsA, .5f)), analysis(craft(hatsB, .67f)), p).grooveClash)
+    }
+
+    @Test
+    fun tradingTierNotchesOnlyTheInactiveDeckByThreeDb() {
+        val timing = CraftTiming(strike = 16.0, release = 32.0, beat = .5, bar = 2.0)
+        // A alone 2-6 s, B alone 20-24 s; everywhere else both or neither sing.
+        val spans = listOf(
+            VocalForegroundSpan(DeckTarget.OUT, 2_000L, 6_000L),
+            VocalForegroundSpan(DeckTarget.IN, 20_000L, 24_000L),
+        )
+        fun highMid(mask: TeaseMask, deck: DeckTarget, t: Double): Double {
+            val craft = CraftBlend(CraftMove.MARRIED, 8, 8, mask)
+            val points = CraftCurves.bandCurves(deck, timing, craft, spans, drumLead = false)
+                .getValue(Vc109LaneKind.LR4_HIGH_MID_GAIN)
+            val lane = Vc109AutomationLane(
+                Vc109LaneKind.LR4_HIGH_MID_GAIN, points.map { it.first }, points.map { it.second },
+            )
+            return at(lane, t)
+        }
+        val tradeGain = 10.0.pow(-3.0 / 20.0)
+        val trading = TeaseMask(vocalTrading = true)
+        // During A's solo phrase B (inactive) takes the -3 dB notch; A is untouched.
+        assertEquals(tradeGain, highMid(trading, DeckTarget.IN, 4.0) / highMid(TeaseMask(), DeckTarget.IN, 4.0), .01)
+        assertEquals(1.0, highMid(trading, DeckTarget.OUT, 4.0) / highMid(TeaseMask(), DeckTarget.OUT, 4.0), .01)
+        // During B's solo carry phrase the notch swaps decks.
+        assertEquals(tradeGain, highMid(trading, DeckTarget.OUT, 22.0) / highMid(TeaseMask(), DeckTarget.OUT, 22.0), .01)
+        assertEquals(1.0, highMid(trading, DeckTarget.IN, 22.0) / highMid(TeaseMask(), DeckTarget.IN, 22.0), .01)
+        // No single-singer span: no notch.
+        assertEquals(1.0, highMid(trading, DeckTarget.IN, 10.0) / highMid(TeaseMask(), DeckTarget.IN, 10.0), .01)
+        // Tier 2 unchanged: simultaneous singing still takes the full -9 dB dip on B in the tease.
+        val submerged = TeaseMask(vocalClash = true)
+        assertEquals(10.0.pow(-9.0 / 20.0), highMid(submerged, DeckTarget.IN, 10.0) / highMid(TeaseMask(), DeckTarget.IN, 10.0), .01)
     }
 }
