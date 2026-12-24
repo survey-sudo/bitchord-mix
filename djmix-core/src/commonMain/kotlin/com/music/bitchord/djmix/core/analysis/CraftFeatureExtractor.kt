@@ -923,19 +923,70 @@ object CraftFeatureExtractor {
             val l = found[idx]
             if (kept.size < MAX_LOOPS && kept.none { l.startBar < it.startBar + it.bars && it.startBar < l.startBar + l.bars }) kept += l
         }
-        // Reserved slot: the most phrase-isolated candidate the score ranking capped out, appended
-        // last so score-kept loops (and loop-carry selection over them) are unchanged. The planner
-        // prefers it only for hook-and-drop builds over continuous bars. Bar-aligned candidates
-        // must start on a phrase (the planner's hook gate); beat-offset candidates are admitted
-        // on their beat alignment alone.
-        val bestIsolated = isolated
+        // Reserved slot: the best-ranked phrase-isolated candidate the score ranking capped out,
+        // appended last so score-kept loops (and loop-carry selection over them) are unchanged.
+        // The planner prefers it only for hook-and-drop builds over continuous bars. Before a
+        // candidate may take the slot its cut point is moved to the nearest clear vocal dip
+        // around the start (see dipShifted): a whole-bar loop may be cut at any phase because
+        // its period stays a whole number of beats. Candidates without a clear dip are skipped
+        // (low confidence: no optional vocal loop from them); if none qualifies, no slot is
+        // reserved and behaviour is exactly the score-kept top set.
+        val ranked = isolated
             .filter { it.second.startBeatInBar > 0 || (it.second.startBar - s.phrase).mod(4) == 0 }
-            .maxByOrNull { it.first }?.second
-        if (bestIsolated != null) {
-            val l = bestIsolated
-            if (kept.none { l.startMs < it.endMs && it.startMs < l.endMs }) kept += l
+            .sortedByDescending { it.first }
+        for ((_, cand) in ranked) {
+            val shifted = dipShifted(s, beatsMs, vocal50, cand) ?: continue
+            if (kept.none { shifted.startMs < it.endMs && it.startMs < shifted.endMs }) kept += shifted
+            break
         }
         s.loops = kept
+    }
+
+    /** Move a loop's cut point to the nearest clear vocal dip around its start, keeping its
+     *  whole-bar length (start and end shift together; grid period unchanged). A clear dip is
+     *  a smoothed-voice valley in [start-beat/4, start+beat/2] at most half the higher of the
+     *  voice peaks within one beat before it and after it, with decayed voice at the shifted
+     *  end. Returns null (low confidence) when no such dip exists. Lyrics, when present, may
+     *  veto a cut crossing a neighbouring word but never prove isolation; no lyric source is
+     *  consulted here. */
+    private fun dipShifted(s: Song, beatsMs: List<Long>, vocal50: FloatArray, loop: HookLoop): HookLoop? {
+        val beatMs = max(1L, (loop.endMs - loop.startMs) / (loop.bars * 4))
+        val loMs = loop.startMs - beatMs / 4
+        val hiMs = loop.startMs + beatMs / 2
+        fun frame(ms: Long) = (ms / 20).toInt().coerceIn(0, vocal50.size - 1)
+        fun smooth(i: Int): Float {
+            var sum = 0f; var n = 0
+            for (j in i - 1..i + 1) if (j in vocal50.indices) { sum += vocal50[j]; n++ }
+            return sum / max(1, n)
+        }
+        val loI = frame(loMs); val hiI = frame(hiMs)
+        if (hiI - loI < 3) return null
+        var dipI = loI; var dipV = Float.MAX_VALUE
+        for (i in loI..hiI) {
+            val v = smooth(i)
+            if (v < dipV) { dipV = v; dipI = i }
+        }
+        if (dipI == loI || dipI == hiI) return null
+        var peakBefore = 0f; var peakAfter = 0f
+        for (i in frame(dipI * 20L - beatMs)..dipI) peakBefore = max(peakBefore, smooth(i))
+        for (i in dipI..frame(dipI * 20L + beatMs)) peakAfter = max(peakAfter, smooth(i))
+        if (dipV > .5f * max(peakBefore, peakAfter)) return null
+        val dipMs = dipI * 20L + 10
+        val shift = dipMs - loop.startMs
+        val newEnd = loop.endMs + shift
+        val endV = mean(vocal50, (newEnd - LAST_MS) / 20, newEnd / 20)
+        if (endV > .25f) return null
+        var bar = s.start.binarySearch(dipMs)
+        bar = if (bar >= 0) bar else -bar - 2
+        if (bar !in 0 until s.bars) return null
+        val barBeat0 = beatsMs.indexOfFirst { it >= s.start[bar] }
+        val beatIdx = beatsMs.indexOfLast { it <= dipMs }
+        if (barBeat0 < 0 || beatIdx < barBeat0) return null
+        var offset = beatIdx - barBeat0
+        var startBar = bar
+        if (offset == 4) { startBar = bar + 1; offset = 0 }
+        if (offset !in 0..3 || startBar !in 0 until s.bars) return null
+        return loop.copy(startBar = startBar, startMs = dipMs, endMs = newEnd, startBeatInBar = offset)
     }
 
     /** Phrase isolation of a loop span (shared shape with the planner's copy): decays at its end,

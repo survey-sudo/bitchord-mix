@@ -87,7 +87,12 @@ internal object CraftPlanner {
                     a.isPhraseStart(loop.startBar) && loop.startMs == a.barStartMs.getOrNull(loop.startBar) &&
                         loop.endMs == (a.barStartMs.getOrNull(end) ?: a.endMs)
                 } else {
-                    drop && out.beatsMs.any { abs(it - loop.startMs) <= 15L }
+                    // Dip-shifted cuts sit up to half a beat after their beat (detector-chosen
+                    // vocal dip); unshifted beat-offset cuts sit on the beat.
+                    drop && out.beatsMs.any {
+                        val d = loop.startMs - it
+                        abs(d) <= 15L || (d >= 0 && d <= minOf(240L, (30000.0 / out.bpm).toLong()))
+                    }
                 } &&
                 loop.endMs > loop.startMs &&
                 loop.vocalClosure >= ForbiddenFxGuard.LOOP_MIN_VOCAL_CLOSURE &&
