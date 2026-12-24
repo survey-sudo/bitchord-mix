@@ -785,11 +785,21 @@ object CraftFeatureExtractor {
             val post = median4(a, b)
             return min(post - pre, min(a[b] - pre, post - a[b - 1]))
         }
+        /** The same step against the window mean, which one bar of bass break in front of the landing does pull down. */
+        fun breakStep(a: FloatArray, b: Int): Float {
+            val pre = avg(a, b - 4, b)
+            val post = avg(a, b, b + 4)
+            return min(post - pre, min(a[b] - pre, post - a[b - 1]))
+        }
+        fun subTerm(rise: Float) = clamp01((rise - 2f) / 8f)
+        fun loudTerm(rise: Float) = clamp01((rise - 1.5f) / 4.5f)
+        fun brightTerm(rise: Float) = clamp01((rise - 1f) / 5f)
         val brightDb = FloatArray(s.bars) { 10f * kotlin.math.log10(s.bright[it] + 1e-6f) }
         val liftedChorus = BooleanArray(s.bars)
+        val breakDrop = BooleanArray(s.bars)
         for (b in 4..(s.bars - 4)) {
             val subRise = step(s.sub, b)
-            val sub = clamp01((subRise - 2f) / 8f)
+            val sub = subTerm(subRise)
             // Slope of the build over the eight bars before: more highs and onsets with less bass.
             val n = min(8, b)
             var sx = 0f; var sy = 0f; var sxy = 0f; var sxx = 0f
@@ -801,11 +811,25 @@ object CraftFeatureExtractor {
             val tension = clamp01(slope * 8f / 3f)
             val flux = clamp01(fluxZ[b] / 3f)
             val rise = step(s.rms, b)
-            val loud = clamp01((rise - 1.5f) / 4.5f)
+            val loud = loudTerm(rise)
             val jump = step(brightDb, b)
-            val bright = clamp01((jump - 1f) / 5f)
+            val bright = brightTerm(jump)
             val prior = if (hinted[b] != null) 1f else 0f
-            s.payoff[b] = clamp01(.30f * sub + .20f * tension + .18f * flux + .12f * loud + .10f * bright + .10f * prior)
+            fun composite(sub: Float, loud: Float, bright: Float) =
+                clamp01(.30f * sub + .20f * tension + .18f * flux + .12f * loud + .10f * bright + .10f * prior)
+            s.payoff[b] = composite(sub, loud, bright)
+            // The bass drops out for one bar and slams back: the level only returns to where it was, so the medians
+            // see no step, yet the section model hears a drop there and the re-entry proves it. It stays a drop, as
+            // two songs can land on it together. Its stored rise is the sustained one, so a move that needs a real
+            // build (hook-and-drop, 5.6 dB) still refuses it.
+            if (hinted[b] == Hint.DROP && sub < .45f) {
+                val breakSub = subTerm(breakStep(s.sub, b))
+                val score = composite(breakSub, loudTerm(breakStep(s.rms, b)), brightTerm(breakStep(brightDb, b)))
+                if (breakSub >= .45f && score >= .45f) {
+                    breakDrop[b] = true
+                    s.payoff[b] = max(s.payoff[b], score)
+                }
+            }
             s.subTerm[b] = sub; s.tension[b] = tension; s.subRise[b] = subRise
             liftedChorus[b] = hinted[b] == Hint.CHORUS && rise >= 1.5f
         }
@@ -825,6 +849,7 @@ object CraftFeatureExtractor {
                 // A drop that cuts in with no build before it: the section model hears one here and the bass proves it.
                 s.payoff[b] >= .45f && hinted[b] == Hint.DROP && s.subTerm[b] >= .45f &&
                     avg(s.cont, b, b + 4) >= .60f -> PayoffKind.DROP
+                breakDrop[b] && avg(s.cont, b, b + 4) >= .60f -> PayoffKind.DROP
                 s.payoff[b] >= .55f || liftedChorus[b] -> PayoffKind.CHORUS_PAYOFF
                 else -> continue
             }

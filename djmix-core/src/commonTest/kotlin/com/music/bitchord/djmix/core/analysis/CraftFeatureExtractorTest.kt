@@ -182,6 +182,26 @@ class CraftFeatureExtractorTest {
         assertEquals(36_000L, drop.timeMs)
     }
 
+    /** Bass out for one bar, then the slam: a landing for two songs together, never proof of a real build. */
+    @Test
+    fun aOneBarBassBreakBeforeTheHeardDropStaysADropWithoutARise() {
+        val drop = 17
+        fun song(broken: Boolean) = List(36) { bar ->
+            val gap = broken && bar == drop - 1
+            Bar(chord = bar / 4, kick = if (gap) .002 else .6, hats = if (gap) .02 else .2, pad = if (gap) .3 else 1.0)
+        }
+        fun drops(broken: Boolean, heard: Boolean) = assertNotNull(extract(render(song(broken)),
+            marks = if (heard) listOf(CraftFeatureExtractor.Mark(drop * 2_000L, CraftFeatureExtractor.Hint.DROP)) else emptyList()))
+            .payoffs.filter { it.kind == PayoffKind.DROP }
+
+        val found = drops(broken = true, heard = true).single()
+        assertEquals(drop, found.bar)
+        assertTrue(found.subRiseDb < 5.6f, "the level only returns to where it was: ${found.subRiseDb} dB")
+        // Without the break nothing slams back, and without the section model's drop a gap is just a gap.
+        assertEquals(emptyList(), drops(broken = false, heard = true))
+        assertEquals(emptyList(), drops(broken = true, heard = false))
+    }
+
     @Test
     fun aVoiceCrossingTheBarLineKillsThatLoop() {
         // A quiet half, then a steady groove that repeats exactly: every start in the loud half is a fair loop.
