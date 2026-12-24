@@ -1039,7 +1039,10 @@ internal object MaestroJointRanker {
         val unearnedLift = if (move in ARRIVAL_MOVES && lift != null && lift.isFinite())
             (.025 * (lift - 2.0)).coerceIn(0.0, .20) * (1.0 - .5 * energyFraction(request.mixEnergy)) else 0.0
         val report = plan.acousticVerification
-        val simulatedEnergyCost = if (report?.source == AcousticProbeSource.ENVELOPE_SIMULATION &&
+        // A stamped true double drop dips by design (scheduled chop, half-beat air,
+        // outgoing ride); the envelope simulation reads that shape as an energy hole
+        // while the native probe passes it, so the flat sim cost does not apply.
+        val simulatedEnergyCost = if (!trueDD && report?.source == AcousticProbeSource.ENVELOPE_SIMULATION &&
             (report.verdict == AcousticVerdict.FAILED || report.gates[AcousticGate.G4_ENERGY] == false)) .45 else 0.0
         val harmonyCost = if (report?.gates?.get(AcousticGate.G6_HARMONY) == false &&
             choreography?.melodySwap != true) .35 else 0.0
