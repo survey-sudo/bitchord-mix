@@ -498,7 +498,8 @@ internal object MaestroJointRanker {
         val result: List<Pair<TransitionPlanV1, CandidateScore>> = if (safe.isEmpty()) {
             hookDropCode = "no-safe-floor"
             ordinary + floors
-        } else if (best != null && !replaceable(best.first, best.second, safe.first().first)) {
+        } else if (best != null && !outscoredShortSwap(best, safe.first()) &&
+            !replaceable(best.first, best.second, safe.first().first)) {
             hookDropCode = "best-not-replaceable"
             ordinary + floors
         } else {
@@ -511,6 +512,7 @@ internal object MaestroJointRanker {
                 emptyList() else ordinary.filter { (plan, score) ->
                     val move = plan.choreography?.technique
                     move != null && move != DjTechnique.PHRASE_BLEND &&
+                        !outscoredShortSwap(plan to score, replacement) &&
                         (score.parts["tilt"] ?: 0.0) > 0 &&
                         score.fit >= best.second.fit - tolerance &&
                         score.parts["inLandsOnBar"] == 1.0 && score.parts["simulatedEnergyCost"] == 0.0 &&
@@ -582,6 +584,17 @@ internal object MaestroJointRanker {
             (move.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES &&
                 (parts["payoffScore"] ?: 0.0) >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE) ||
             (move.technique in ARRIVAL_MOVES && (parts["song"] ?: 0.0) > 0.0)
+    }
+
+    /**
+     * A move that lets both songs sound together for under two bars, lands on nothing verified, and scores below
+     * a clean married blend of the same pair. It keeps its slot whenever it scores as well or has earned it.
+     */
+    private fun outscoredShortSwap(entry: Pair<TransitionPlanV1, CandidateScore>,
+        married: Pair<TransitionPlanV1, CandidateScore>): Boolean {
+        val (plan, score) = entry
+        val heardBars = score.parts["bothAudibleBars"] ?: return false
+        return heardBars < 2.0 && score.total < married.second.total && !earnedShortSwap(plan, score.parts)
     }
 
     private fun craftBonus(plan: TransitionPlanV1): Double = when (plan.choreography?.craft?.move) {
