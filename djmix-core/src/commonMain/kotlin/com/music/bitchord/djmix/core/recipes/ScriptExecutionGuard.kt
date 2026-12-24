@@ -158,7 +158,12 @@ object ScriptExecutionGuard {
                 if (abs(positionAt(d, releaseFrame) - releaseAt) > .5) return "loop_release_clock_mismatch"
                 val loopFrames = (d.loopEndFrame - d.loopStartFrame).toDouble()
                 val cycles = ((releaseAt - d.loopStartFrame) / loopFrames).roundToLong()
-                if (cycles < 1 || abs(releaseAt - d.loopStartFrame - cycles * loopFrames) > 2.0) {
+                // A release exactly at the landing needs no cycle alignment: the deck is cut
+                // there, so letting go mid-cycle (dip-cut loops resume 77ms before the cycle
+                // boundary) is masked by the cut. Mid-overlap releases must stay aligned.
+                val strikeSec = (plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0
+                val atLanding = until >= strikeSec - 1.0 / sr
+                if (!atLanding && (cycles < 1 || abs(releaseAt - d.loopStartFrame - cycles * loopFrames) > 2.0)) {
                     return "loop_release_not_cycle_aligned"
                 }
                 return null
