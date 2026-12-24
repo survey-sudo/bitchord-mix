@@ -95,16 +95,16 @@ internal class EngineMidSongSwitch(
             exoFocusHandedOff = true
             if (!next.acquireFocus()) return "focus_unavailable"
             next.playWhenReady = true
-            val primeStart = next.currentPosition
+            val primeStart = next.rawPositionMs
             val primeDeadline = System.currentTimeMillis() + primeTimeoutMs
             var primed = true
-            while (next.currentPosition <= primeStart && !prewarmFailed) {
+            while (next.rawPositionMs <= primeStart && !prewarmFailed) {
                 if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || System.currentTimeMillis() >= primeDeadline) {
                     primed = false
                     break
                 }
                 waitForSignal(5L, next, exo) {
-                    !valid(exo, item, startSeekEpoch) || prewarmFailed || next.currentPosition > primeStart
+                    !valid(exo, item, startSeekEpoch) || prewarmFailed || next.rawPositionMs > primeStart
                 }
             }
             if (!primed) {
@@ -120,7 +120,7 @@ internal class EngineMidSongSwitch(
             for (attempt in 0 until alignAttempts) {
                 if (!valid(exo, item, startSeekEpoch) || prewarmFailed || !next.isPlaying) break
                 if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
-                val offset = next.currentPosition - exo.currentPosition
+                val offset = next.rawPositionMs - exo.currentPosition
                 if (abs(offset) <= positionToleranceMs) { aligned = true; break }
                 leadMs -= offset
                 val target = (exo.currentPosition + leadMs).coerceAtLeast(0L)
@@ -131,7 +131,7 @@ internal class EngineMidSongSwitch(
                 if (!landed) break
             }
             if (!aligned && !prewarmFailed && next.playWhenReady &&
-                abs(next.currentPosition - exo.currentPosition) <= positionToleranceMs
+                abs(next.rawPositionMs - exo.currentPosition) <= positionToleranceMs
             ) {
                 aligned = true
             }

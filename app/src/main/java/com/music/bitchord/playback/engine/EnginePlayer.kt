@@ -528,6 +528,9 @@ internal class EnginePlayer(
     /** True when a paused pre-warmed deck is ready at its target and no in-place seek is still running. */
     internal val prewarmSettled: Boolean get() = state == Player.STATE_READY && active != null && !inPlaceSeeking
 
+    /** Heard source position without the controller-facing wall-clock extrapolation, for switch alignment. */
+    internal val rawPositionMs: Long get() = position()
+
     /** The platform audio session of every AudioTrack the engine opens: what a system equalizer or an
      * OEM sound-effect app attaches to. Reported as [Player.getAudioSessionId], which the service
      * advertises while the engine plays. */

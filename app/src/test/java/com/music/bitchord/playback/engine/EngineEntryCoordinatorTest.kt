@@ -303,14 +303,14 @@ class EngineEntryCoordinatorTest {
         )
         try {
             c.start("ea", 0)
-            repeat(10) { looper.idleFor(Duration.ofMillis(20)) }
+            repeat(10) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
             assertEquals(0, directCalls)
             assertEquals(0, midCalls)
             assertEquals("Finishing the current fade", statuses.last())
 
             phase = null
             c.wake()
-            repeat(10) { looper.idleFor(Duration.ofMillis(20)) }
+            repeat(10) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
             assertEquals(1, directCalls)
             assertNull(statuses.last())
         } finally {
@@ -779,10 +779,10 @@ class EngineEntryCoordinatorTest {
         val hopFrames = 2_400 // 50 ms chunks
         var windows = 0
         while (offset + 2_048 < heard.size) {
-            val expected = cursorFrame + (offset - first)
+            val expected = firstFrame + (offset - first)
             val best = correlateSourceFrame(heard, offset, expected, 2_400)
             val bestMs = best / 48.0
-            assertTrue("post-seek PCM window norm=${lastCorrelationNorm} low at ms=$bestMs (possible splice/discontinuity)",
+            assertTrue("post-seek PCM window norm=${lastCorrelationNorm} low at ms=$bestMs expectedMs=${expected / 48.0}\n${rig.dump()}",
                 lastCorrelationNorm >= 0.65)
             assertTrue("heard source position $bestMs outside post-seek band [$minHeardMs,$maxHeardMs]",
                 bestMs in minHeardMs..maxHeardMs)
@@ -1344,7 +1344,7 @@ class EngineEntryCoordinatorTest {
                         onBoundaryFallback = { i, ms, id, f, end -> boundaryFallbacks += "switchB:$i/$ms/$id/$f/$end" },
                         commit = { next, _, exoPlayer, savedVolume ->
                             exoPauseCallsBeforeCommit = fakeExoState.pauseCalls
-                            commitPosDiffMs = next.currentPosition - exoPlayer.currentPosition
+                            commitPosDiffMs = next.rawPositionMs - exoPlayer.currentPosition
                             exoPosAtCommitMs = exoPlayer.currentPosition.toDouble()
                             savedExoVolumeAtCommit = savedVolume
                             heardFrameIndexAtCommit = heardPcm.size
