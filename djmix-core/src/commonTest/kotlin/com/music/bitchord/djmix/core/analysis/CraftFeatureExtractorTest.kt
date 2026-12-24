@@ -154,6 +154,57 @@ class CraftFeatureExtractorTest {
     }
 
     @Test
+    fun aDownbeatOnItsOwnAttackIsNotHeldFromTheLouderWordBefore() {
+        // 50 fps voice presence, milliseconds. A louder syllable peaks at 300 ms, releases to a
+        // valley at 500 ms and a softer new syllable attacks from the downbeat at 500 ms.
+        val attack = FloatArray(50) { i ->
+            val t = i * 20
+            when {
+                t < 180 -> 0f
+                t <= 300 -> .45f * (t - 180) / 120f
+                t <= 500 -> .45f - (.45f - .18f) * (t - 300) / 200f
+                t <= 560 -> .18f + (.34f - .18f) * (t - 500) / 60f
+                t <= 700 -> .34f - (.34f - .04f) * (t - 560) / 140f
+                else -> .04f
+            }
+        }
+        val beatMs = 500L
+        assertTrue(CraftFeatureExtractor.voiceAttackBoundary(attack, 500L, beatMs), "valley then rise at the downbeat")
+        assertTrue(!CraftFeatureExtractor.voiceAttackBoundary(attack, 320L, beatMs), "held loud voice is not an attack")
+        // Plain release: the louder word falls away and nothing new is sung.
+        val release = FloatArray(50) { i -> if (i * 20 <= 300) .45f else if (i * 20 <= 500) .45f - .45f * (i * 20 - 300) / 200f else 0f }
+        assertTrue(!CraftFeatureExtractor.voiceAttackBoundary(release, 500L, beatMs), "a release without a new attack is not one")
+    }
+
+    @Test
+    fun aDownbeatAttackKeepsItsGridCutInTheReservedSlot() {
+        // Repeating groove, five complete phrases: four quiet bars and the ad-lib phrase whose
+        // softer downbeat attack follows a louder pickup syllable in the same bar. The louder
+        // pickup syllable makes the reserved isolated slot want the bar; it must keep the
+        // downbeat cut on the grid rather than being moved into the pickup.
+        val song = List(48) { bar -> Bar(chord = if (bar >= 24) 0 else bar / 4, kick = if (bar >= 24) .5 else 0.0, hats = if (bar >= 24) .2 else .02) }
+        val pcm = render(song)
+        val vocal = FloatArray(pcm.size * 50 / rate) { i ->
+            val t = i * 20L
+            val beat = t % 500L
+            when {
+                t < 24_000L -> 0f
+                // The last bar of each phrase ends in a louder pickup word, the next bar starts with a softer downbeat attack.
+                (t / 2000L) % 4L == 3L && t % 2000L in 1500L until 2000L -> .45f
+                beat < 150L -> .34f * (beat + 30) / 180f
+                else -> .10f
+            }
+        }
+        val loops = assertNotNull(extract(pcm, vocal)).loops
+        val reserved = loops.lastOrNull()
+        assertNotNull(reserved, "an isolated ad-lib slot is reserved: $loops")
+        assertTrue(reserved.barBarsWholeGrid(), "bar-aligned reserved slot stays on grid: $reserved")
+    }
+
+    private fun com.music.bitchord.djmix.core.contracts.HookLoop.barBarsWholeGrid(): Boolean =
+        startBeatInBar == 0 && beatStartMs < 0 && startMs % 2000L == 0L && endMs % 2000L == 0L
+
+    @Test
     fun shortOrNotFourFourGivesNothing() {
         val song = List(48) { Bar(0, .5, .1) }
         assertNull(extract(render(song), beatsPerBar = 3))

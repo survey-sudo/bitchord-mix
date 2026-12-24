@@ -2,6 +2,7 @@ package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.*
 import com.music.bitchord.djmix.core.planner.maestro.SessionPacer
+import com.music.bitchord.djmix.core.analysis.CraftFeatureExtractor
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.abs
 
@@ -127,7 +128,11 @@ internal object CraftPlanner {
         val plo = ((startMs - beatMs) / 20).toInt().coerceIn(0, v.size)
         for (i in plo until lo) if (v[i] > prePeak) prePeak = v[i]
         fun clamp01(x: Float) = x.coerceIn(0f, 1f)
-        return clamp01(1f - end / .35f) * clamp01(peak / .30f) * clamp01(1f - start150 / maxOf(prePeak, .30f))
+        // Same entry rule as the detector: a start on a new voice attack (clear valley, then
+        // rise) is not held material from the louder syllable before it.
+        val entry = if (CraftFeatureExtractor.voiceAttackBoundary(v, startMs, beatMs.toLong())) 1f
+            else clamp01(1f - start150 / maxOf(prePeak, .30f))
+        return clamp01(1f - end / .35f) * clamp01(peak / .30f) * entry
     }
 
     fun loopIsolation(track: TrackAnalysisV3, loop: HookLoop): Float =
