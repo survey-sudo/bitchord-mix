@@ -61,7 +61,7 @@ internal object CraftCurves {
     private const val HOOK_IN_LPF_LOOP_HZ = 650.0
     private const val HOOK_IN_LPF_MID_HZ = 1800.0
     private const val HOOK_IN_LPF_LATE_HZ = 7000.0
-    private const val HOOK_HPF_OPEN_HZ = 12.0
+    private const val HOOK_HPF_OPEN_HZ = 20.0
     private const val HOOK_BASS_SWAP_BARS = 1.5
     private const val HOOK_OUT_HPF_MID_HZ = 150.0
     private const val HOOK_OUT_HPF_LATE_HZ = 260.0
@@ -474,7 +474,11 @@ internal object CraftCurves {
             val (t1, hz1) = anchors[i - 1]
             val (t2, hz2) = anchors[i]
             if (t2 <= t1 + 1e-9) continue
-            if (time <= t2) return hz1 * (hz2 / hz1).pow(((time - t1) / (t2 - t1)).coerceIn(0.0, 1.0))
+            if (time <= t2) {
+                val u = ((time - t1) / (t2 - t1)).coerceIn(0.0, 1.0)
+                // A zero start (muted splice) rises linearly into the first log segment.
+                return if (hz1 <= 0.0) hz1 + (hz2 - hz1) * u else hz1 * (hz2 / hz1).pow(u)
+            }
         }
         return anchors.last().second
     }
@@ -697,10 +701,12 @@ internal object CraftCurves {
             return clean(points, release)
         }
         // B swells in under A during the pre-roll, sits just under the loop, and reaches full
-        // level four loop bars in -- no gain step at the landing.
+        // level four loop bars in -- no gain step at the landing. B starts muted at the splice
+        // and reaches its entry swell within 20 ms (the splice guard requires silence at t=0).
         val l = t.loopStart
         val anchors = listOf(
-            0.0 to 10.0.pow(HOOK_IN_GAIN_ENTRY_DB / 20.0),
+            0.0 to 0.0,
+            0.020 to 10.0.pow(HOOK_IN_GAIN_ENTRY_DB / 20.0),
             (l - t.bar).coerceAtLeast(0.0) to 10.0.pow(HOOK_IN_GAIN_P_REROLL_DB / 20.0),
             l to 10.0.pow(HOOK_IN_GAIN_LOOP_DB / 20.0),
             minOf(strike, l + 4 * t.bar) to 1.0,

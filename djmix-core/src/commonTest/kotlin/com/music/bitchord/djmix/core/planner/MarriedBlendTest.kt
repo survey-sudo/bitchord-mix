@@ -235,7 +235,8 @@ class MarriedBlendTest {
         val candidates = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
         val plan = candidates.first { it.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP }
         val clock = assertNotNull(BlendTempoClock.from(plan))
-        assertEquals(4.0, clock.advance(DeckTarget.OUT, clock.releaseSeconds) / 4.8, .00001)
+        // Eight loop bars plus the four-bar muffled pre-roll: twelve bars of source advance.
+        assertEquals(6.0, clock.advance(DeckTarget.OUT, clock.releaseSeconds) / 4.8, .00001)
         assertEquals(drop.timeMs, plan.incomingAt((plan.swapDownbeatMs - plan.frozenExitMs).toDouble()))
         assertTrue(candidates.any { it.choreography?.craft?.move == CraftMove.MARRIED })
         assertTrue(CraftPlanner.hooks(out.copy(craft = bars.copy(loops = listOf(hook.copy(vocalClosure = 0f)))),
