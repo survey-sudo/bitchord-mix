@@ -1631,6 +1631,12 @@ void scheduledLoopRepeats(int rate) {
     const float noDuck = hd.first * wi + tl.first * wt;
     assert(std::abs(sl - noDuck) > .05f);  // prepared low band ducked the tail
     std::printf("stem-mix seam duck: %.4f vs unducked %.4f\n", sl, noDuck);
+    // stemGuide (gain-steering) ducks the same tail, scaled by the stem's low share.
+    const auto guide = sdeck.stemGuide(1, seamMid, seam, 0.0);
+    const auto gHead = sdeck.stemAt(1, hi), gTail = sdeck.stemAt(1, ta);
+    const float guideNoDuck = gHead.left * wi + gTail.left * wt;
+    assert(std::abs(guide.left - guideNoDuck) > .02f);
+    std::printf("stem-guide seam duck: %.4f vs unducked %.4f\n", guide.left, guideNoDuck);
   }
   std::printf("scheduled riser-chop: restarts at attack, seam step %.4f vs hard %.4f\n", seamStep, hardStep);
 }
