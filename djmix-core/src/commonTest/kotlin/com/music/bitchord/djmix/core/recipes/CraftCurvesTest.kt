@@ -372,20 +372,12 @@ class CraftCurvesTest {
             val lowB = bands(curves, DeckTarget.IN).getValue(Vc109LaneKind.LR4_LOW_GAIN)
             var t = 0.0
             while (t <= curves.release + 1e-9) {
-                if (craft.move == CraftMove.HOOK_BUILD_DROP) {
-                    assertEquals(1.0, at(lowA, t), 1e-4, "$craft tail $tail A low band whole at $t")
-                } else {
-                    val sum = at(lowA, t) + at(lowB, t)
-                    assertTrue(sum <= 1.000001, "$craft tail $tail low sum $sum at $t")
-                }
+                val sum = at(lowA, t) + at(lowB, t)
+                assertTrue(sum <= 1.000001, "$craft tail $tail low sum $sum at $t")
                 t += .005
             }
             assertEquals(1.0, at(lowB, curves.strike), 1e-4, "$craft tail $tail B bass full on strike")
-            if (craft.move == CraftMove.HOOK_BUILD_DROP) {
-                assertEquals(1.0, at(lowA, curves.strike), 1e-4, "$craft tail $tail A bands whole on strike (HPF lane thins)")
-            } else {
-                assertEquals(0.0, at(lowA, curves.strike), 1e-4, "$craft tail $tail A bass gone on strike")
-            }
+            assertEquals(0.0, at(lowA, curves.strike), 1e-4, "$craft tail $tail A bass gone on strike")
             assertEquals(1.0, at(curves.fader(DeckTarget.IN), curves.strike), 1e-4, "$craft tail $tail B full on strike")
             val outFader = curves.fader(DeckTarget.OUT)
             assertEquals(0.0, at(outFader, curves.release), 1e-6, "$craft tail $tail A silent at release")
@@ -547,10 +539,10 @@ class CraftCurvesTest {
         val lowB = bands(curves, DeckTarget.IN).getValue(Vc109LaneKind.LR4_LOW_GAIN)
         assertEquals(0.0, at(lowB, loopStart), 1e-4, "B bass still out as the loop starts")
         assertEquals(1.0, at(lowB, loopStart + 1.5 * bar), 1e-3, "B bass in after the swap bars")
-        assertEquals(1.0, at(lowA, loopStart + 1.5 * bar), 1e-3, "A bands stay whole; its HPF lane thins the bass")
+        assertEquals(0.0, at(lowA, loopStart + 1.5 * bar), 1e-3, "A bass handed over")
         var t = 0.0
         while (t <= curves.release + 1e-9) {
-            assertEquals(1.0, at(lowA, t), 1e-4, "A low band whole at $t")
+            assertTrue(at(lowA, t) + at(lowB, t) <= 1.000001, "dual bass at $t")
             t += .01
         }
         val outFader = curves.fader(DeckTarget.OUT)

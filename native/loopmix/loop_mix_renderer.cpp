@@ -2911,9 +2911,10 @@ void Renderer::renderDeck(Deck& deck, int64_t frame, int frames) {
           r = loR + midR * midLin + hiR * highLin;
         }
       }
-      // Riser-chop outgoing voice rides whole-band: the HPF lane does the thinning, and
-      // even unity LR4 bands smear the loop attack through crossover phase.
-      if ((club.isolatorEnabled || deck.dynamicLr4) && !(index == 0 && !deck.schedEnds.empty())) {
+      // Hook-and-drop outgoing voice rides whole-band (asymmetric long seam shape):
+      // the HPF lane does the thinning, and even unity LR4 bands smear the loop
+      // attack through crossover phase. Band lanes still describe the sim's energy.
+      if ((club.isolatorEnabled || deck.dynamicLr4) && !(index == 0 && club.microCrossfadeMs > 32.0)) {
         auto gains = club.bandGains;
         for (size_t band = 0; band < gains.size(); ++band)
           if (!deck.lr4Gain[band].empty()) gains[band] = deck.lr4Gain[band].clubGainAt(tMix) *

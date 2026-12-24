@@ -220,9 +220,6 @@ internal object CraftCurves {
         if (craft.move == CraftMove.HOOK_BUILD_DROP) {
             val l = t.loopStart
             val swapEnd = l + HOOK_BASS_SWAP_BARS * t.bar
-            // Outgoing keeps its full band complement under the loop (the HPF lane does the
-            // thinning, as in the reference build); only the incoming bass swaps in.
-            if (deck == DeckTarget.OUT) return clean(listOf(0.0 to 1f, exchange to 1f, t.release to 1f), t.release)
             return clean(curveTimes(t.release, 0.0, l, swapEnd, exchange, t.release).map { time ->
                 time to bassShare(deck, time, t, craft, exchange).toFloat()
             }, t.release)
@@ -419,8 +416,7 @@ internal object CraftCurves {
                 // Deck A's carry low-pass concentrates energy near 150-400 Hz, so retire its low-mid
                 // with its bass at landing. Deck B keeps its low-mid body during tease; LR4Isolator's
                 // low-cut sub-kill removes the <150 Hz crossover skirt without hollowing 350-650 Hz.
-                val share = if (deck == DeckTarget.OUT && kind == Vc109LaneKind.LR4_LOW_MID_GAIN &&
-                    craft.move != CraftMove.HOOK_BUILD_DROP)
+                val share = if (deck == DeckTarget.OUT && kind == Vc109LaneKind.LR4_LOW_MID_GAIN)
                     bassShare(deck, time, t, craft) else 1.0
                 time to (value * share).toFloat()
             }, t.release)
