@@ -1717,7 +1717,15 @@ internal object ClubEnginePlanner {
         val preferredMinimum = (out.durationMs * .74).roundToLong()
         val phraseMinimum = context.outroSectionStartMs?.let { minOf(preferredMinimum, it) } ?: preferredMinimum
         val preferredMaximum = (out.durationMs * .90).roundToLong()
-        val minimum = if (compact || trueDD) hardFloor else maxOf(hardFloor, phraseMinimum,
+        // A true double drop starts before A's verified drop by construction (the strike is
+        // that drop, and A then plays 12 bars past it), so the generic exit floors that keep
+        // blends out of the final peak span (exitFloorMs on minSafeExitMs, structureless
+        // finished-material) would veto the reference pair outright (s08: floor 163400 vs
+        // exit 128617). The physical floors (commit lead, absolute 62%, decode range) stay.
+        val trueDDFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS,
+            request.minExitMs ?: 0, previousHandoffExitFloorMs(request), absoluteExitFloor(out),
+            request.outDecodeRangeMs?.startMs ?: 0)
+        val minimum = if (trueDD) trueDDFloor else if (compact) hardFloor else maxOf(hardFloor, phraseMinimum,
             if (modern) 0 else minOf((economyFloor - lead).roundToLong(), preferredMaximum))
         val outEnd = context.outEnd
         val inEnd = context.inEnd
