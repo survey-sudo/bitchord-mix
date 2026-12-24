@@ -129,6 +129,51 @@ class StemCache(
     }
 
     /**
+     * Rate-agnostic variant of [hasCoverage]: true when a cached region of
+     * [trackId]/[tag] at ANY sample rate contains [startSec]..[endSec]. The query
+     * is converted to samples at each candidate key's own rate, so containment
+     * stays exact sample arithmetic per entry. For lanes that must ask before
+     * decoding (and therefore before the source rate is known): the boundary
+     * separator caches under the plain track id at the decoded source rate.
+     * Tag-scoped like [hasCoverage], so a four-stem tag admits only four-stem
+     * entries by construction (two-stem entries live under the legacy tag);
+     * memory entries additionally require stemCount 4. Exact reuse still
+     * verifies the caller's dry samples in [lookup].
+     */
+    fun hasCoverageAnyRate(trackId: String, tag: String, startSec: Double, endSec: Double): Boolean {
+        if (!startSec.isFinite() || !endSec.isFinite() || endSec <= startSec) return false
+        synchronized(memory) {
+            for (entry in memory.values) {
+                val key = entry.key
+                if (entry.stemCount != 4 || key.trackId != trackId || key.tag != tag || key.sampleRate <= 0) continue
+                val start = StemMath.samplesAt(startSec, key.sampleRate)
+                val length = StemMath.samplesAt(endSec, key.sampleRate) - start
+                if (length > 0L && length <= Int.MAX_VALUE && contains(key, start, length.toInt())) return true
+            }
+        }
+        val dir = directory() ?: return false
+        val head = "${trackHash(trackId)}_${tag}_"
+        val files = dir.listFiles { file -> file.name.startsWith(head) && file.name.endsWith(SUFFIX) }
+            ?: return false
+        for (file in files) {
+            val parts = file.name.removePrefix(head).removeSuffix(SUFFIX).split('_')
+            if (parts.size != 3) continue
+            val rate = parts[0].toIntOrNull() ?: continue
+            val cachedStart = parts[1].toLongOrNull() ?: continue
+            val cachedFrames = parts[2].toIntOrNull() ?: continue
+            if (rate <= 0) continue
+            val start = StemMath.samplesAt(startSec, rate)
+            val length = StemMath.samplesAt(endSec, rate) - start
+            if (length <= 0L || length > Int.MAX_VALUE) continue
+            val key = Key(trackId, tag, rate, cachedStart, cachedFrames)
+            if (!contains(key, start, length.toInt())) continue
+            if (!diskHeaderValid(file, rate, cachedStart, cachedFrames)) continue
+            return true
+        }
+        return false
+    }
+
+    /**
      * Latest end (track seconds) of any cached region of [trackId]/[tag]/[sampleRate] that contains
      * [startSec]..[startSec] + [spanSec], or null when none does. A planning probe like [hasCoverage]:
      * it lets a prefetch continue from what earlier, differently aligned regions already cover
