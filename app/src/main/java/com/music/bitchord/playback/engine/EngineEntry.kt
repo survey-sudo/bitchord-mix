@@ -36,6 +36,15 @@ internal data class EngineEntryState(
     val needsExoSource: Boolean = false,
 )
 
+/** A fresh item may be entered directly only before it has been heard past this grace. Past it the
+ *  item is treated as heard even while ExoPlayer is momentarily not playing (paused for a call,
+ *  rebuffering): direct entry then would stop ExoPlayer and cold-start or strand the engine, so
+ *  entry stands down and the mid-song switch takes over when playback resumes. One shared rule for
+ *  the production verdict, the coordinator gate and the tests. */
+internal const val ENGINE_ENTRY_DIRECT_GRACE_MS = 250L
+
+internal fun directEntryAllowedAt(positionMs: Long): Boolean = positionMs < ENGINE_ENTRY_DIRECT_GRACE_MS
+
 /** [reason] is null when entry is allowed. A [transient] refusal can clear within the same item (an
  * open source upgrade, a legacy phase winding down, a version swap finishing); the entry coordinator
  * re-asks when an event clears it. Non-transient refusals are not retried for this item. */

@@ -92,6 +92,8 @@ import com.music.bitchord.playback.engine.SettingsYield
 import com.music.bitchord.playback.engine.engineEntryVerdict
 import com.music.bitchord.playback.engine.engineSettingsRefusal
 import com.music.bitchord.playback.engine.engineSettingsYield
+import com.music.bitchord.playback.engine.directEntryAllowedAt
+import com.music.bitchord.playback.engine.ENGINE_ENTRY_DIRECT_GRACE_MS
 import com.music.bitchord.playback.engine.tapeRefusal
 import com.music.bitchord.playback.djmix.DevOverrides
 import com.music.bitchord.playback.cast.CastController
@@ -872,9 +874,10 @@ class PlaybackService : MediaLibraryService() {
             legacyPhase = controller?.legacyPhaseName(),
             versionSwapActive = versionSwapJob?.isActive == true,
             speakersActive = speakers.active,
-            // Before [ENGINE_ENTRY_AUDIBLE_GRACE_MS] entry hands over directly; past it (or after a slow
-            // tape preflight) mid-song entry pre-warms a second engine over ExoPlayer instead of cutting it.
-            itemAudibleMs = if (allowAudible) null else exo?.takeIf { it.isPlaying && it.currentPosition >= ENGINE_ENTRY_AUDIBLE_GRACE_MS }?.currentPosition,
+            // Before the direct-entry grace entry hands over directly; past it the item counts as
+            // heard even while ExoPlayer is momentarily not playing (call, rebuffer, pause), so
+            // direct entry stands down and the mid-song switch retries when playback resumes.
+            itemAudibleMs = if (allowAudible) null else exo?.takeIf { !directEntryAllowedAt(it.currentPosition) }?.currentPosition,
             // Only the item being entered: the engine checks and hands back a next item that needs Exo itself.
             needsExoSource = exo?.currentMediaItem?.let(::needsExoSource) == true,
         ))
@@ -886,6 +889,7 @@ class PlaybackService : MediaLibraryService() {
         canConsiderEntry = {
             engine == null && !returningToExo && DevOverrides.engineAutomix && AppSettings.smartFadeEnabled.value
         },
+        canDirectEnter = { directEntryAllowedAt(it.currentPosition) },
         verdictFor = { mediaId, allowAudible ->
             engineEntryVerdictFor(
                 EngineEntryTarget(mediaId, player?.currentMediaItemIndex ?: 0, SystemClock.uptimeMillis()),
@@ -13242,7 +13246,7 @@ class PlaybackService : MediaLibraryService() {
         const val ENGINE_HANDBACK_READY_MS = 3_000L
         const val ENGINE_REFUSED_MAX = 64
         /** Fresh-boundary grace so an async tapeRefusal check does not lose to ExoPlayer reaching positionMs=0. */
-        const val ENGINE_ENTRY_AUDIBLE_GRACE_MS = 250L
+        const val ENGINE_ENTRY_AUDIBLE_GRACE_MS = ENGINE_ENTRY_DIRECT_GRACE_MS
         const val MID_SONG_MIN_REMAINING_MS = 20_000L
         const val MID_SONG_CROSSFADE_MARGIN_MS = 5_000L
         const val ENGINE_BREAKER_FAILURES = 3

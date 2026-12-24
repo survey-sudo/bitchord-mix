@@ -272,7 +272,7 @@ class EngineEntryCoordinatorTest {
         var directCalls = 0
         var midCalls = 0
         val exo = FakeExoState().also {
-            it.setQueue(listOf(item("ea"), item("eb")), 0, 400L)
+            it.setQueue(listOf(item("ea"), item("eb")), 0, 100L)
             it.playing = false
             it.playWhenReady = false
         }
@@ -289,7 +289,7 @@ class EngineEntryCoordinatorTest {
                     breakerOpen = false, bitPerfectOff = true, engineActive = false,
                     targetMediaId = target, currentMediaId = exo.items.getOrNull(exo.index)?.mediaId,
                     controllerReady = true, legacyPhase = phase, versionSwapActive = false, speakersActive = false,
-                    itemAudibleMs = if (!allowAudible && exo.playing) exo.posMs else null,
+                    itemAudibleMs = if (!allowAudible && !directEntryAllowedAt(exo.posMs)) exo.posMs else null,
                 ))
             },
             preflight = { _, _ -> null },
@@ -723,6 +723,95 @@ class EngineEntryCoordinatorTest {
             switchEngine?.pause()
             rig.fakeExoState.focusLossPause()
             c.wake()
+        }
+    }
+
+    // ---- Finding 1: a heard song must never be direct-entered just because Exo is momentarily
+    // not playing (call/focus loss/rebuffer/pause during prewarm). Stand down; retry when playing. ----
+
+    @Test fun focusLossDuringPrewarmStandsDownUntilFocusReturns() {
+        runStandDownDuringHeldPrewarm { rig, c ->
+            rig.fakeExoState.focusLossPause() // Exo still owns focus handling during warm-up
+            c.wake()
+        }
+    }
+
+    @Test fun rebufferDuringPrewarmStandsDownUntilPlayingAgain() {
+        runStandDownDuringHeldPrewarm { rig, c ->
+            rig.fakeExoState.playing = false // buffering: playWhenReady stays true
+            c.wake()
+        }
+    }
+
+    private fun runStandDownDuringHeldPrewarm(trigger: (Rig, EngineEntryCoordinator) -> Unit) {
+        val rig = Rig()
+        try {
+            val gate = newDecodeGate()
+            rig.decodeGate = gate
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(15)
+            assertNotNull("switch should be warming before the trigger", rig.lastSwitchEngine)
+            assertNull(rig.activeEngine)
+
+            trigger(rig, c)
+            gate.countDown()
+            rig.decodeGate = null
+            rig.pumpTicks(40)
+            assertNull("heard song must not be direct-entered while Exo is momentarily not playing", rig.activeEngine)
+            assertEquals("Exo must not be stopped by a stand-down pass", 0, rig.fakeExoState.stopCalls)
+            assertEquals("Exo queue must survive a stand-down pass", 2, rig.fakeExoState.items.size)
+            assertFalse(rig.fakeExoState.tornDown)
+
+            // Playback/focus returns: the next wake runs the mid-song switch, not a direct entry.
+            rig.fakeExoState.playing = true
+            rig.fakeExoState.playWhenReady = true
+            c.wake()
+            rig.pumpUntil("mid-song takeover after playback resumes", maxTicks = 1_200) { rig.activeEngine != null }
+            assertTrue("resumed entry must be the gapless mid-song switch", rig.fakeExoState.tornDown)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun pausedHeardSongStandsDownUntilPlayed() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            rig.fakeExoState.pause() // song already heard (600 ms), now paused
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(30)
+            assertNull("paused heard song must stand down, not direct-enter", rig.activeEngine)
+            assertEquals(0, rig.fakeExoState.stopCalls)
+            assertEquals(2, rig.fakeExoState.items.size)
+
+            rig.fakeExoState.playing = true
+            rig.fakeExoState.playWhenReady = true
+            c.wake()
+            rig.pumpUntil("mid-song takeover once played", maxTicks = 1_200) { rig.activeEngine != null }
+            assertTrue("played entry must use the mid-song switch", rig.fakeExoState.tornDown)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun pausedFreshSongStillDirectEntersBeforeAudible() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 100L)
+            rig.fakeExoState.playing = false
+            rig.fakeExoState.playWhenReady = false
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("paused fresh entry before audible", maxTicks = 600) { rig.activeEngine != null }
+            assertFalse("fresh paused entry uses the direct path", rig.fakeExoState.tornDown)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
         }
     }
 
@@ -1382,7 +1471,8 @@ class EngineEntryCoordinatorTest {
             return EngineEntryCoordinator(
                 scope = scope,
                 exoProvider = { exo },
-                canConsiderEntry = { activeEngine == null && automixOn && routeOk && fakeExoState.isPlayingProxy() },
+                canConsiderEntry = { activeEngine == null && automixOn && routeOk },
+                canDirectEnter = { directEntryAllowedAt(it.currentPosition) },
                 verdictFor = { target, allowAudible ->
                     val cur = fakeExoState.items.getOrNull(fakeExoState.index)
                     engineEntryVerdict(EngineEntryState(
@@ -1390,7 +1480,7 @@ class EngineEntryCoordinatorTest {
                         breakerOpen = false, bitPerfectOff = true, engineActive = activeEngine != null,
                         targetMediaId = target, currentMediaId = cur?.mediaId, controllerReady = true,
                         legacyPhase = legacyPhase, versionSwapActive = versionSwap, speakersActive = false,
-                        itemAudibleMs = if (!allowAudible && fakeExoState.playing && fakeExoState.posMs >= 250L)
+                        itemAudibleMs = if (!allowAudible && !directEntryAllowedAt(fakeExoState.posMs))
                             fakeExoState.posMs else null,
                         needsExoSource = cur?.mediaId in needsSourceIds,
                     ))

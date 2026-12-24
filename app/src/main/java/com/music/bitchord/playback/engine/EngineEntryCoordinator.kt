@@ -272,6 +272,8 @@ internal class EngineEntryCoordinator(
     private val scope: CoroutineScope,
     private val exoProvider: () -> ExoPlayer?,
     private val canConsiderEntry: () -> Boolean,
+    /** Shared heard-song gate for the direct branch; defaults to the one production rule. */
+    private val canDirectEnter: (ExoPlayer) -> Boolean = { directEntryAllowedAt(it.currentPosition) },
     private val verdictFor: (targetMediaId: String, allowAudible: Boolean) -> EngineEntryVerdict,
     private val preflight: suspend (MediaItem, Boolean) -> String?,
     private val streamAllowed: (MediaItem) -> Boolean,
@@ -394,7 +396,10 @@ internal class EngineEntryCoordinator(
                 awaitUpgradeLookup(id)
                 if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
             }
-            if (verdictFor(id, false).reason == null) {
+            // Never direct-enter a song already heard past the grace, even if ExoPlayer is
+            // momentarily not playing (call, rebuffer, pause): stand down here and let the
+            // mid-song branch retry when playback resumes.
+            if (verdictFor(id, false).reason == null && canDirectEnter(exo)) {
                 val failure = directEnter(exo)
                 if (failure == null) {
                     lastNoteKey = null
