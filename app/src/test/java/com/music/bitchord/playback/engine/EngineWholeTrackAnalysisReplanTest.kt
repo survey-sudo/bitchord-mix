@@ -131,7 +131,9 @@ class EngineWholeTrackAnalysisReplanTest {
         check(committedSeen) { "never observed the native commit\n${r.dump()}" }
         check(r.count("HANDOVER") > 0 && r.player.currentMediaItem?.mediaId == "song1") { "never crossed\n${r.dump()}" }
         assertEquals("heard through the complete handover", CAPTURED_FRAMES * 2, pcm.count)
-        val names = setOf("SCRIPT_ARMED", "SCRIPT_COMMITTED", "SCRIPT_STARTED", "FIRST_IN_AUDIBLE", "HANDOVER",
+        // The initial arm receipt's frame and even its diagnostic kind/variant depend on whether the main
+        // coroutine has installed the anchor yet. Script identity/geometry are on the commit/start/handover lines.
+        val names = setOf("SCRIPT_COMMITTED", "SCRIPT_STARTED", "FIRST_IN_AUDIBLE", "HANDOVER",
             "SCRIPT_ENDED", "DECK_ROLES_SWAPPED", "TAKEOVER_SHOWN")
         // The initial arm receipt records when the render loop dequeued preparation; that varies with startup
         // scheduling. Keep script identity, origin/horizon, state transitions and terminal metadata.
@@ -166,6 +168,7 @@ class EngineWholeTrackAnalysisReplanTest {
         val detail = "\nbaseline: ${brief(base)}\nother:    ${brief(other)}"
         assertEquals("$label plan$detail", plan, other.planAtCommit)
         assertEquals("$label generation$detail", base.genAtCommit, other.genAtCommit)
+        assertEquals("$label arm receipts$detail", 1, other.armed.size)
         assertEquals("$label committed frames$detail", base.committed, other.committed)
         assertEquals("$label started frames$detail", base.started, other.started)
         assertEquals("$label handover frames$detail", base.handover, other.handover)
