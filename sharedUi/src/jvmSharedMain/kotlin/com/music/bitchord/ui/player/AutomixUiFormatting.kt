@@ -264,6 +264,10 @@ fun automixReceiptRows(
             }
         }
     }
+    // Played straight through: a planned move that never sounded must not be listed.
+    if (receipt?.dspAssist == com.music.bitchord.playback.smart.AutomixDspAssist.GAPLESS) {
+        return listOf(AutomixReceiptRow("Move", "No mix, straight into the next song"))
+    }
     val plannedMove = receipt?.move?.trim().orEmpty().ifBlank {
         inspector?.honestMoveName?.trim().orEmpty().ifBlank {
             inspector?.recipeName?.trim().orEmpty().ifBlank { "—" }

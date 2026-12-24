@@ -143,6 +143,11 @@ class AutomixReceiptUiTest {
         assertEquals("15.0 s", fallbackRows["Crossfade that played"])
         assertFalse(fallbackRows.containsKey("Both together"))
         assertFalse(fallbackRows.containsKey("How it was blended"))
+        // Straight through (cooling down or a clean cut): the planned move never sounded.
+        val straightRows = automixReceiptRows(
+            receipt.copy(dspAssist = AutomixDspAssist.GAPLESS), inspector = null,
+        ).associate { it.label to it.value }
+        assertEquals(mapOf("Move" to "No mix, straight into the next song"), straightRows)
         assertEquals("—", formatReceiptOverlapMs(null))
         assertEquals("0.0 s", formatReceiptOverlapMs(0L))
 
