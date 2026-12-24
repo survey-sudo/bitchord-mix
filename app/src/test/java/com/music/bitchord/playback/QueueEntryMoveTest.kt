@@ -87,7 +87,7 @@ class QueueEntryMoveTest {
     }
 
     private fun newFacade(delegate: Player): StableSessionPlayer<Player> {
-        val facade = StableSessionPlayer(
+        val facade = StableSessionPlayer<Player>(
             ForwardingPlayer(delegate),
             artwork = { metadata ->
                 val url = metadata.artworkUri?.toString()
