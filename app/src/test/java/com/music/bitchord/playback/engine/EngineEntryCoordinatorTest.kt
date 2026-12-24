@@ -612,6 +612,30 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    @Test fun sleepTimerFlipDuringRampIsDeliveredToCommittedEngine() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            var fired = false
+            rig.rampHook = {
+                fired = true
+                // "Pause after this song" flips while the takeover is pending: the armed mix
+                // into B must be withdrawn at commit, before it can ever play.
+                rig.sleepAfterTrack = true
+            }
+            c.start("ea", 0)
+            rig.pumpFineUntil(20_000) { fired || rig.activeEngine != null }
+            assertTrue("ramp phase was never reached", fired)
+            rig.pumpUntil("engine takeover after sleep-timer flip", maxTicks = 900) { rig.activeEngine != null }
+            assertNull("pending stop-after-track must withdraw the armed mix at commit",
+                rig.activeEngine!!.planId())
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
     // ---- Q3: order near planned mix / end of song ----
 
     @Test fun nearSongEndNeverStartsMidSongTakeoverAndLeavesExoBoundaryIntact() {
@@ -1412,6 +1436,7 @@ class EngineEntryCoordinatorTest {
         var maxPrewarmThreads = -1
         var mixFromFrames = 518_400L
         var commitRefused = false
+        var sleepAfterTrack = false
         private var lastAudioNs = System.nanoTime()
         private var lastLooperMs = 0L
 
@@ -1650,6 +1675,7 @@ class EngineEntryCoordinatorTest {
                         alignAttempts = 12,
                         minRemainingMs = 20_000L,
                         seekEpoch = { fakeExoState.seekEpoch },
+                        stopAfterTrackPending = { sleepAfterTrack },
                     )
                     midSongInFlight++
                     try {

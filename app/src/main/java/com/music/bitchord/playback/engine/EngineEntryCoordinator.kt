@@ -56,6 +56,8 @@ internal class EngineMidSongSwitch(
     private val setExoFocusHandling: (Boolean) -> Unit = {},
     private val configureDsp: (DspChain) -> Unit = {},
     private val seekEpoch: () -> Long = { 0L },
+    /** Live "pause after this track" state, read at commit: flips during the pending switch never reach the new engine through any other path. */
+    private val stopAfterTrackPending: () -> Boolean = { false },
 ) {
 
     /** Returns null when the engine took over, or a short refusal code otherwise. */
@@ -201,6 +203,10 @@ internal class EngineMidSongSwitch(
             }
             if (!tookOwnership) return "commit_unavailable"
             committedNow = true
+            // The sleep timer may have flipped while this switch was pending (the service
+            // collector only reaches the installed engine, which did not exist yet): deliver
+            // it now, before any armed mix can play.
+            if (stopAfterTrackPending()) runCatching { next.onStopAfterTrackChanged(true) }
             return null
         } finally {
             if (!committedNow) {

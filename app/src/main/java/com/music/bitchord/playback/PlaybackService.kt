@@ -965,6 +965,7 @@ class PlaybackService : MediaLibraryService() {
                         d.spatial.enabled = AppSettings.spatialAudio.value && !activeTrackIsDolbyAtmos
                     },
                     seekEpoch = { engineEntrySeekEpoch },
+                    stopAfterTrackPending = { SleepTimer.afterTrack.value },
                 ).switch(exo, item)
             }
         },
