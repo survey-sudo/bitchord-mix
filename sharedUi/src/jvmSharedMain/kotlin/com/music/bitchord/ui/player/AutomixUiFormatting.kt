@@ -96,6 +96,33 @@ fun automixChipLabel(
 fun automixStatusPillLabel(status: AutomixStatus?): String? =
     automixStatusPill(status?.verdict)?.label
 
+/** The caption shown while a mix runs: its headline and its tempo/detail line. */
+internal data class AutomixCaptionHeld(val headline: String?, val detail: String?)
+
+/**
+ * What the player caption shows, and the snapshot to hold.
+ *
+ * At the hand-over the live status already describes the *next* pair, while
+ * the mix just landed is still ending. The caption keeps describing the mix
+ * being heard — captured while it was mixing — until that mix is no longer
+ * running, and only then follows the live (next) pair.
+ */
+internal fun automixCaptionDisplay(
+    statusState: String?,
+    inspectorPhase: MixInspectorPhase?,
+    liveHeadline: String?,
+    liveDetail: String?,
+    held: AutomixCaptionHeld?,
+): Pair<AutomixCaptionHeld, AutomixCaptionHeld?> {
+    val mixingNow = statusState == "mixing" || statusState == "echo"
+    if (mixingNow) {
+        val captured = AutomixCaptionHeld(liveHeadline, liveDetail)
+        return captured to captured
+    }
+    if (held != null && inspectorPhase == MixInspectorPhase.RUNNING) return held to held
+    return AutomixCaptionHeld(liveHeadline, liveDetail) to null
+}
+
 data class AutomixReceiptRow(val label: String, val value: String)
 
 /** Short receipt overlap copy; an unmeasured value is shown as absent, never as 0 ms. */

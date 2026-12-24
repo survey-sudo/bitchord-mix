@@ -422,12 +422,29 @@ internal fun AutomixStatusLine(
     // the expanded diagnostics below (behind the tap).
     val chip = rememberAutomixChipLabel(status, inspector)
     val livePill = automixStatusPillLabel(status)
-    val shownChip = livePill ?: chip
+    val liveChip = livePill ?: chip
+    // Held until the mix being heard ends: after the hand-over the live status
+    // already describes the next pair (its tempo numbers included), while the
+    // finished mix is still sounding. See [automixCaptionDisplay].
+    var heldCaption by remember { mutableStateOf<AutomixCaptionHeld?>(null) }
+    val liveDetail = status?.let { current ->
+        val why = automixReasonLine(current)
+        (if (why.isNotEmpty()) "$why · " else "") + current.detail
+    }
+    val (caption, nextHeld) = automixCaptionDisplay(
+        statusState = status?.state,
+        inspectorPhase = inspector?.phase,
+        liveHeadline = liveChip ?: status?.headline ?: fallback,
+        liveDetail = liveDetail,
+        held = heldCaption,
+    )
+    if (heldCaption != nextHeld) heldCaption = nextHeld
+    val shownChip = caption.headline
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .semantics {
-                val visibleLabel = shownChip ?: status?.headline ?: fallback
+                val visibleLabel = shownChip ?: fallback
                 contentDescription = status?.let {
                     val progress = it.progress.takeIf { value -> value.isFinite() && value >= 0f }
                         ?.coerceIn(0f, 1f)?.let { value -> " Progress ${(value * 100f).roundToInt()}%." }.orEmpty()
@@ -447,7 +464,7 @@ internal fun AutomixStatusLine(
             AutomixMark(color = color, progress = status?.progress ?: -1f)
             Spacer(Modifier.width(6.dp))
             Text(
-                text = shownChip ?: status?.headline ?: fallback,
+                text = shownChip ?: fallback,
                 style = textStyle,
                 color = Color.White.copy(alpha = 0.72f),
                 maxLines = 1,
@@ -455,12 +472,10 @@ internal fun AutomixStatusLine(
                 textAlign = TextAlign.Center,
             )
         }
-        val currentStatus = status
-        if (expanded && currentStatus != null) {
+        if (expanded && caption.detail != null) {
             Spacer(Modifier.height(2.dp))
-            val why = automixReasonLine(currentStatus)
             Text(
-                text = (if (why.isNotEmpty()) "$why · " else "") + currentStatus.detail,
+                text = caption.detail,
                 style = textStyle,
                 color = Color.White.copy(alpha = 0.5f),
                 maxLines = 6,
