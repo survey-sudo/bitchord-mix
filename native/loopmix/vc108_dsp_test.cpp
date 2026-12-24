@@ -2094,6 +2094,6 @@ int main() {
   loopMicroCrossfade(rate);
   scheduledLoopRepeats(rate);
   wetMaster(rate);
-  benchmark(rate);
+  if (std::getenv("VC108_SKIP_BENCHMARK") == nullptr) benchmark(rate);
   std::puts("vc110 hard gate 1 passed at 48000 Hz");
 }

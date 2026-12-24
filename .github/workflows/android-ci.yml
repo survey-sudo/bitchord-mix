@@ -136,6 +136,14 @@ jobs:
                 -o /tmp/dj_fx_test
             /tmp/dj_fx_test
           fi
+          echo "--- loopmix vc108 DSP tests (wall-clock benchmark skipped) ---"
+          if [ -f native/loopmix/vc108_dsp_test.cpp ]; then
+            g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
+                native/loopmix/loop_mix_renderer.cpp \
+                native/loopmix/vc108_dsp_test.cpp \
+                -o /tmp/vc108_dsp_test
+            VC108_SKIP_BENCHMARK=1 /tmp/vc108_dsp_test
+          fi
           echo "--- loopmix 48 kHz probe-vs-playback parity ---"
           g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
               native/loopmix/loop_mix_renderer.cpp \
@@ -535,6 +543,14 @@ jobs:
                 native/loopmix/dj_fx_test.cpp \
                 -o /tmp/dj_fx_test
             /tmp/dj_fx_test
+          fi
+          echo "--- loopmix vc108 DSP tests (wall-clock benchmark skipped) ---"
+          if [ -f native/loopmix/vc108_dsp_test.cpp ]; then
+            g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -I native -I native/third_party \
+                native/loopmix/loop_mix_renderer.cpp \
+                native/loopmix/vc108_dsp_test.cpp \
+                -o /tmp/vc108_dsp_test
+            VC108_SKIP_BENCHMARK=1 /tmp/vc108_dsp_test
           fi
           echo "--- loopmix 48 kHz probe-vs-playback parity ---"
           g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
