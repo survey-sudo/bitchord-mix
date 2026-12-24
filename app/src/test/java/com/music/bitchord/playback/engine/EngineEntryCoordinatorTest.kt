@@ -1098,8 +1098,10 @@ class EngineEntryCoordinatorTest {
         val rig = Rig()
         try {
             // Queue restored paused at 30 s: never sounded in this load, playWhenReady=false.
+            // (Loaded paused: isPlaying never true, unlike a user pause after sounding.)
             rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 30_000L)
-            rig.fakeExoState.pause()
+            rig.fakeExoState.playing = false
+            rig.fakeExoState.playWhenReady = false
             val c = rig.coordinator()
             c.start("ea", 0)
             rig.pumpUntil("direct entry for paused never-sounded restored song", maxTicks = 900) { rig.activeEngine != null }
@@ -1175,9 +1177,14 @@ class EngineEntryCoordinatorTest {
 
             rig.fakeExoState.userSeekTo(12_000L)
             c.cancelForTransition()
+            // Exo not playing at wake: takes the cancel-and-relaunch path (join), not wakeAgain.
+            rig.fakeExoState.pause()
             c.wake()
             gate.countDown()
             rig.decodeGate = null
+            rig.fakeExoState.playing = true
+            rig.fakeExoState.playWhenReady = true
+            c.wake()
             rig.pumpUntil("takeover after seek", maxTicks = 1_500) { rig.activeEngine != null }
             assertTrue("a new attempt must not build its engine before the cancelled one is released: ${rig.buildReleaseSnapshots}",
                 rig.buildReleaseSnapshots.size >= 2 && rig.buildReleaseSnapshots.drop(1).all { snap -> snap.all { it } })
@@ -2210,6 +2217,9 @@ class EngineEntryCoordinatorTest {
 
         fun pause() {
             pauseCalls++
+            // Mirrors the service's pause-transition marking: sounding past the grace counts
+            // as heard in this load even if the periodic tick has not fired yet.
+            if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) heardPastGrace = true
             playing = false
             playWhenReady = false
             if (focusHeldByOther) focusLossPaused = true
@@ -2218,6 +2228,7 @@ class EngineEntryCoordinatorTest {
 
         fun focusLossPause() {
             if (handlesFocus) {
+                if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) heardPastGrace = true
                 playing = false
                 playWhenReady = false
             }

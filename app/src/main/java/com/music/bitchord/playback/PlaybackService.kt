@@ -1007,6 +1007,15 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    /** Last isPlaying seen from ExoPlayer, to catch the pause transition itself (the tick may lag it). */
+    private var exoWasPlaying = false
+
+    private fun markHeardPastGraceOnPause(exo: ExoPlayer) {
+        if (exoWasPlaying && exo.currentPosition >= ENGINE_ENTRY_DIRECT_GRACE_MS) {
+            heardPastGraceKey = heardKeyOf(exo)
+        }
+    }
+
     private fun directEntryAllowedFor(exo: ExoPlayer): Boolean = directEntryAllowed(
         positionMs = exo.currentPosition,
         isPlaying = exo.isPlaying,
@@ -1957,7 +1966,11 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             engineEntryCoordinator.wake()
-            player?.takeIf { activePlayer === it }?.let { markHeardPastGrace(it) }
+            player?.takeIf { activePlayer === it }?.let {
+                markHeardPastGrace(it)
+                if (!isPlaying) markHeardPastGraceOnPause(it)
+            }
+            exoWasPlaying = isPlaying && activePlayer === player
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = activePlayer ?: return
