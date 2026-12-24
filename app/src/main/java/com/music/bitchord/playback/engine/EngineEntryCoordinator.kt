@@ -1,0 +1,511 @@
+package com.music.bitchord.playback.engine
+
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import com.music.bitchord.playback.audio.DspChain
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * Takes over an item ExoPlayer is already audibly playing without cutting the music: builds and
+ * pre-warms a paused [EnginePlayer] at volume 0 while ExoPlayer keeps playing and keeps its own audio
+ * focus handling, aligns its position silently, then crossfades over a short equal-power [rampSteps]
+ * × [rampStepMs] window and swaps session ownership in one main-thread [commit]. ExoPlayer only gives
+ * up its focus/noisy handling around the engine's own focus request and gets it back in every exit.
+ * Every failure or cancellation before commit leaves ExoPlayer playing with its volume restored.
+ */
+internal class EngineMidSongSwitch(
+    private val checkStillValid: (ExoPlayer, MediaItem) -> Boolean,
+    private val makeEngine: (
+        fallback: (Int, Long, String?, Boolean) -> Unit,
+        boundaryFallback: (Int, Long, String?, Boolean, Boolean) -> Unit,
+    ) -> Pair<EnginePlayer, DspChain>,
+    private val rememberLengths: (EnginePlayer, ExoPlayer) -> Unit,
+    private val onFallback: (Int, Long, String?, Boolean) -> Unit,
+    private val onBoundaryFallback: (Int, Long, String?, Boolean, Boolean) -> Unit,
+    /** Returns true when ownership actually transferred; false means nothing was mutated and the switch must clean up. */
+    private val commit: (EnginePlayer, DspChain, ExoPlayer, Float) -> Boolean,
+    private val prewarmTimeoutMs: Long = 20_000L,
+    private val primeTimeoutMs: Long = 1_500L,
+    private val alignAttempts: Int = 12,
+    private val positionToleranceMs: Long = 20L,
+    /** Inner target: keep correcting while attempts remain; [positionToleranceMs] is only the accept bound when they run out. */
+    private val alignTightToleranceMs: Long = 8L,
+    private val rampSteps: Int = 5,
+    private val rampStepMs: Long = 5L,
+    private val minRemainingMs: Long = 20_000L,
+    private val setExoFocusHandling: (Boolean) -> Unit = {},
+    private val configureDsp: (DspChain) -> Unit = {},
+    private val seekEpoch: () -> Long = { 0L },
+) {
+
+    /** Returns null when the engine took over, or a short refusal code otherwise. */
+    suspend fun switch(exo: ExoPlayer, item: MediaItem): String? {
+        var committedNow = false
+        var prewarmFailed = false
+        var rampStarted = false
+        var exoFocusHandedOff = false
+        val startSeekEpoch = seekEpoch()
+        // Refreshed at ramp start: prewarm can take seconds, during which the user may change the
+        // volume (or a cancelled previous switch may still be restoring it). The ramp, the commit
+        // and an abort restore must all use the volume Exo has when the ramp actually begins.
+        var exoVolume = exo.volume
+        val wrappedFallback: (Int, Long, String?, Boolean) -> Unit = { i, ms, id, failed ->
+            if (committedNow) onFallback(i, ms, id, failed) else prewarmFailed = true
+        }
+        val wrappedBoundary: (Int, Long, String?, Boolean, Boolean) -> Unit = { i, ms, id, failed, ended ->
+            if (committedNow) onBoundaryFallback(i, ms, id, failed, ended) else prewarmFailed = true
+        }
+        val (next, dsp) = makeEngine(wrappedFallback, wrappedBoundary)
+        try {
+            if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
+            next.repeatMode = exo.repeatMode
+            next.volume = 0f
+            next.playWhenReady = false
+            configureDsp(dsp)
+            rememberLengths(next, exo)
+            next.setMediaItems(queueOf(exo), exo.currentMediaItemIndex, exo.currentPosition)
+            next.prepare()
+
+            val prewarmDeadline = System.currentTimeMillis() + prewarmTimeoutMs
+            while (!next.prewarmSettled && !prewarmFailed) {
+                if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
+                if (!valid(exo, item, startSeekEpoch)) return "no_longer_valid"
+                val remaining = prewarmDeadline - System.currentTimeMillis()
+                if (remaining <= 0L) return "prewarm_timeout"
+                if (!waitForSignal(remaining, next, exo) {
+                        next.prewarmSettled || prewarmFailed || !valid(exo, item, startSeekEpoch)
+                    }
+                ) return "prewarm_timeout"
+            }
+            if (prewarmFailed) return "engine_gave_up"
+            if (!valid(exo, item, startSeekEpoch)) return "no_longer_valid"
+            if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
+            syncQueueTail(next, exo)
+
+            setExoFocusHandling(false)
+            exoFocusHandedOff = true
+            if (!next.acquireFocus()) return "focus_unavailable"
+            next.playWhenReady = true
+            val primeStart = next.rawPositionMs
+            val primeDeadline = System.currentTimeMillis() + primeTimeoutMs
+            var primed = true
+            while (next.rawPositionMs <= primeStart && !prewarmFailed) {
+                if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || System.currentTimeMillis() >= primeDeadline) {
+                    primed = false
+                    break
+                }
+                waitForSignal(5L, next, exo) {
+                    !valid(exo, item, startSeekEpoch) || prewarmFailed || next.rawPositionMs > primeStart
+                }
+            }
+            if (!primed) {
+                return when {
+                    prewarmFailed -> "engine_gave_up"
+                    !next.isPlaying || !valid(exo, item, startSeekEpoch) -> "no_longer_valid"
+                    else -> "engine_did_not_start"
+                }
+            }
+
+            // Each seek lands the engine at the target while Exo keeps advancing for the seek's
+            // duration. Aim ahead by the measured seek advance instead of chasing Exo's stale position.
+            var predictedSeekAdvanceMs = 25L
+            var aligned = false
+            for (attempt in 0 until alignAttempts) {
+                if (!valid(exo, item, startSeekEpoch) || prewarmFailed || !next.isPlaying) break
+                if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
+                val exoBefore = exo.currentPosition
+                val offset = next.rawPositionMs - exoBefore
+                if (abs(offset) <= alignTightToleranceMs) { aligned = true; break }
+                val target = (exoBefore + predictedSeekAdvanceMs).coerceAtLeast(0L)
+                next.seekTo(next.currentMediaItemIndex, target)
+                val landed = waitForSignal(primeTimeoutMs, next, exo) {
+                    next.prewarmSettled || prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)
+                }
+                if (!landed) break
+                val advanced = exo.currentPosition - exoBefore
+                if (advanced in 0L..1_000L) {
+                    predictedSeekAdvanceMs = ((predictedSeekAdvanceMs + advanced) / 2).coerceIn(0L, 500L)
+                }
+            }
+            if (!aligned && !prewarmFailed && next.playWhenReady &&
+                abs(next.rawPositionMs - exo.currentPosition) <= positionToleranceMs
+            ) {
+                aligned = true
+            }
+            if (!aligned) {
+                return when {
+                    prewarmFailed -> "engine_gave_up"
+                    !next.isPlaying || !valid(exo, item, startSeekEpoch) -> "no_longer_valid"
+                    else -> "position_not_aligned"
+                }
+            }
+            if (!valid(exo, item, startSeekEpoch) || !next.isPlaying) return "no_longer_valid"
+            if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
+            syncQueueTail(next, exo)
+
+            exoVolume = exo.volume
+            rampStarted = true
+            val steps = rampSteps.coerceAtLeast(1)
+            for (i in 1..steps) {
+                if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || prewarmFailed) return "aborted_during_ramp"
+                val angle = (PI / 2.0) * (i.toDouble() / steps)
+                next.volume = (exoVolume * sin(angle)).toFloat()
+                exo.volume = exoVolume * cos(angle).toFloat()
+                if (i < steps && waitForSignal(rampStepMs, next, exo) { !valid(exo, item, startSeekEpoch) }) {
+                    return "aborted_during_ramp"
+                }
+            }
+            if (waitForSignal(rampStepMs, next, exo) { !valid(exo, item, startSeekEpoch) }) {
+                return "aborted_during_ramp"
+            }
+            if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || prewarmFailed) return "aborted_during_ramp"
+            if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
+            // A queue/repeat edit during the ramp waits must reach the engine before it owns the
+            // session; after commit the session queue edits would hit the engine directly instead.
+            syncQueueTail(next, exo)
+            next.repeatMode = exo.repeatMode
+            val tookOwnership = try {
+                commit(next, dsp, exo, exoVolume)
+            } catch (t: Throwable) {
+                // Commit is synchronous and (in production) assigns the engine as owner before any
+                // step that can throw, so a throw here means ownership may already have moved:
+                // never release the new owner in the finally below.
+                committedNow = true
+                throw t
+            }
+            if (!tookOwnership) return "commit_unavailable"
+            committedNow = true
+            return null
+        } finally {
+            if (!committedNow) {
+                if (rampStarted) runCatching { exo.volume = exoVolume }
+                runCatching { next.playWhenReady = false }
+                runCatching { next.release() }
+            }
+            if (exoFocusHandedOff) runCatching { setExoFocusHandling(true) }
+        }
+    }
+
+    private fun valid(exo: ExoPlayer, item: MediaItem, startSeekEpoch: Long): Boolean =
+        runCatching { seekEpoch() == startSeekEpoch && checkStillValid(exo, item) }.getOrDefault(false)
+
+    private fun queueOf(exo: ExoPlayer): List<MediaItem> =
+        (0 until exo.mediaItemCount).map(exo::getMediaItemAt)
+
+    private fun syncQueueTail(next: EnginePlayer, exo: ExoPlayer) {
+        if (!next.prewarmSettled || next.currentMediaItemIndex != exo.currentMediaItemIndex) return
+        val index = exo.currentMediaItemIndex
+        val nextIds = (0 until next.mediaItemCount).map { next.getMediaItemAt(it).mediaId }
+        val exoIds = (0 until exo.mediaItemCount).map { exo.getMediaItemAt(it).mediaId }
+        if (nextIds == exoIds) return
+        val headSize = minOf(nextIds.size, exoIds.size, index + 1)
+        if (nextIds.subList(0, headSize) != exoIds.subList(0, headSize)) return
+        if (next.mediaItemCount > index + 1) next.removeMediaItems(index + 1, next.mediaItemCount)
+        if (exo.mediaItemCount > index + 1) next.addMediaItems(index + 1, queueOf(exo).subList(index + 1, exo.mediaItemCount))
+    }
+
+    // Timeouts run on Dispatchers.Default's real-time clock and re-check [cond] on the caller
+    // dispatcher at least every 10 ms, so player callbacks are only an early wake-up, never the
+    // sole signal that a seek or position change settled.
+    private suspend fun waitForSignal(
+        timeoutMs: Long,
+        next: EnginePlayer,
+        exo: ExoPlayer,
+        cond: () -> Boolean,
+    ): Boolean {
+        if (cond()) return true
+        val updates = Channel<Unit>(Channel.CONFLATED)
+        val listener = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                updates.trySend(Unit)
+            }
+        }
+        next.addListener(listener)
+        exo.addListener(listener)
+        return try {
+            val deadlineMs = System.currentTimeMillis() + timeoutMs
+            while (!cond()) {
+                val rem = deadlineMs - System.currentTimeMillis()
+                if (rem <= 0L) return false
+                withContext(Dispatchers.Default) {
+                    withTimeoutOrNull(minOf(rem, 10L)) { updates.receive() }
+                }
+            }
+            true
+        } finally {
+            next.removeListener(listener)
+            exo.removeListener(listener)
+            updates.close()
+        }
+    }
+}
+
+internal fun hasMidSongTimeLeft(exo: ExoPlayer, minRemainingMs: Long): Boolean {
+    val dur = exo.duration
+    if (dur == C.TIME_UNSET || dur <= 0L) return true
+    return dur - exo.currentPosition > minRemainingMs
+}
+
+/**
+ * Event-driven owner of engine entry for the current item. Wakes come from queue/playback/state
+ * callbacks, legacy crossfade phase changes, quality-upgrade changes and settings changes — never
+ * from a polling or retry timer. At most one pass runs at a time; wakes arriving during a pass
+ * schedule exactly one follow-up pass. An already running better-copy lookup for the current song
+ * is awaited (job completion, no timer) before entry so engine entry never cancels it mid-search.
+ */
+internal class EngineEntryCoordinator(
+    private val scope: CoroutineScope,
+    private val exoProvider: () -> ExoPlayer?,
+    private val canConsiderEntry: () -> Boolean,
+    private val verdictFor: (targetMediaId: String, allowAudible: Boolean) -> EngineEntryVerdict,
+    private val preflight: suspend (MediaItem, Boolean) -> String?,
+    private val streamAllowed: (MediaItem) -> Boolean,
+    private val canMidSongRendition: (MediaItem) -> Boolean,
+    private val directEnter: (ExoPlayer) -> String?,
+    private val midSongEnter: suspend (ExoPlayer, MediaItem) -> String?,
+    private val note: (mediaId: String, index: Int, attempts: Int, outcome: String) -> Unit,
+    private val onStatus: (String?) -> Unit,
+    private val qualityChanges: Flow<String>,
+    private val awaitUpgradeLookup: suspend (mediaId: String) -> Unit = {},
+    private val minMidSongRemainingMs: (ExoPlayer) -> Long = { 20_000L },
+) {
+    private var targetMediaId: String? = null
+    private var targetIndex: Int = 0
+    private var attempts: Int = 0
+    private var attemptJob: Job? = null
+    private var wakeAgain: Boolean = false
+    private var lastNoteKey: String? = null
+    private var lastStatus: String? = null
+    private var preflightOkKey: Triple<String, String?, Boolean>? = null
+    private val midSongFailures = mutableMapOf<String, Int>()
+    private var qualityWatchJob: Job? = null
+    private var started = false
+
+    private fun ensureWatching() {
+        if (started) return
+        started = true
+        qualityWatchJob = scope.launch {
+            qualityChanges.collect { wake() }
+        }
+    }
+
+    fun start(mediaId: String, index: Int) {
+        ensureWatching()
+        if (!canConsiderEntry()) return
+        if (targetMediaId != mediaId) midSongFailures.remove(mediaId)
+        targetMediaId = mediaId
+        targetIndex = index
+        attempts = 0
+        wakeAgain = false
+        lastNoteKey = null
+        attemptJob?.cancel()
+        attemptJob = scope.launch { runPasses() }
+    }
+
+    fun wake() {
+        if (!canConsiderEntry()) {
+            cancelForTransition()
+            publishStatus(null)
+            return
+        }
+        ensureWatching()
+        val exo = exoProvider() ?: return
+        val id = exo.currentMediaItem?.mediaId ?: return
+        if (targetMediaId != id) {
+            targetMediaId = id
+            attempts = 0
+            lastNoteKey = null
+        }
+        targetIndex = exo.currentMediaItemIndex
+        if (attemptJob?.isActive == true) {
+            if (exo.isPlaying) {
+                wakeAgain = true
+                return
+            }
+            cancelForTransition()
+        }
+        attemptJob = scope.launch { runPasses() }
+    }
+
+    fun cancelForTransition() {
+        attemptJob?.cancel()
+        attemptJob = null
+        wakeAgain = false
+        lastNoteKey = null
+    }
+
+    fun stop() {
+        cancelForTransition()
+        qualityWatchJob?.cancel()
+        qualityWatchJob = null
+        started = false
+        publishStatus(null)
+    }
+
+    private suspend fun runPasses() {
+        val self = currentCoroutineContext()[Job]
+        try {
+            do {
+                wakeAgain = false
+                attempts++
+                try {
+                    runOnePass()
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Throwable) {
+                    if (canConsiderEntry()) publishStatus(null)
+                }
+            } while (wakeAgain && canConsiderEntry())
+        } finally {
+            if (attemptJob === self) attemptJob = null
+        }
+    }
+
+    private suspend fun runOnePass() {
+        val exo = exoProvider() ?: return
+        if (!canConsiderEntry()) return
+        val item = exo.currentMediaItem ?: return
+        val id = targetMediaId ?: item.mediaId.also { targetMediaId = it }
+        targetIndex = exo.currentMediaItemIndex
+
+        if (verdictFor(id, false).reason == null) {
+            val refusal = checkTape(item)
+            if (refusal != null) {
+                reportRefusal(id, "not_tapeable($refusal)", "Preparing audio for AutoMix")
+                return
+            }
+            if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
+            if (verdictFor(id, false).reason == null) {
+                awaitUpgradeLookup(id)
+                if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
+            }
+            if (verdictFor(id, false).reason == null) {
+                val failure = directEnter(exo)
+                if (failure == null) {
+                    lastNoteKey = null
+                    note(id, targetIndex, attempts, "entered")
+                    publishStatus(null)
+                    return
+                }
+                reportRefusal(id, failure, statusFor(failure))
+                return
+            }
+        }
+
+        val allowAudible = verdictFor(id, true)
+        if (allowAudible.reason == null) {
+            if (!canMidSongRendition(item)) {
+                reportRefusal(id, "source_rendition", "Using the best audio copy")
+                return
+            }
+            if (!exo.isPlaying) return
+            val failures = midSongFailures[id] ?: 0
+            if (failures >= MAX_MID_SONG_FAILURES) {
+                reportRefusal(id, "mid_song_unavailable", null)
+                return
+            }
+            publishStatus("Getting AutoMix ready")
+            val tapeRefusal = checkTape(item)
+            if (tapeRefusal != null) {
+                reportRefusal(id, "not_tapeable($tapeRefusal)", "Preparing audio for AutoMix")
+                return
+            }
+            if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
+            if (verdictFor(id, true).reason != null) return
+            // Let an already running lookup finish and swap (or fail) on Exo before taking over:
+            // Job.join() is an event, never a poll. A proved swap marks the URI with cacheTag so the
+            // verdict below then keeps the better copy on Exo instead of cancelling it.
+            awaitUpgradeLookup(id)
+            if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
+            val verdictNow = verdictFor(id, true)
+            if (verdictNow.reason != null) {
+                reportRefusal(id, verdictNow.reason, statusFor(verdictNow.reason))
+                return
+            }
+            if (!exo.isPlaying) return
+            if (!hasMidSongTimeLeft(exo, minMidSongRemainingMs(exo))) {
+                reportRefusal(id, "near_song_end", null)
+                return
+            }
+            val failure = try {
+                midSongEnter(exo, item)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                "mid_song_error"
+            }
+            if (failure == null) {
+                midSongFailures.remove(id)
+                lastNoteKey = null
+                note(id, targetIndex, attempts, "entered")
+                publishStatus(null)
+            } else if (exoProvider() === exo && exo.currentMediaItem?.mediaId == id) {
+                if (failure in NON_FAULT_ABORTS) {
+                    reportRefusal(id, failure, if (failure == "near_song_end") null else "Getting AutoMix ready")
+                } else {
+                    midSongFailures[id] = failures + 1
+                    note(id, targetIndex, attempts, "refused $failure")
+                    publishStatus(if (failures + 1 < MAX_MID_SONG_FAILURES) "Getting AutoMix ready" else null)
+                }
+            } else {
+                publishStatus(null)
+            }
+            return
+        }
+        reportRefusal(id, allowAudible.reason, statusFor(allowAudible.reason))
+    }
+
+    private suspend fun checkTape(item: MediaItem): String? {
+        val uriKey = item.localConfiguration?.uri?.toString()
+        val key = Triple(item.mediaId, uriKey, streamAllowed(item))
+        if (preflightOkKey == key) return null
+        val result = withContext(Dispatchers.IO) { preflight(item, streamAllowed(item)) }
+        preflightOkKey = if (result == null) key else null
+        return result
+    }
+
+    private fun reportRefusal(id: String, reason: String, statusText: String?) {
+        val key = "$id|${reason.substringBefore('(')}"
+        if (key != lastNoteKey) {
+            lastNoteKey = key
+            note(id, targetIndex, attempts, "refused $reason")
+        }
+        publishStatus(statusText)
+    }
+
+    private fun statusFor(reason: String?): String? = when {
+        reason == null -> null
+        reason.startsWith("legacy_transition(") -> "Finishing the current fade"
+        reason == "version_swap" -> "Switching song version"
+        reason == "no_crossfade_controller" -> "Getting AutoMix ready"
+        reason == "source_upgrade" -> "Using the best audio copy"
+        reason.startsWith("not_tapeable(") -> "Preparing audio for AutoMix"
+        else -> null
+    }
+
+    private fun publishStatus(text: String?) {
+        if (text == lastStatus) return
+        lastStatus = text
+        onStatus(text)
+    }
+
+    private companion object {
+        const val MAX_MID_SONG_FAILURES = 3
+        val NON_FAULT_ABORTS = setOf("no_longer_valid", "aborted_during_ramp", "near_song_end")
+    }
+}

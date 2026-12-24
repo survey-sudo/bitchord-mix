@@ -1128,7 +1128,14 @@ class CrossfadeController(
         LOOP_RUNNING,
     }
 
+    internal var onLegacyPhaseChanged: (() -> Unit)? = null
+    internal var engineEntryStatusProvider: (() -> String?)? = null
+
     private var phase = Phase.IDLE
+        set(value) {
+            field = value
+            onLegacyPhaseChanged?.invoke()
+        }
 
     /**
      * The player the session was on when this transition began — the one whose
@@ -1986,6 +1993,8 @@ class CrossfadeController(
     private val mixStatusHost: MixStatusHost = object : MixStatusHost by coordinatorBindings.mixStatusHost {
         override val legacyMixingRetired: Boolean
             get() = this@CrossfadeController.legacyMixingRetired
+        override val engineEntryStatus: String?
+            get() = engineEntryStatusProvider?.invoke()
     }
 
     internal val mixStatusDescriber = MixStatusDescriber(mixStatusHost)
@@ -2339,6 +2348,8 @@ class CrossfadeController(
     private var lastSmartPlanStartMs = 0L
 
     private fun publishAutomixDetail() = mixStatusDescriber.publishAutomixDetail()
+
+    internal fun refreshAutomixStatus() = publishAutomixDetail()
 
     private fun countdownProgress(secondsLeft: Double): Float = mixStatusDescriber.countdownProgress(secondsLeft)
 

@@ -1,0 +1,1746 @@
+package com.music.bitchord.playback.engine
+
+import android.app.Application
+import android.net.Uri
+import android.os.Looper
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.FlagSet
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import com.google.common.util.concurrent.Futures
+import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
+import com.music.bitchord.djmix.core.contracts.TransitionGeometry
+import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
+import com.music.bitchord.playback.CrossfadeController
+import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.djmix.EngineMixReceipt
+import com.music.bitchord.playback.djmix.EngineSeekAssets
+import com.music.bitchord.playback.djmix.PairPreparer
+import com.music.bitchord.playback.djmix.PrepRequest
+import com.music.bitchord.playback.djmix.PrepTrack
+import com.music.bitchord.playback.djmix.PreparedPair
+import com.music.bitchord.playback.loopmix.LoopMixRenderer
+import com.music.bitchord.playback.loopmix.LoopMixSession
+import com.music.bitchord.playback.smart.TrackAnalysis
+import com.music.bitchord.playback.smart.TrackAnalyzer
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.mockkConstructor
+import io.mockk.mockkObject
+import io.mockk.unmockkAll
+import java.io.File
+import java.lang.reflect.Proxy
+import java.nio.file.Files
+import java.time.Duration
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.Random
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.ConscryptMode
+
+/**
+ * End-to-end engine entry after ExoPlayer already started an online-style song: real [EnginePlayer]
+ * on the native engine with [FakeSpeakerTrack], real [EngineEntryCoordinator] and
+ * [EngineMidSongSwitch]. Nothing calls prev/next inside a scenario: once A is entered naturally,
+ * the pair's mix must actually sound at handoff (completeEngineMix outcome DONE with the armed
+ * planId and generation, native HANDOVER event, no safety net, no fallback).
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class, manifest = Config.NONE, shadows = [FakeSpeakerTrack::class])
+@ConscryptMode(ConscryptMode.Mode.OFF)
+class EngineEntryCoordinatorTest {
+    private companion object { const val FRAMES: Long = 2_880_000L }
+    private val app = RuntimeEnvironment.getApplication()
+    private lateinit var dir: File
+    private val songs = HashMap<String, Tape>()
+    private val sourceLeft = HashMap<String, FloatArray>()
+    private val createdEngines = Collections.synchronizedList(mutableListOf<EnginePlayer>())
+    private val releasedEngines = Collections.newSetFromMap(IdentityHashMap<EnginePlayer, Boolean>())
+
+    @Before fun setUp() {
+        Speaker.reset()
+        dir = Files.createTempDirectory("engine-entry-coord").toFile()
+        listOf("ea" to 11, "eb" to 22, "ec" to 33).forEach { (id, seed) ->
+            val random = Random(seed * 7919L)
+            val mono = FloatArray(FRAMES.toInt())
+            for (i in mono.indices) mono[i] = (random.nextDouble() * 0.4 - 0.2).toFloat()
+            sourceLeft[id] = mono
+            val pcm = FloatArray(FRAMES.toInt() * 2)
+            for (i in mono.indices) {
+                pcm[i * 2] = mono[i]
+                pcm[i * 2 + 1] = mono[i]
+            }
+            val file = File(dir, "$id.pcm")
+            val writer = NativeEngine.tapeCreate(file.path, FRAMES, ByteArray(32) { id.hashCode().toByte() })
+            var off = 0
+            val block = 48_000 * 2
+            while (off < pcm.size) {
+                val len = minOf(block, pcm.size - off)
+                val part = pcm.copyOfRange(off, off + len)
+                check(NativeEngine.tapeAppend(writer, part, len / 2))
+                off += len
+            }
+            check(writer != 0L && NativeEngine.tapeFinish(writer, FRAMES))
+            NativeEngine.tapeClose(writer, true)
+            songs[id] = Tape(id, file.path, "asset-$id", FRAMES)
+        }
+    }
+
+    private val decodeGates = Collections.synchronizedList(mutableListOf<java.util.concurrent.CountDownLatch>())
+
+    private fun newDecodeGate(): java.util.concurrent.CountDownLatch =
+        java.util.concurrent.CountDownLatch(1).also { decodeGates += it }
+
+    @After fun tearDown() {
+        for (g in decodeGates) g.countDown()
+        decodeGates.clear()
+        shadowOf(Looper.getMainLooper()).idle()
+        for (p in createdEngines) {
+            synchronized(releasedEngines) {
+                if (releasedEngines.add(p)) runCatching { p.release() }
+            }
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+        Thread.sleep(30)
+        Speaker.reset()
+        unmockkAll()
+        dir.deleteRecursively()
+    }
+
+    // ---- Acceptance: both event orders, natural vs manual, plan really used ----
+
+    @Test fun sourceCheckSettlingAfterAudibleEntrySwitchesWithoutCutAndUsesPlan() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            var sourceReady = false
+            rig.preflightHook = { if (sourceReady) null else "no_playable_source" }
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("entry to report waiting on source preflight") {
+                rig.statuses.lastOrNull() == "Preparing audio for AutoMix"
+            }
+            rig.pumpTicks(15)
+            assertTrue("A must still be on Exo before source settles", rig.activeEngine == null)
+            assertEquals(0, rig.fakeExoState.pauseCalls)
+            assertEquals(0, rig.fakeExoState.stopCalls)
+            assertTrue(rig.fakeExoState.posMs > 800L)
+
+            sourceReady = true
+            rig.qualityFlow.tryEmit("ea")
+            rig.pumpUntil("engine to take over over audible Exo", maxTicks = 900) { rig.activeEngine != null }
+
+            assertEquals("Exo must not have been paused before engine commit", 0, rig.exoPauseCallsBeforeCommit)
+            assertEquals(1, rig.fakeExoState.pauseCalls)
+            assertEquals(1, rig.fakeExoState.stopCalls)
+            assertTrue("commit position gap ${rig.commitPosDiffMs}ms too large",
+                abs(rig.commitPosDiffMs) <= 35L)
+            assertEquals(1f, rig.fakeExoState.volume, 0.001f)
+            assertEquals(0, rig.fakeExoState.userSeekCalls)
+            assertEquals(0, rig.fakeExoState.prevNextCalls)
+
+            val engine = rig.activeEngine!!
+            rig.pumpUntil("planned pair mix to arm") {
+                engine.upcomingMix != null || rig.completions.isNotEmpty()
+            }
+            val armed = engine.upcomingMix
+            assertNotNull("planned mix must arm before exit\n${rig.dump()}", armed)
+            assertEquals(10_800L, armed!!.frozenExitMs)
+            rig.pumpUntil("planned mix to sound at handoff", maxTicks = 1_600) {
+                rig.completions.any { it.second == "DONE" }
+            }
+            assertDoneMixUsed(rig, requireNotNull(armed))
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun bKnownBeforeAnalysisReadyMixesOnceAnalysisLands() {
+        val rig = Rig()
+        try {
+            rig.readyIds.remove("eb")
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over while B analysis pending", maxTicks = 900) { rig.activeEngine != null }
+            val engine = rig.activeEngine!!
+            rig.pumpUntil("A to reach mid-song with B still unanalysed") {
+                engine.currentMediaItemIndex != 0 || engine.currentPosition >= 4_200L || rig.completions.isNotEmpty()
+            }
+            assertEquals(0, engine.currentMediaItemIndex)
+            assertTrue("engine should not be handed back while analysis is pending", rig.fallbacks.isEmpty())
+
+            rig.readyIds.add("eb")
+            assertTrue(rig.analyzerUpdates.tryEmit("eb"))
+
+            rig.pumpUntil("plan to arm after B analysis lands", maxTicks = 900) {
+                engine.upcomingMix != null || rig.completions.isNotEmpty()
+            }
+            val armed = engine.upcomingMix
+            assertNotNull("planned mix must arm once B analysis is ready\n${rig.dump()}", armed)
+            rig.pumpUntil("planned mix to sound at handoff", maxTicks = 1_600) {
+                rig.completions.any { it.second == "DONE" }
+            }
+            assertDoneMixUsed(rig, requireNotNull(armed))
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun analysisReadyBeforeBKnownWakesOnQueueArrivalAndUsesPlan() {
+        val rig = Rig()
+        try {
+            var bKnown = false
+            rig.fakeExoState.setQueue(listOf(rig.item("ea")), startIndex = 0, startPos = 600L)
+            rig.preflightHook = { if (bKnown && fakeItemHasB(rig)) null else "queue_window_open" }
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("waiting status while B unknown") { rig.statuses.lastOrNull() == "Preparing audio for AutoMix" }
+            rig.pumpTicks(5)
+            assertNull(rig.activeEngine)
+
+            bKnown = true
+            rig.fakeExoState.addTail(rig.item("eb"))
+            c.wake()
+            rig.pumpUntil("engine to enter A once B is known", maxTicks = 900) { rig.activeEngine != null }
+            val engine = rig.activeEngine!!
+            assertEquals(listOf("ea", "eb"), (0 until engine.mediaItemCount).map { engine.getMediaItemAt(it).mediaId })
+            rig.pumpUntil("planned mix to arm", maxTicks = 900) {
+                engine.upcomingMix != null || rig.completions.isNotEmpty()
+            }
+            val armed = engine.upcomingMix
+            assertNotNull("planned mix must arm after B arrival\n${rig.dump()}", armed)
+            rig.pumpUntil("planned mix to sound at handoff", maxTicks = 1_600) {
+                rig.completions.any { it.second == "DONE" }
+            }
+            assertDoneMixUsed(rig, requireNotNull(armed))
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun naturalEntryMatchesManualNavigationIntoSamePair() {
+        val natural = runPairUntilHandover(manual = false)
+        val manual = runPairUntilHandover(manual = true)
+        assertEquals(0, natural.prevNextCalls)
+        assertEquals(0, natural.userSeekCalls)
+        assertEquals(0, manual.prevNextCalls)
+        assertEquals(1, manual.userSeekCalls)
+        assertTrue("natural entry positions ${natural.entryPosMs} vs ${manual.entryPosMs}",
+            abs(natural.entryPosMs - manual.entryPosMs) <= 120L)
+        assertEquals(manual.frozenExitMs, natural.frozenExitMs)
+        assertEquals(manual.overlapMs, natural.overlapMs)
+        assertEquals(manual.recipeId, natural.recipeId)
+        assertEquals(manual.planGeneration, natural.planGeneration)
+    }
+
+    @Test fun neverEntersDuringLegacyFadeAndWakesWhenPhaseClears() {
+        val looper = shadowOf(Looper.getMainLooper())
+        var phase: String? = "FADING"
+        var directCalls = 0
+        var midCalls = 0
+        val exo = FakeExoState().also {
+            it.setQueue(listOf(item("ea"), item("eb")), 0, 400L)
+            it.playing = false
+            it.playWhenReady = false
+        }
+        val statuses = mutableListOf<String?>()
+        val flow = MutableSharedFlow<String>(extraBufferCapacity = 8)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val c = EngineEntryCoordinator(
+            scope = scope,
+            exoProvider = { exo.proxy() },
+            canConsiderEntry = { true },
+            verdictFor = { target, allowAudible ->
+                engineEntryVerdict(EngineEntryState(
+                    flagOn = true, killSwitch = false, automixOn = true, speedUnity = true, skipSilenceOff = true,
+                    breakerOpen = false, bitPerfectOff = true, engineActive = false,
+                    targetMediaId = target, currentMediaId = exo.items.getOrNull(exo.index)?.mediaId,
+                    controllerReady = true, legacyPhase = phase, versionSwapActive = false, speakersActive = false,
+                    itemAudibleMs = if (!allowAudible && exo.playing) exo.posMs else null,
+                ))
+            },
+            preflight = { _, _ -> null },
+            streamAllowed = { true },
+            canMidSongRendition = { true },
+            directEnter = { directCalls++; null },
+            midSongEnter = { _, _ -> midCalls++; null },
+            note = { _, _, _, _ -> },
+            onStatus = { statuses += it },
+            qualityChanges = flow,
+        )
+        try {
+            c.start("ea", 0)
+            repeat(10) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
+            assertEquals(0, directCalls)
+            assertEquals(0, midCalls)
+            assertEquals("Finishing the current fade", statuses.last())
+
+            phase = null
+            c.wake()
+            repeat(10) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
+            assertEquals(1, directCalls)
+            assertNull(statuses.last())
+        } finally {
+            c.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test fun qualityUpgradeFlowEmissionWakesCoordinatorWithoutPrevNext() {
+        val looper = shadowOf(Looper.getMainLooper())
+        var needsUpgrade = true
+        var directCalls = 0
+        val exo = FakeExoState().also {
+            it.setQueue(listOf(item("ea"), item("eb")), 0, 100L)
+        }
+        val flow = MutableSharedFlow<String>(extraBufferCapacity = 8)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val c = EngineEntryCoordinator(
+            scope = scope,
+            exoProvider = { exo.proxy() },
+            canConsiderEntry = { true },
+            verdictFor = { target, _ ->
+                engineEntryVerdict(EngineEntryState(
+                    flagOn = true, killSwitch = false, automixOn = true, speedUnity = true, skipSilenceOff = true,
+                    breakerOpen = false, bitPerfectOff = true, engineActive = false,
+                    targetMediaId = target, currentMediaId = exo.items.getOrNull(exo.index)?.mediaId,
+                    controllerReady = true, legacyPhase = null, versionSwapActive = false, speakersActive = false,
+                    needsExoSource = needsUpgrade,
+                ))
+            },
+            preflight = { _, _ -> null },
+            streamAllowed = { true },
+            canMidSongRendition = { true },
+            directEnter = { directCalls++; null },
+            midSongEnter = { _, _ -> null },
+            note = { _, _, _, _ -> },
+            onStatus = {},
+            qualityChanges = flow,
+        )
+        try {
+            c.start("ea", 0)
+            repeat(10) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
+            assertEquals(0, directCalls)
+
+            needsUpgrade = false
+            flow.tryEmit("ea")
+            repeat(10) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
+            assertEquals(1, directCalls)
+        } finally {
+            c.stop()
+            scope.cancel()
+        }
+    }
+
+    // ---- Q1: audio quality / pending better-copy lookup ----
+
+    @Test fun runningLookupFinishesBeforeEntryInsteadOfBeingCancelled() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val exo = FakeExoState().also { it.setQueue(listOf(item("ea"), item("eb")), 0, 600L) }
+        var lookupCancelled = false
+        var lookupFinished = false
+        val lookupJob = scope.launch {
+            try {
+                delay(1_200)
+                lookupFinished = true
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                lookupCancelled = true
+                throw c
+            }
+        }
+        var enteredWhileLookupOpen = false
+        var midCalls = 0
+        val c = EngineEntryCoordinator(
+            scope = scope, exoProvider = { exo.proxy() }, canConsiderEntry = { true },
+            verdictFor = { _, allowAudible ->
+                if (allowAudible) EngineEntryVerdict.ALLOWED else EngineEntryVerdict("exo_audible(600)", false)
+            },
+            preflight = { _, _ -> null }, streamAllowed = { true }, canMidSongRendition = { true },
+            directEnter = { fail("audible path must use mid-song entry"); null },
+            midSongEnter = { _, _ ->
+                midCalls++
+                if (!lookupFinished) enteredWhileLookupOpen = true
+                null
+            },
+            note = { _, _, _, _ -> }, onStatus = {}, qualityChanges = MutableSharedFlow(),
+            awaitUpgradeLookup = { lookupJob.join() },
+        )
+        try {
+            c.start("ea", 0)
+            repeat(40) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(2) }
+            assertTrue("lookup should still be running part-way through first pass", !lookupFinished)
+            val deadline = System.currentTimeMillis() + 10_000L
+            while ((lookupJob.isActive || midCalls == 0) && System.currentTimeMillis() < deadline) {
+                looper.idleFor(Duration.ofMillis(20))
+                Thread.sleep(5)
+            }
+            repeat(10) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
+            assertTrue("already running lookup must not be cancelled by entry", !lookupCancelled && lookupFinished)
+            assertFalse("entry must wait for lookup completion", enteredWhileLookupOpen)
+            assertEquals(1, midCalls)
+        } finally {
+            c.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test fun runningLookupProvingBetterCopyKeepsBetterCopyOnExoAfterAwait() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val exo = FakeExoState().also { it.setQueue(listOf(item("ea"), item("eb")), 0, 600L) }
+        var cacheTagNow: String? = null
+        val lookupJob = scope.launch {
+            delay(800)
+            // Simulates PlaybackService swapIn marking item URI with &q= rendition marker.
+            cacheTagNow = "flac"
+        }
+        var midCalls = 0
+        val reasons = CopyOnWriteArrayList<String>()
+        val c = EngineEntryCoordinator(
+            scope = scope, exoProvider = { exo.proxy() }, canConsiderEntry = { true },
+            verdictFor = { _, _ ->
+                if (cacheTagNow != null) EngineEntryVerdict("source_upgrade", true) else EngineEntryVerdict.ALLOWED
+            },
+            preflight = { _, _ -> null }, streamAllowed = { true }, canMidSongRendition = { true },
+            directEnter = { midCalls++; null },
+            midSongEnter = { _, _ -> midCalls++; null },
+            note = { _, _, _, r -> reasons += r }, onStatus = {}, qualityChanges = MutableSharedFlow(),
+            awaitUpgradeLookup = { lookupJob.join() },
+        )
+        try {
+            c.start("ea", 0)
+            repeat(90) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
+            assertTrue(cacheTagNow != null && lookupJob.isCompleted)
+            assertEquals("better copy swapped into Exo must not be replaced by engine tape", 0, midCalls)
+            assertTrue(reasons.any { it.contains("source_upgrade") })
+        } finally {
+            c.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test fun midSongEntryWaitsForActiveLookupAndNeverCancelsItAtCommit() {
+        val rig = Rig()
+        try {
+            var lookupCancelled = false
+            var lookupFinished = false
+            rig.upgradeJob = rig.scope.launch {
+                try {
+                    delay(2_000)
+                    lookupFinished = true
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    lookupCancelled = true
+                    throw e
+                }
+            }
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(30)
+            assertNull("engine must not build switch engine while lookup job is active", rig.lastSwitchEngine)
+            assertNull(rig.activeEngine)
+
+            rig.pumpUntil("engine to enter after lookup finishes", maxTicks = 900) { rig.activeEngine != null }
+            assertTrue(lookupFinished)
+            assertFalse("lookup must not have been cancelled by entry", lookupCancelled)
+            assertFalse("switch engine must only be built after lookup completed",
+                rig.upgradeActiveAtFirstSwitchEngine)
+            assertEquals(1, rig.fakeExoState.pauseCalls)
+        } finally {
+            rig.close()
+        }
+    }
+
+    // ---- Q2: the switch (PCM measurement + ramp + loudness) ----
+
+    @Test fun midSongSwitchAlignsHeardPcmAndAppliesMatchingGainAtCommit() {
+        val rig = Rig()
+        try {
+            rig.trackHeardPcm = true
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over", maxTicks = 900) { rig.activeEngine != null }
+            val engine = rig.activeEngine!!
+            rig.pumpUntil("post-commit PCM heard", maxTicks = 200) { rig.heardFramesAfterCommit() >= 8_000L }
+
+            val exoPos = rig.exoPosAtCommitMs!!
+            val firstHeardIndex = rig.heardFrameIndexAtCommit
+            val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), firstHeardIndex, (exoPos * 48L).toLong(), 9_600)
+            val heardSourceMs = bestFrame / 48.0
+            val pcmJumpMs = heardSourceMs - exoPos
+            println("PCM_SWITCH_MEASURE pcmJumpMs=%.3f reportedCommitDiffMs=%s toleranceMs=15 rampMs=%d firstHeardSrcMs=%.3f exoPosAtCommitMs=%.3f"
+                .format(pcmJumpMs, rig.commitPosDiffMs.toString(), 25, heardSourceMs, exoPos))
+
+            assertEquals(1f, rig.fakeExoState.volume, 0.001f)
+            assertEquals(rig.savedExoVolumeAtCommit!!, engine.volume, 0.001f)
+            assertTrue("engine volume after commit must equal original Exo volume",
+                abs(engine.volume - 1f) < 0.001f)
+            assertTrue("equal-power ramp must pass through intermediate gains on Exo: ${rig.fakeExoState.volumeLog}",
+                rig.fakeExoState.volumeLog.any { it in 0.05f..0.95f })
+            assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms".format(pcmJumpMs), abs(pcmJumpMs) <= 15.0)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun volumeChangedDuringWarmupIsTheVolumeUsedAtCommit() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            // User changes the player volume while the silent prewarm is still running.
+            rig.onMakeSwitchEngine = { rig.fakeExoState.volume = 0.4f }
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over at changed volume", maxTicks = 900) { rig.activeEngine != null }
+            assertEquals("commit must use the volume current at ramp start, not the one from switch start",
+                0.4f, rig.savedExoVolumeAtCommit!!, 0.001f)
+            assertEquals(0.4f, rig.activeEngine!!.volume, 0.001f)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun volumeChangedDuringWarmupIsWhatRampAbortRestores() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            rig.onMakeSwitchEngine = { rig.fakeExoState.volume = 0.4f }
+            val c = rig.coordinator()
+            var fired = false
+            rig.rampHook = {
+                fired = true
+                rig.fakeExoState.pause()
+                c.wake()
+            }
+            c.start("ea", 0)
+            rig.pumpFineUntil(20_000) { fired }
+            assertTrue("ramp phase was never reached", fired)
+            var settle = 0
+            while (rig.midSongInFlight > 0 && settle < 400) { rig.pumpTicks(1); settle++ }
+            rig.pumpTicks(10)
+            assertNull(rig.activeEngine)
+            assertFalse(rig.fakeExoState.tornDown)
+            assertEquals("ramp abort must restore the volume current when the ramp began, not the stale switch-start volume",
+                0.4f, rig.fakeExoState.volume, 0.001f)
+            assertTrue(rig.fakeExoState.handlesFocus && rig.fakeExoState.noisy)
+            assertAllPrewarmEnginesReleased(rig)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun commitRefusalCleansUpAndLeavesExoPlaying() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            rig.commitRefused = true
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpFineUntil(30_000) { rig.notes.any { it.contains("commit_unavailable") } }
+            assertTrue("refused commit must be reported: ${rig.notes}", rig.notes.any { it.contains("commit_unavailable") })
+            var settle = 0
+            while (rig.midSongInFlight > 0 && settle < 400) { rig.pumpTicks(1); settle++ }
+            rig.pumpTicks(10)
+            assertNull("refused commit must not leave an engine owner", rig.activeEngine)
+            assertFalse("refused commit must not tear down Exo", rig.fakeExoState.tornDown)
+            assertEquals(1f, rig.fakeExoState.volume, 0.001f)
+            assertTrue(rig.fakeExoState.handlesFocus && rig.fakeExoState.noisy)
+            assertAllPrewarmEnginesReleased(rig)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun queueTailEditedDuringRampReachesEngineAtCommit() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            var fired = false
+            rig.rampHook = {
+                fired = true
+                rig.fakeExoState.addTail(rig.item("ec"))
+            }
+            c.start("ea", 0)
+            rig.pumpFineUntil(20_000) { fired || rig.activeEngine != null }
+            assertTrue("ramp phase was never reached", fired)
+            rig.pumpUntil("engine to take over after ramp tail edit", maxTicks = 600) { rig.activeEngine != null }
+            val engine = rig.activeEngine!!
+            val ids = (0 until engine.mediaItemCount).map { engine.getMediaItemAt(it).mediaId }
+            assertEquals("song appended during the ramp must be in the committing engine's queue",
+                listOf("ea", "eb", "ec"), ids)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    // ---- Q3: order near planned mix / end of song ----
+
+    @Test fun nearSongEndNeverStartsMidSongTakeoverAndLeavesExoBoundaryIntact() {
+        val rig = Rig()
+        try {
+            // 14 s remaining (< 20 s cutoff): stand down so Exo's boundary crossfade/transition owns handoff.
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 46_000L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(60)
+            assertNull(rig.activeEngine)
+            assertEquals(0, rig.fakeExoState.pauseCalls)
+            assertEquals(0, rig.fakeExoState.stopCalls)
+            assertTrue(rig.fakeExoState.isPlayingProxy())
+            assertEquals(1f, rig.fakeExoState.volume, 0.001f)
+            assertTrue(rig.fakeExoState.handlesFocus && rig.fakeExoState.noisy)
+            assertTrue(rig.notes.any { it.contains("near_song_end") })
+            assertNull(rig.currentStatus)
+
+            // Legacy crossfade starting later must also be honoured and never interrupted.
+            rig.legacyPhase = "FADING"
+            rig.fakeExoState.posMs = 52_000L
+            c.wake()
+            rig.pumpTicks(20)
+            assertNull(rig.activeEngine)
+            assertEquals(0, rig.fakeExoState.pauseCalls)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun switchAlreadyWarmingUpAbortsCleanlyWhenSongCrossesNearEndCutoff() {
+        val rig = Rig()
+        try {
+            // Starts with >20 s remaining (21.5 s), crosses the 20 s line during warm-up via hook.
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 38_500L)
+            rig.onMakeSwitchEngine = { rig.fakeExoState.posMs = 40_500L }
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(30)
+            assertNull("takeover must stop trying once inside the last-20 s cutoff", rig.activeEngine)
+            assertEquals(0, rig.fakeExoState.pauseCalls)
+            assertEquals(1f, rig.fakeExoState.volume, 0.001f)
+            assertTrue(rig.fakeExoState.handlesFocus && rig.fakeExoState.noisy)
+            assertAllPrewarmEnginesReleased(rig)
+            assertTrue(rig.notes.any { it.contains("near_song_end") })
+        } finally {
+            rig.close()
+        }
+    }
+
+    // ---- Q4: lifecycle during warm-up AND during ramp ----
+
+    @Test fun pauseDuringWarmupAndRampLeavesNoAudibleEngineAndRestoresState() {
+        assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
+            rig.fakeExoState.pause()
+            c.wake() // PlaybackService.onIsPlayingChanged(false)
+        }
+        assertInterruptedCleanly("ramp", abortExpected = true) { rig, c, _ ->
+            rig.fakeExoState.pause()
+            c.wake()
+        }
+    }
+
+    @Test fun seekDuringWarmupAndRampAbortsOldSwitchAndNeverLeavesBadState() {
+        assertInterruptedCleanly("warmup", abortExpected = false) { rig, c, _ ->
+            rig.fakeExoState.userSeekTo(12_000L)
+            c.cancelForTransition() // PlaybackService.onPositionDiscontinuity(SEEK)
+            c.wake()
+        }
+        assertInterruptedCleanly("ramp", abortExpected = false) { rig, c, _ ->
+            rig.fakeExoState.userSeekTo(12_000L)
+            c.cancelForTransition()
+            c.wake()
+        }
+    }
+
+    @Test fun skipDuringWarmupAndRampLeavesExoOnNewSongAndReleasesEngine() {
+        assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
+            rig.fakeExoState.skipToNext()
+            c.cancelForTransition() // PlaybackService.onMediaItemTransition
+        }
+        assertInterruptedCleanly("ramp", abortExpected = true) { rig, c, _ ->
+            rig.fakeExoState.skipToNext()
+            c.cancelForTransition()
+        }
+    }
+
+    @Test fun queueEditDuringWarmupAndRampKeepsOneAudibleOwnerAndNoLeakedEngine() {
+        assertInterruptedCleanly("warmup", abortExpected = false) { rig, c, _ ->
+            rig.fakeExoState.addTail(rig.item("ec"))
+            c.wake() // PlaybackService.onTimelineChanged(PLAYLIST_CHANGED)
+        }
+        assertInterruptedCleanly("ramp", abortExpected = false) { rig, c, _ ->
+            rig.fakeExoState.addTail(rig.item("ec"))
+            c.wake()
+        }
+    }
+
+    @Test fun focusLossOrCallDuringWarmupAndRampRestoresFocusHandlingAndOneOwner() {
+        // During warm-up Exo still owns focus handling and pauses on call/focus loss.
+        assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
+            assertTrue("Exo must still handle audio focus during warm-up", rig.fakeExoState.handlesFocus)
+            rig.fakeExoState.focusLossPause()
+            c.wake()
+        }
+        // During ramp Exo is yielding focus to engine; a focus loss that pauses engine aborts takeover.
+        assertInterruptedCleanly("ramp", abortExpected = false) { rig, c, switchEngine ->
+            switchEngine?.pause()
+            rig.fakeExoState.focusLossPause()
+            c.wake()
+        }
+    }
+
+    @Test fun bluetoothRouteChangeDuringWarmupAndRampRestoresAttributesAndStopsSwitch() {
+        assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
+            rig.routeOk = false // PlaybackService route-change guard (cancelForTransition + wake)
+            c.cancelForTransition()
+        }
+        assertInterruptedCleanly("ramp", abortExpected = true) { rig, c, _ ->
+            rig.routeOk = false
+            c.cancelForTransition()
+        }
+    }
+
+    @Test fun autoMixSwitchedOffDuringWarmupAndRampStopsTryingImmediately() {
+        assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
+            rig.automixOn = false
+            c.wake() // PlaybackService settings combine collector
+        }
+        assertInterruptedCleanly("ramp", abortExpected = true) { rig, c, _ ->
+            rig.automixOn = false
+            c.wake()
+        }
+    }
+
+    @Test fun appKilledDuringWarmupAndRampReleasesPrewarmEngineAndRestoresVolume() {
+        assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
+            c.stop()
+            rig.scope.cancel() // service onDestroy: coordinator.stop() and scope cancellation
+        }
+        assertInterruptedCleanly("ramp", abortExpected = true) { rig, c, _ ->
+            c.stop()
+            rig.scope.cancel()
+        }
+    }
+
+    // ---- Same-song seek race during warm-up and ramp ----
+
+    @Test fun sameSongSeekForwardWhilePrewarmHeldNeverPlaysPreSeekAudio() {
+        runSameSongSeekWhilePrewarmHeld(startPos = 2_000L, targetMs = 15_000L, minHeardMs = 14_000.0, maxHeardMs = 20_000.0)
+    }
+
+    @Test fun sameSongSeekBackWhilePrewarmHeldNeverPlaysPreSeekAudio() {
+        runSameSongSeekWhilePrewarmHeld(startPos = 9_000L, targetMs = 3_000L, minHeardMs = 0.0, maxHeardMs = 7_000.0)
+    }
+
+    @Test fun sameSongSeekDuringRampNeverPlaysPreSeekAudioAndAlignsTakeover() {
+        val rig = Rig()
+        rig.mixFromFrames = 1_632_000L
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 2_000L)
+            rig.trackHeardPcm = true
+            val c = rig.coordinator()
+            var sought = false
+            rig.rampHook = {
+                // Seek synchronously inside the first ramp step; no cancelForTransition() from service here,
+                // so only the seek epoch + Exo event wake can stop this switch before commit.
+                rig.fakeExoState.userSeekTo(15_000L)
+                rig.heardPcm.clear()
+                sought = true
+            }
+            c.start("ea", 0)
+            rig.pumpFineUntil(60_000) { sought }
+            assertTrue("ramp phase was never reached for same-song seek", sought)
+            rig.pumpTicks(10)
+
+            // Now let the coordinator's normal post-seek pass run (service calls wake() on seek discontinuity).
+            c.wake()
+            rig.pumpUntil("post-seek engine takeover to commit", maxTicks = 1_200) { rig.activeEngine != null }
+            rig.pumpUntil("post-seek PCM heard after commit", maxTicks = 600) { rig.heardFramesAfterCommit() >= 24_000L }
+
+            assertPostSeekPcmContinuous(rig, minHeardMs = 14_500.0, maxHeardMs = 20_000.0, maxJumpMs = 25.0)
+            assertEquals(0, rig.fakeExoState.prevNextCalls)
+            assertTrue(rig.fakeExoState.tornDown && !rig.fakeExoState.playing)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    private fun runSameSongSeekWhilePrewarmHeld(
+        startPos: Long,
+        targetMs: Long,
+        minHeardMs: Double,
+        maxHeardMs: Double,
+    ) {
+        val rig = Rig()
+        rig.mixFromFrames = 1_632_000L // keep 10.8 s script origin far from the 15 s seek target
+        try {
+            val gate = newDecodeGate()
+            rig.decodeGate = gate
+            rig.trackHeardPcm = true
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = startPos)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(15)
+            val staleEngine = rig.lastSwitchEngine
+            assertNotNull("switch engine should have started warming before decode gate released", staleEngine)
+            assertNull("warm engine must not own playback while held", rig.activeEngine)
+            assertEquals(0, rig.fakeExoState.pauseCalls)
+
+            // Seek within the SAME song (mediaId and queue unchanged) without service cancel: the
+            // seek epoch + Exo event signal alone must invalidate the held warm-up.
+            rig.fakeExoState.userSeekTo(targetMs)
+            rig.heardPcm.clear()
+            rig.pumpTicks(10)
+            assertTrue("held prewarm engine must be dropped (or never reused unaligned)", staleEngine == null || isReleased(staleEngine))
+            assertNull(rig.activeEngine)
+            assertEquals(0, rig.fakeExoState.pauseCalls)
+            assertEquals(1f, rig.fakeExoState.volume, 0.001f)
+            assertTrue(rig.fakeExoState.handlesFocus && rig.fakeExoState.noisy)
+
+            gate.countDown()
+            rig.decodeGate = null
+            rig.heardPcm.clear()
+            c.wake() // PlaybackService.onPositionDiscontinuity wakes coordinator after seek
+            rig.pumpUntil("engine takeover aligned to post-seek position", maxTicks = 1_200) { rig.activeEngine != null }
+            rig.pumpUntil("post-seek PCM heard after commit", maxTicks = 600) { rig.heardFramesAfterCommit() >= 24_000L }
+
+            assertPostSeekPcmContinuous(rig, minHeardMs = minHeardMs, maxHeardMs = maxHeardMs, maxJumpMs = 25.0)
+            assertEquals(0, rig.fakeExoState.prevNextCalls)
+            assertTrue("Exo must be handed off cleanly once", rig.fakeExoState.tornDown)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    /**
+     * Verifies from speaker PCM (never status text or position getters) that:
+     * (a) the first post-commit heard frame is within [maxJumpMs] of Exo's position at commit,
+     * (b) every subsequent 50 ms window of post-commit heard PCM cross-correlates (normalized peak
+     *     >= 0.65) to the continuous source position right after the previous window (never jumping
+     *     back), and (c) every window's source position stays inside the post-seek band.
+     */
+    private fun assertPostSeekPcmContinuous(rig: Rig, minHeardMs: Double, maxHeardMs: Double, maxJumpMs: Double) {
+        val heard = rig.heardPcm.toFloatArray()
+        val first = rig.heardFrameIndexAtCommit
+        val exoPos = rig.exoPosAtCommitMs!!
+        val firstFrame = correlateSourceFrame(heard, first, (exoPos * 48.0).toLong(), 4_800)
+        val firstMs = firstFrame / 48.0
+        println("SEEK_PCM_CHECK firstHeardMs=%.2f exoAtCommitMs=%.2f norm=%.3f".format(firstMs, exoPos, lastCorrelationNorm))
+        assertTrue("post-seek PCM match norm=${lastCorrelationNorm} too low (not real continuous source)", lastCorrelationNorm >= 0.65)
+        assertTrue("takeover must align to post-seek Exo position: jump=${firstMs - exoPos} ms", abs(firstMs - exoPos) <= maxJumpMs)
+        assertTrue("first heard source position $firstMs outside post-seek band [$minHeardMs,$maxHeardMs]",
+            firstMs in minHeardMs..maxHeardMs)
+
+        var cursorFrame = firstFrame
+        var offset = first
+        val hopFrames = 2_400 // 50 ms chunks
+        var windows = 0
+        while (offset + 2_048 < heard.size) {
+            val expected = firstFrame + (offset - first)
+            val best = correlateSourceFrame(heard, offset, expected, 2_400)
+            val bestMs = best / 48.0
+            assertTrue("post-seek PCM window norm=${lastCorrelationNorm} low at ms=$bestMs expectedMs=${expected / 48.0}\n${rig.dump()}",
+                lastCorrelationNorm >= 0.65)
+            assertTrue("heard source position $bestMs outside post-seek band [$minHeardMs,$maxHeardMs]",
+                bestMs in minHeardMs..maxHeardMs)
+            assertTrue("heard position jumped: expected near $expected (${expected / 48.0} ms), got $best",
+                abs(best - expected) <= 2_400L)
+            cursorFrame = best
+            offset += hopFrames
+            windows++
+        }
+        assertTrue("too few PCM windows checked: $windows", windows >= 5)
+        assertTrue("position never jumps back: first=${first / 48.0} last=${cursorFrame / 48.0}",
+            cursorFrame / 48.0 >= firstMs - 1.0)
+    }
+
+    // ---- Q5: cost & restart bound ----
+
+    @Test fun faultyMidSongSwitchRestartsAtMostThreeTimesPerItem() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val exo = FakeExoState().also { it.setQueue(listOf(item("ea"), item("eb")), 0, 2_000L) }
+        var midCalls = 0
+        val reasons = CopyOnWriteArrayList<String>()
+        val flow = MutableSharedFlow<String>(extraBufferCapacity = 16)
+        val c = EngineEntryCoordinator(
+            scope = scope, exoProvider = { exo.proxy() }, canConsiderEntry = { true },
+            verdictFor = { _, allowAudible ->
+                if (allowAudible) EngineEntryVerdict.ALLOWED else EngineEntryVerdict("exo_audible(2000)", false)
+            },
+            preflight = { _, _ -> null }, streamAllowed = { true }, canMidSongRendition = { true },
+            directEnter = { null },
+            midSongEnter = { _, _ -> midCalls++; "position_not_aligned" },
+            note = { _, _, _, r -> reasons += r }, onStatus = {}, qualityChanges = flow,
+        )
+        try {
+            c.start("ea", 0)
+            repeat(20) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
+            // External wakes (quality events, playback ticks) must not cause unbounded restarts.
+            repeat(20) {
+                flow.tryEmit("ea")
+                repeat(5) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
+            }
+            assertEquals(3, midCalls)
+            assertTrue(reasons.any { it.contains("mid_song_unavailable") })
+        } finally {
+            c.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test fun prewarmCostMeasuredAndAbortReleasesResources() {
+        val rig = Rig()
+        try {
+            val pssBeforeKb = pssKb()
+            val threadsBefore = threadCount()
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            rig.onMakeSwitchEngine = { }
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over (for cost run) or observe prewarm", maxTicks = 900) {
+                rig.activeEngine != null
+            }
+            val pssPeakKb = rig.maxPrewarmPssKb
+            val threadsPeak = rig.maxPrewarmThreads
+            val pssAfterCommitKb = pssKb()
+            println("PREWARM_COST pssBeforeMb=${pssBeforeKb / 1024} pssAtCommitMb=${pssAfterCommitKb / 1024} " +
+                "maxPrewarmPssDeltaMb=${if (pssBeforeKb > 0 && pssPeakKb > 0) (pssPeakKb - pssBeforeKb) / 1024 else -1} " +
+                "threadsBefore=$threadsBefore threadsDuring=$threadsPeak")
+            if (pssBeforeKb > 0) {
+                assertTrue("prewarm PSS was never sampled while prewarm engine settled", pssPeakKb > 0)
+                val deltaMb = (pssPeakKb - pssBeforeKb) / 1024
+                assertTrue("added prewarm PSS ${deltaMb} MB must stay well within 300-500 MB budget", deltaMb in -50..350)
+            }
+        } finally {
+            rig.close()
+        }
+
+        // Second part: aborted warm-up releases engine without growing queue of live engines.
+        val rig2 = Rig()
+        try {
+            rig2.fakeExoState.setQueue(listOf(rig2.item("ea"), rig2.item("eb")), startIndex = 0, startPos = 600L)
+            rig2.onMakeSwitchEngine = { rig2.routeOk = false }
+            val c2 = rig2.coordinator()
+            c2.start("ea", 0)
+            rig2.pumpTicks(40)
+            assertNull(rig2.activeEngine)
+            assertAllPrewarmEnginesReleased(rig2)
+        } finally {
+            rig2.close()
+        }
+    }
+
+    // ---- Helpers ----
+
+
+
+    private fun assertInterruptedCleanly(
+        phase: String,
+        abortExpected: Boolean,
+        trigger: (Rig, EngineEntryCoordinator, EnginePlayer?) -> Unit,
+    ) {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            if (phase == "warmup") {
+                var fired = false
+                rig.onMakeSwitchEngine = {
+                    if (!fired) {
+                        fired = true
+                        assertFalse("switch must not have committed before warm-up trigger", rig.fakeExoState.tornDown)
+                        trigger(rig, c, rig.lastSwitchEngine)
+                    }
+                }
+                c.start("ea", 0)
+                rig.pumpTicks(25)
+            } else {
+                var fired = false
+                rig.rampHook = {
+                    if (!fired) {
+                        fired = true
+                        assertFalse("ramp hook must fire before commit", rig.fakeExoState.tornDown)
+                        trigger(rig, c, rig.lastSwitchEngine)
+                    }
+                }
+                c.start("ea", 0)
+                rig.pumpFineUntil(20_000) { fired || rig.fakeExoState.tornDown }
+                assertTrue("ramp phase was never reached for lifecycle trigger", fired)
+                rig.pumpTicks(25)
+            }
+            // Let any follow-up pass settle, then verify global invariants.
+            var settleTicks = 0
+            while (rig.midSongInFlight > 0 && settleTicks < 400) {
+                rig.pumpTicks(1)
+                settleTicks++
+            }
+            if (rig.midSongInFlight > 0) {
+                c.cancelForTransition()
+                rig.pumpTicks(5)
+            }
+            if (abortExpected) {
+                rig.pumpTicks(5)
+                assertNull("engine must not own playback after $phase abort", rig.activeEngine)
+                assertFalse("Exo must not be torn down by aborted switch", rig.fakeExoState.tornDown)
+                assertEquals(1f, rig.fakeExoState.volume, 0.001f)
+                assertTrue("Exo handleAudioFocus must be restored", rig.fakeExoState.handlesFocus)
+                assertTrue("Exo becoming-noisy handling must be restored", rig.fakeExoState.noisy)
+                assertAllPrewarmEnginesReleased(rig)
+                assertSingleAudibleOwner(rig)
+            } else {
+                assertEquals(1f, rig.fakeExoState.volume, 0.001f)
+                assertTrue("Exo handleAudioFocus must be restored", rig.fakeExoState.handlesFocus)
+                assertTrue("Exo becoming-noisy handling must be restored", rig.fakeExoState.noisy)
+                assertSingleAudibleOwner(rig)
+                assertAllPrewarmEnginesReleased(rig)
+                if (rig.activeEngine != null) {
+                    assertTrue("engine commit implies Exo paused", !rig.fakeExoState.playing)
+                    assertTrue(abs(rig.commitPosDiffMs) <= 35L)
+                } else {
+                    assertFalse(rig.fakeExoState.tornDown)
+                    assertTrue("Exo must still be playing when switch aborted", rig.fakeExoState.playing)
+                }
+            }
+        } finally {
+            rig.close()
+        }
+    }
+
+    private fun assertSingleAudibleOwner(rig: Rig) {
+        if (rig.activeEngine != null) {
+            assertFalse("Exo must not sound once engine owns session", rig.fakeExoState.playing)
+        }
+        // Count live (non-released) engines: at most one, and it must be activeEngine.
+        val live = rig.builtEngines.filterNot { isReleased(it) }
+        assertTrue("leaked un-released prewarm engines: live=${live.size} active=${rig.activeEngine != null}",
+            live.size <= 1 && (live.isEmpty() || live.single() === rig.activeEngine))
+    }
+
+    private fun assertAllPrewarmEnginesReleased(rig: Rig) {
+        for (e in rig.builtEngines) {
+            if (e !== rig.activeEngine) {
+                assertTrue("prewarm engine must be released after switch ends without it", isReleased(e))
+            }
+        }
+    }
+
+    private fun isReleased(p: EnginePlayer): Boolean {
+        val f = EnginePlayer::class.java.getDeclaredField("closed").apply { isAccessible = true }
+        return f.getBoolean(p)
+    }
+
+    private fun pssKb(): Long = runCatching {
+        File("/proc/self/smaps_rollup").readLines()
+            .firstOrNull { it.startsWith("Pss:") }
+            ?.substringAfter("Pss:")?.trim()?.substringBefore(" ")?.toLong() ?: -1L
+    }.getOrDefault(-1L)
+
+    private fun threadCount(): Int = File("/proc/self/task").list()?.size ?: -1
+
+    private var lastCorrelationNorm = 0.0
+
+    /** Normalized cross-correlation of heard mono segment against source tape around expected frame. */
+    private fun correlateSourceFrame(heard: FloatArray, startIndex: Int, expectedFrame: Long, searchFrames: Int): Long {
+        val window = 2_048
+        val src = sourceLeft.getValue("ea")
+        require(startIndex + window <= heard.size) { "not enough heard samples: ${heard.size - startIndex}" }
+        var meanH = 0.0
+        for (i in 0 until window) meanH += heard[startIndex + i]
+        meanH /= window
+        var varH = 0.0
+        for (i in 0 until window) { val d = heard[startIndex + i] - meanH; varH += d * d }
+
+        val minLag = (expectedFrame - searchFrames).coerceAtLeast(0L)
+        val maxLag = (expectedFrame + searchFrames).coerceAtMost(src.size - window - 1L)
+        var bestLag = minLag
+        var bestScore = Double.NEGATIVE_INFINITY
+        var lag = minLag
+        while (lag <= maxLag) {
+            var sum = 0.0
+            for (i in 0 until window step 2) {
+                sum += (heard[startIndex + i] - meanH) * src[(lag + i).toInt()]
+            }
+            if (sum > bestScore) { bestScore = sum; bestLag = lag }
+            lag++
+        }
+        var fineBest = bestLag
+        var fineScore = Double.NEGATIVE_INFINITY
+        for (l in (bestLag - 3).coerceAtLeast(minLag)..(bestLag + 3).coerceAtMost(maxLag)) {
+            val mS = meanS(src, l, window)
+            var sum = 0.0
+            for (i in 0 until window) sum += (heard[startIndex + i] - meanH) * (src[(l + i).toInt()] - mS)
+            if (sum > fineScore) { fineScore = sum; fineBest = l }
+        }
+        var meanS = 0.0
+        for (i in 0 until window) meanS += src[(fineBest + i).toInt()]
+        meanS /= window
+        var varS = 0.0
+        var cov = 0.0
+        for (i in 0 until window) {
+            val hs = heard[startIndex + i] - meanH
+            val ss = src[(fineBest + i).toInt()] - meanS
+            cov += hs * ss
+            varS += ss * ss
+        }
+        lastCorrelationNorm = if (varH > 0 && varS > 0) cov / sqrt(varH * varS) else 0.0
+        return fineBest
+    }
+
+    private fun meanS(src: FloatArray, l: Long, window: Int): Double {
+        var s = 0.0
+        for (i in 0 until window) s += src[(l + i).toInt()]
+        return s / window
+    }
+
+    private class PairResult(
+        val entryPosMs: Long,
+        val userSeekCalls: Int,
+        val prevNextCalls: Int,
+        val frozenExitMs: Long,
+        val overlapMs: Long,
+        val recipeId: String,
+        val planGeneration: Long,
+    )
+
+    private fun runPairUntilHandover(manual: Boolean): PairResult {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 300L)
+            if (manual) {
+                rig.fakeExoState.userSeekTo(900L)
+                val c = rig.coordinator()
+                c.cancelForTransition()
+                c.start("ea", 0)
+            } else {
+                var settled = false
+                rig.preflightHook = { if (settled) null else "probing" }
+                val c = rig.coordinator()
+                c.start("ea", 0)
+                rig.pumpUntil("natural preflight probe to pass grace") { rig.fakeExoState.posMs >= 900L }
+                settled = true
+                rig.qualityFlow.tryEmit("ea")
+            }
+            rig.pumpUntil("engine to take over A ($manual)", maxTicks = 900) { rig.activeEngine != null }
+            val engine = rig.activeEngine!!
+            val entryPos = engine.currentPosition
+            rig.pumpUntil("planned mix to arm ($manual)", maxTicks = 900) {
+                engine.upcomingMix != null || rig.completions.isNotEmpty()
+            }
+            val armed = engine.upcomingMix ?: error("no planned mix armed\n${rig.dump()}")
+            rig.pumpUntil("handover mix ($manual)", maxTicks = 1_600) { rig.completions.any { it.second == "DONE" } }
+            assertDoneMixUsed(rig, requireNotNull(armed))
+            return PairResult(entryPos, rig.fakeExoState.userSeekCalls, rig.fakeExoState.prevNextCalls,
+                armed.frozenExitMs, armed.overlapDurationMs, armed.recipeId, armed.generation)
+        } finally {
+            rig.close()
+        }
+    }
+
+    private fun assertDoneMixUsed(rig: Rig, armed: TransitionPlanV1) {
+        assertTrue("unexpected fallback callbacks: ${rig.fallbacks} boundary=${rig.boundaryFallbacks}",
+            rig.fallbacks.isEmpty() && rig.boundaryFallbacks.isEmpty())
+        val done = rig.completions.filter { it.second == "DONE" }
+        assertEquals("expected exactly one DONE mix completion: ${rig.completions.map { it.second }}\n${rig.dump()}",
+            1, done.size)
+        val (plan, _, receipt) = done.single()
+        assertNotNull(receipt)
+        assertFalse("safety net must not have replaced the plan", receipt!!.safetyNet)
+        assertEquals(armed.planId, plan.planId)
+        assertEquals(armed.generation, plan.generation)
+        assertEquals(armed.planId, receipt.planId)
+        assertEquals(armed.generation, receipt.generation)
+        assertEquals("ea", plan.outTrackId)
+        assertEquals("eb", plan.inTrackId)
+        assertEquals(10_800L, plan.frozenExitMs)
+        assertEquals(2_000L, plan.overlapDurationMs)
+        val snapshot = rig.activeEngine!!.recentSnapshot()
+        assertTrue("native HANDOVER event for generation ${plan.generation} not found:\n${snapshot.joinToString("\n")}",
+            snapshot.any { it.startsWith("HANDOVER ") && it.contains("generation=${plan.generation}") })
+    }
+
+    private fun fakeItemHasB(rig: Rig): Boolean =
+        (0 until rig.fakeExoState.items.size).any { rig.fakeExoState.items[it].mediaId == "eb" }
+
+    private fun item(id: String): MediaItem = MediaItem.Builder().setMediaId(id)
+        .setUri(Uri.parse("bitchord://watch?v=$id")).build()
+
+    private inner class Rig {
+        val analyzerUpdates = MutableSharedFlow<String>(extraBufferCapacity = 64)
+        val qualityFlow = MutableSharedFlow<String>(extraBufferCapacity = 64)
+        val readyIds = mutableSetOf("ea", "eb", "ec")
+        val analyzingIds = mutableSetOf<String>()
+        val pinnedExoIds = mutableSetOf<String>()
+        val needsSourceIds = mutableSetOf<String>()
+        var legacyPhase: String? = null
+        var versionSwap = false
+        var automixOn = true
+        var routeOk = true
+        var midSongInFlight = 0
+            private set
+        var currentStatus: String? = null
+            private set
+        var decodeGate: java.util.concurrent.CountDownLatch? = null
+        var preflightHook: suspend (MediaItem) -> String? = { null }
+        var onMakeSwitchEngine: ((EnginePlayer) -> Unit)? = null
+        var rampHook: (() -> Unit)? = null
+        var lastSwitchEngine: EnginePlayer? = null
+        var trackHeardPcm = false
+        val heardPcm = ArrayList<Float>()
+        var heardFrameIndexAtCommit = -1
+        var upgradeJob: Job? = null
+        var upgradeActiveAtFirstSwitchEngine = true
+        private var sawSwitchEngineBuilt = false
+        var exoPosAtCommitMs: Double? = null
+        var savedExoVolumeAtCommit: Float? = null
+        var maxPrewarmPssKb = -1L
+        var maxPrewarmThreads = -1
+        var mixFromFrames = 518_400L
+        var commitRefused = false
+        private var lastAudioNs = System.nanoTime()
+        private var lastLooperMs = 0L
+
+        fun heardFramesAfterCommit(): Long =
+            if (heardFrameIndexAtCommit < 0) 0L else (heardPcm.size - heardFrameIndexAtCommit).toLong()
+
+        var activeEngine: EnginePlayer? = null
+        val builtEngines = CopyOnWriteArrayList<EnginePlayer>()
+        var exoPauseCallsBeforeCommit = -1
+        var commitPosDiffMs = Long.MAX_VALUE
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val notes = CopyOnWriteArrayList<String>()
+        val statuses = CopyOnWriteArrayList<String>()
+        val fallbacks = CopyOnWriteArrayList<String>()
+        val boundaryFallbacks = CopyOnWriteArrayList<String>()
+        val completions = CopyOnWriteArrayList<Triple<TransitionPlanV1, String, EngineMixReceipt?>>()
+        private val generations = AtomicLong(100_000)
+        val fakeExoState = FakeExoState()
+        private val analyzer = mockk<TrackAnalyzer>(relaxed = true)
+        private val preparer = mockk<PairPreparer>(relaxed = true)
+        private val controller = mockk<CrossfadeController>(relaxed = true)
+
+        fun item(id: String) = this@EngineEntryCoordinatorTest.item(id)
+
+        init {
+            Speaker.reset()
+            fakeExoState.onVolumeChanged = { v ->
+                if (v < 0.999f && v > 0f && !fakeExoState.tornDown) {
+                    val h = rampHook
+                    rampHook = null
+                    h?.invoke()
+                }
+            }
+            Speaker.heard = { l, _ ->
+                if (trackHeardPcm) heardPcm.add(l)
+            }
+            every { analyzer.analysisUpdates } returns analyzerUpdates
+            every { analyzer.analysisFor(any()) } answers {
+                val id = firstArg<String>()
+                if (id in readyIds) {
+                    TrackAnalysis(status = TrackAnalysis.STATUS_READY, trackId = id, quality = TrackAnalysis.QUALITY_FULL)
+                } else {
+                    TrackAnalysis(trackId = id)
+                }
+            }
+            every { analyzer.isAnalysing(any()) } answers { firstArg<String>() in analyzingIds }
+            every { analyzer.shouldDeferAnalysisForLiveTape(any(), any(), any()) } returns false
+            every { analyzer.tapeGateMediaId(any(), any(), any()) } returns null
+            every { analyzer.hasCanonicalTapeSource(any()) } returns false
+            every { analyzer.analysisMatchesSource(any(), any(), any(), any()) } returns true
+            every { analyzer.stemsEnabled() } returns false
+            mockkConstructor(TapeStore::class)
+            every { anyConstructed<TapeStore>().get(any(), any(), any(), any(), any(), any(), any(), any()) } answers {
+                decodeGate?.await()
+                songs.getValue(firstArg<String>())
+            }
+            mockkObject(EngineSeekAssets.Companion, EngineStemTarget.Companion)
+            every { EngineSeekAssets.capture(any(), any(), any(), any()) } returns null
+            every { EngineStemTarget.from(any(), any()) } returns null
+            every { controller.enginePreparer() } returns preparer
+            every { controller.engineRequest(any()) } answers {
+                val p = firstArg<Player>()
+                val a = p.currentMediaItem?.mediaId
+                val b = p.nextMediaItemIndex.takeIf { it >= 0 }?.let { p.getMediaItemAt(it).mediaId }
+                if (a == null || b == null || a == b) null else PrepRequest(
+                    PrepTrack(a, 60.0), PrepTrack(b, 60.0),
+                    com.music.bitchord.playback.smart.choreo.DjLevel.entries.last(), 0.0,
+                )
+            }
+            coEvery { preparer.engineSession(any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } answers {
+                val request = firstArg<PrepRequest>()
+                val a = secondArg<Tape>()
+                val b = thirdArg<Tape>()
+                if (a.id == b.id || a.id !in readyIds || b.id !in readyIds) return@answers null
+                return@answers session(request, a, b, arg(6), arg(8))
+            }
+            every { preparer.completeEngineMix(any(), any(), any()) } answers {
+                completions += Triple(firstArg<TransitionPlanV1>(), secondArg<String>(), arg(2))
+                Unit
+            }
+        }
+
+        private fun session(
+            request: PrepRequest,
+            a: Tape,
+            b: Tape,
+            selected: (TransitionPlanV1) -> Unit,
+            ready: (PreparedPair) -> Unit,
+        ): LoopMixSession? {
+            val gen = request.machineGeneration ?: return null
+            val length = 96_000
+            val from = mixFromFrames
+            val handle = HostScripts.fade(a.path, b.path, from, length)
+            if (handle == 0L) return null
+            val exit = from / 48
+            val plan = TransitionPlanV1(
+                planId = "plan-$gen", generation = gen, outTrackId = a.id, inTrackId = b.id,
+                djLevel = CoreDjLevel.CLUB, geometry = TransitionGeometry.STRAIGHT,
+                frozenExitMs = exit, frozenEntryMs = 0, swapDownbeatMs = exit,
+                overlapDurationMs = length / 48L, barDurationMs = 2_000,
+                recipeId = "F4", recipeName = "Mashup",
+            )
+            val pair = mockk<PreparedPair>(relaxed = true)
+            every { pair.transitionPlanV1 } returns plan
+            every { pair.preparedSessionNoStem } returns false
+            val renderer = mockk<LoopMixRenderer>(relaxed = true)
+            every { renderer.takeForEngine() } returns handle
+            val session = mockk<LoopMixSession>(relaxed = true)
+            every { session.renderer } returns renderer
+            every { session.handoverMixSec } returns length / 48_000.0
+            every { session.handoverTrack } returns length / 48_000.0
+            selected(plan)
+            ready(pair)
+            return session
+        }
+
+        fun buildEngine(
+            fb: (Int, Long, String?, Boolean) -> Unit,
+            bfb: (Int, Long, String?, Boolean, Boolean) -> Unit,
+        ): Pair<EnginePlayer, DspChain> {
+            val dsp = DspChain()
+            val e = EnginePlayer(
+                app, analyzer, controller, dsp, null,
+                loudness = { 1f }, enabled = { true },
+                needsExoSource = { it.mediaId in pinnedExoIds },
+                fallback = { i, ms, id, failed ->
+                    fallbacks += "engine:$i/$ms/$id/$failed"
+                    fb(i, ms, id, failed)
+                },
+                nextGeneration = { generations.incrementAndGet() },
+                stopAfterTrack = { false },
+                onBoundaryFallback = { i, ms, id, failed, ended ->
+                    boundaryFallbacks += "engineB:$i/$ms/$id/$failed/$ended"
+                    bfb(i, ms, id, failed, ended)
+                },
+            )
+            createdEngines += e
+            builtEngines += e
+            return e to dsp
+        }
+
+        fun coordinator(): EngineEntryCoordinator {
+            val exo = fakeExoState.proxy()
+            return EngineEntryCoordinator(
+                scope = scope,
+                exoProvider = { exo },
+                canConsiderEntry = { activeEngine == null && automixOn && routeOk && fakeExoState.isPlayingProxy() },
+                verdictFor = { target, allowAudible ->
+                    val cur = fakeExoState.items.getOrNull(fakeExoState.index)
+                    engineEntryVerdict(EngineEntryState(
+                        flagOn = true, killSwitch = false, automixOn = automixOn, speedUnity = true, skipSilenceOff = true,
+                        breakerOpen = false, bitPerfectOff = true, engineActive = activeEngine != null,
+                        targetMediaId = target, currentMediaId = cur?.mediaId, controllerReady = true,
+                        legacyPhase = legacyPhase, versionSwapActive = versionSwap, speakersActive = false,
+                        itemAudibleMs = if (!allowAudible && fakeExoState.playing && fakeExoState.posMs >= 250L)
+                            fakeExoState.posMs else null,
+                        needsExoSource = cur?.mediaId in needsSourceIds,
+                    ))
+                },
+                preflight = { item, _ -> preflightHook(item) },
+                streamAllowed = { true },
+                canMidSongRendition = { true },
+                directEnter = { p ->
+                    val queue = (0 until p.mediaItemCount).map(p::getMediaItemAt)
+                    val idx = p.currentMediaItemIndex
+                    val pos = p.currentPosition
+                    val (next, _) = buildEngine({ _, _, _, _ -> }, { _, _, _, _, _ -> })
+                    next.volume = p.volume
+                    p.pause()
+                    p.stop()
+                    p.clearMediaItems()
+                    next.setMediaItems(queue, idx, pos)
+                    next.prepare()
+                    next.playWhenReady = true
+                    activeEngine = next
+                    null
+                },
+                midSongEnter = { p, target ->
+                    val switch = EngineMidSongSwitch(
+                        checkStillValid = { e, cur ->
+                            activeEngine == null && automixOn && routeOk && !(upgradeJob?.isActive == true) &&
+                                !fakeExoState.tornDown && e.isPlaying &&
+                                e.currentMediaItem?.mediaId == cur.mediaId &&
+                                legacyPhase == null && !versionSwap &&
+                                engineEntryVerdict(EngineEntryState(
+                                    flagOn = true, killSwitch = false, automixOn = automixOn, speedUnity = true,
+                                    skipSilenceOff = true, breakerOpen = false, bitPerfectOff = true, engineActive = false,
+                                    targetMediaId = cur.mediaId, currentMediaId = e.currentMediaItem?.mediaId,
+                                    controllerReady = true, legacyPhase = legacyPhase, versionSwapActive = versionSwap,
+                                    speakersActive = false, needsExoSource = cur.mediaId in needsSourceIds,
+                                )).reason == null
+                        },
+                        makeEngine = { fb, bfb ->
+                            if (!sawSwitchEngineBuilt) {
+                                sawSwitchEngineBuilt = true
+                                upgradeActiveAtFirstSwitchEngine = upgradeJob?.isActive == true
+                            }
+                            buildEngine(fb, bfb).also { (engine, _) ->
+                                lastSwitchEngine = engine
+                                onMakeSwitchEngine?.invoke(engine)
+                            }
+                        },
+                        rememberLengths = { _, _ -> },
+                        onFallback = { i, ms, id, f -> fallbacks += "switch:$i/$ms/$id/$f" },
+                        onBoundaryFallback = { i, ms, id, f, end -> boundaryFallbacks += "switchB:$i/$ms/$id/$f/$end" },
+                        commit = { next, _, exoPlayer, savedVolume ->
+                            if (commitRefused) {
+                                savedExoVolumeAtCommit = savedVolume
+                                false
+                            } else {
+                                exoPauseCallsBeforeCommit = fakeExoState.pauseCalls
+                                commitPosDiffMs = next.rawPositionMs - exoPlayer.currentPosition
+                                exoPosAtCommitMs = exoPlayer.currentPosition.toDouble()
+                                savedExoVolumeAtCommit = savedVolume
+                                heardFrameIndexAtCommit = heardPcm.size
+                                fakeExoState.tornDown = true
+                                next.volume = savedVolume
+                                activeEngine = next
+                                exoPlayer.pause()
+                                exoPlayer.stop()
+                                exoPlayer.clearMediaItems()
+                                exoPlayer.volume = savedVolume
+                                true
+                            }
+                        },
+                        setExoFocusHandling = { handle ->
+                            p.setAudioAttributes(
+                                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
+                                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), handle,
+                            )
+                            p.setHandleAudioBecomingNoisy(handle)
+                        },
+                        prewarmTimeoutMs = 10_000L,
+                        primeTimeoutMs = 800L,
+                        alignAttempts = 12,
+                        minRemainingMs = 20_000L,
+                        seekEpoch = { fakeExoState.seekEpoch },
+                    )
+                    midSongInFlight++
+                    try {
+                        switch.switch(p, target)
+                    } finally {
+                        midSongInFlight--
+                    }
+                },
+                note = { mediaId, index, attempts, outcome -> notes += "$mediaId@$index#$attempts $outcome" },
+                onStatus = { text -> currentStatus = text; if (text != null) statuses += text },
+                qualityChanges = qualityFlow,
+                awaitUpgradeLookup = { upgradeJob?.takeIf { it.isActive }?.join() },
+                minMidSongRemainingMs = { 20_000L },
+            )
+        }
+
+        fun pumpTicks(n: Int) = repeat(n) { pumpOnce() }
+
+        fun pumpUntil(what: String, maxTicks: Int = 1_500, cond: () -> Boolean) {
+            val startReal = System.nanoTime()
+            var ticks = 0
+            while (!cond()) {
+                if (ticks >= maxTicks || System.nanoTime() - startReal > 90_000_000_000L) {
+                    fail("timed out waiting for $what after $ticks ticks\n${dump()}")
+                }
+                pumpOnce()
+                ticks++
+            }
+        }
+
+        fun pumpFineUntil(maxVirtualMs: Int, cond: () -> Boolean) {
+            val looper = shadowOf(Looper.getMainLooper())
+            var elapsed = 0L
+            while (!cond() && elapsed < maxVirtualMs) {
+                elapsed += 2
+                looper.idleFor(Duration.ofMillis(2))
+                Thread.sleep(0, 150_000)
+                looper.idle()
+                subStepAudio(96, 2)
+            }
+            looper.idle()
+        }
+
+        private fun subStepAudio(frames: Int, dtMs: Int) {
+            val looper = shadowOf(Looper.getMainLooper())
+            // Consume like a real AudioTrack: frames track elapsed wall time, never faster than the tick.
+            val nowNs = System.nanoTime()
+            val wallFrames = ((nowNs - lastAudioNs) * 48L / 1_000_000_000L).toInt()
+            lastAudioNs = nowNs
+            val stepFrames = if (midSongInFlight > 0) wallFrames.coerceIn(48, frames) else frames
+            val eng = activeEngine ?: lastSwitchEngine?.takeIf { it.isPlaying && !isReleased(it) }
+            if (eng != null) {
+                eng.paceWhileLoadingNext(dtMs.toLong(), false)
+                if (Speaker.isPlaying()) {
+                    val until = System.nanoTime() + 500_000_000L
+                    while (Speaker.queued() < stepFrames && eng.isPlaying && System.nanoTime() < until) {
+                        Thread.sleep(0, 200_000)
+                        looper.idle()
+                    }
+                    val n = Speaker.advance(stepFrames)
+                    if (fakeExoState.playing) fakeExoState.advanceFrames(n.toLong())
+                } else {
+                    if (fakeExoState.playing) fakeExoState.advanceFrames(stepFrames.toLong())
+                }
+            } else {
+                Speaker.advance(stepFrames)
+                if (fakeExoState.playing) fakeExoState.advanceFrames(stepFrames.toLong())
+            }
+            lastSwitchEngine?.let { se ->
+                if (activeEngine == null && se.prewarmSettled) {
+                    val pss = pssKb()
+                    if (pss > maxPrewarmPssKb) maxPrewarmPssKb = pss
+                    val tc = threadCount()
+                    if (tc > maxPrewarmThreads) maxPrewarmThreads = tc
+                }
+            }
+        }
+
+        private fun pumpOnce() {
+            val looper = shadowOf(Looper.getMainLooper())
+            looper.idleFor(Duration.ofMillis(10))
+            Thread.sleep(0, 200_000)
+            looper.idle()
+            subStepAudio(480, 10)
+            looper.idleFor(Duration.ofMillis(10))
+            Thread.sleep(0, 100_000)
+            looper.idle()
+            subStepAudio(480, 10)
+            lastLooperMs += 20
+        }
+
+        fun dump(): String {
+            val e = activeEngine ?: lastSwitchEngine
+            val lines = e?.recentSnapshot()?.takeLast(25)?.joinToString("\n") { "  $it" } ?: ""
+            return "pos=${e?.currentPosition} idx=${e?.currentMediaItemIndex} playing=${e?.isPlaying} " +
+                "upcoming=${e?.upcomingMix?.planId} statuses=$statuses notes=${notes.takeLast(12)}\n" +
+                "completions=${completions.map { it.second }}\nfallbacks=$fallbacks\nengine lines:\n$lines"
+        }
+
+        fun close() { scope.cancel() }
+    }
+
+    private class FakeExoState {
+        val items = mutableListOf<MediaItem>()
+        var index = 0
+        private var posFrames = 0L
+        var posMs: Long
+            get() = posFrames * 1000L / 48_000L
+            set(value) { posFrames = value * 48L }
+        var durationMs = 60_000L
+        var playing = true
+        var playWhenReady = true
+        var volume = 1f
+        var repeatMode = Player.REPEAT_MODE_OFF
+        var pauseCalls = 0
+        var stopCalls = 0
+        var tornDown = false
+        var handlesFocus = true
+        var noisy = true
+        var userSeekCalls = 0
+        var prevNextCalls = 0
+        var seekEpoch = 0L
+
+        fun advanceFrames(frames: Long) { posFrames += frames }
+        val volumeLog = CopyOnWriteArrayList<Float>()
+        var onVolumeChanged: ((Float) -> Unit)? = null
+        private val listeners = CopyOnWriteArrayList<Player.Listener>()
+        private val events = Player.Events(FlagSet.Builder().build())
+        private var proxyInstance: ExoPlayer? = null
+
+        fun isPlayingProxy() = playing
+
+        fun setQueue(list: List<MediaItem>, startIndex: Int, startPos: Long) {
+            items.clear()
+            items.addAll(list)
+            index = startIndex
+            posMs = startPos
+            playing = true
+            playWhenReady = true
+        }
+
+        fun addTail(item: MediaItem) {
+            items.add(item)
+            emit()
+        }
+
+        fun pause() {
+            pauseCalls++
+            playing = false
+            playWhenReady = false
+            emit()
+        }
+
+        fun focusLossPause() {
+            if (handlesFocus) {
+                playing = false
+                playWhenReady = false
+            }
+            emit()
+        }
+
+        fun userSeekTo(targetMs: Long) {
+            userSeekCalls++
+            seekEpoch++
+            posMs = targetMs
+            emit()
+        }
+
+        fun skipToNext() {
+            seekEpoch++
+            if (index + 1 < items.size) {
+                index++
+                posMs = 0L
+            }
+            prevNextCalls++
+            emit()
+        }
+
+        fun proxy(): ExoPlayer {
+            proxyInstance?.let { return it }
+            val selfRef = arrayOfNulls<ExoPlayer>(1)
+            val p = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, args ->
+                val a = args ?: emptyArray()
+                when (method.name) {
+                    "equals" -> selfRef[0] === a.getOrNull(0)
+                    "hashCode" -> System.identityHashCode(selfRef[0])
+                    "toString" -> "FakeExo($posMs, playing=$playing)"
+                    "getCurrentMediaItem" -> items.getOrNull(index)
+                    "getCurrentMediaItemIndex" -> if (items.isEmpty()) C.INDEX_UNSET else index
+                    "getNextMediaItemIndex" -> if (index + 1 < items.size) index + 1 else C.INDEX_UNSET
+                    "getMediaItemCount" -> items.size
+                    "getMediaItemAt" -> items[a[0] as Int]
+                    "getCurrentPosition", "getPosition", "getBufferedPosition", "getContentPosition" -> this@FakeExoState.posMs
+                    "getDuration" -> durationMs
+                    "isPlaying" -> playing
+                    "getPlayWhenReady" -> playWhenReady
+                    "setPlayWhenReady" -> {
+                        playWhenReady = a[0] as Boolean
+                        playing = playWhenReady
+                        emit()
+                        null
+                    }
+                    "getPlaybackState" -> if (items.isEmpty()) Player.STATE_IDLE else Player.STATE_READY
+                    "getVolume" -> volume
+                    "setVolume" -> {
+                        volume = a[0] as Float
+                        volumeLog.add(volume)
+                        onVolumeChanged?.invoke(volume)
+                        null
+                    }
+                    "getRepeatMode" -> repeatMode
+                    "setRepeatMode" -> { repeatMode = a[0] as Int; null }
+                    "getShuffleModeEnabled" -> false
+                    "pause" -> { pause(); null }
+                    "stop" -> { stopCalls++; playing = false; playWhenReady = false; emit(); null }
+                    "clearMediaItems" -> { items.clear(); index = 0; emit(); null }
+                    "seekTo" -> {
+                        val target: Long
+                        if (a.size >= 2 && a[1] is Long) {
+                            index = (a[0] as Int).coerceIn(0, (items.size - 1).coerceAtLeast(0))
+                            target = a[1] as Long
+                        } else target = a[0] as Long
+                        userSeekCalls++
+                        seekEpoch++
+                        posMs = target
+                        emit()
+                        null
+                    }
+                    "seekToNext", "seekToNextMediaItem" -> { skipToNext(); null }
+                    "seekToPrevious", "seekToPreviousMediaItem" -> {
+                        prevNextCalls++
+                        if (index > 0) index--
+                        posMs = 0L
+                        emit()
+                        null
+                    }
+                    "addListener" -> { listeners.add(a[0] as Player.Listener); null }
+                    "removeListener" -> { listeners.remove(a[0]); null }
+                    "setAudioAttributes" -> {
+                        if (a.size >= 2 && a[1] is Boolean) handlesFocus = a[1] as Boolean
+                        null
+                    }
+                    "getAudioAttributes" -> AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build()
+                    "setHandleAudioBecomingNoisy" -> { noisy = a[0] as Boolean; null }
+                    "getAudioSessionId" -> C.AUDIO_SESSION_ID_UNSET
+                    else -> when (method.returnType) {
+                        java.lang.Boolean.TYPE -> false
+                        java.lang.Integer.TYPE -> 0
+                        java.lang.Long.TYPE -> 0L
+                        java.lang.Float.TYPE -> 0f
+                        java.lang.Double.TYPE -> 0.0
+                        java.lang.Short.TYPE -> 0.toShort()
+                        java.lang.Byte.TYPE -> 0.toByte()
+                        java.lang.Character.TYPE -> ' '
+                        com.google.common.util.concurrent.ListenableFuture::class.java -> Futures.immediateFuture(null)
+                        else -> null
+                    }
+                }
+            } as ExoPlayer
+            selfRef[0] = p
+            proxyInstance = p
+            return p
+        }
+
+        private fun emit() {
+            val p = proxyInstance ?: return
+            for (l in listeners.toList()) runCatching { l.onEvents(p, events) }
+        }
+    }
+}
