@@ -161,6 +161,14 @@ class MarriedBlendTest {
             strict, shortWinner(), mapOf("bothAudibleBars" to 0.41)))
     }
 
+    @Test fun gentleSweepKeepsItsPlaceUnlessRelaxedMarriedScoresHigher() {
+        val gentle = shortWinner().copy(choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, longSweep = true))
+        assertTrue(!PairPlanner.prefersStandIn(gentle, winnerTotal = .707, replacementTotal = .436))
+        assertTrue(PairPlanner.prefersStandIn(gentle, winnerTotal = .760, replacementTotal = .835))
+        assertTrue(!PairPlanner.prefersStandIn(gentle, winnerTotal = .700, replacementTotal = .700))
+        assertTrue(PairPlanner.prefersStandIn(shortWinner(), winnerTotal = .619, replacementTotal = -.831))
+    }
+
     private fun shortWinner(): TransitionPlanV1 = TransitionPlanV1(
         planId = "short-swap", generation = 1, outTrackId = "a", inTrackId = "b",
         djLevel = DjLevel.FESTIVAL, geometry = TransitionGeometry.STRAIGHT,

@@ -70,15 +70,21 @@ object PairPlanner {
         // Second pass, only for the abrupt wide-tempo swap: strict beat evidence runs first
         // and is unchanged for every other pair. When it yields no MARRIED candidate at all
         // and the winner is an unearned sub-two-bar swap at a wide tempo gap, one relaxed
-        // married search may stand in for that swap alone. Ordinary pairs pay only the
-        // trigger checks (one gap computation and a parts lookup); the extra generation
-        // runs only on trigger pairs, so planning time there is unchanged elsewhere.
+        // married search may stand in for that swap. A gentle phrase sweep is already a
+        // musical blend, so the relaxed candidate must beat it on normal total including
+        // opening cost; an abrupt winner is still replaced so the reported cut stays fixed.
+        // Ordinary pairs pay only the trigger checks (one gap computation and a parts
+        // lookup); the extra generation runs only on trigger pairs.
         val winner = ranked.firstOrNull()
-        val standIn = winner?.let {
-            relaxedMarriedStandIn(pool.request, catalog, pool.candidates, it, it.scoreParts)
+        val standIn = winner?.let { chosen ->
+            relaxedMarriedStandIn(pool.request, catalog, pool.candidates, chosen, chosen.scoreParts)
                 ?.let { poolStandIn ->
                     MaestroJointRanker.rankWithEvidence(pool.request, poolStandIn, 1, trace)
                         ?.withEvidence()?.firstOrNull()
+                        ?.takeIf { replacement ->
+                            prefersStandIn(chosen, chosen.scoreParts["musical"] ?: Double.POSITIVE_INFINITY,
+                                replacement.scoreParts["musical"] ?: Double.NEGATIVE_INFINITY)
+                        }
                 }
         }
         val candidates = if (standIn != null && winner != null) {
@@ -114,6 +120,18 @@ object PairPlanner {
         val relaxed = ClubEnginePlanner.generateCandidates(request, catalog, relaxedMarried = true)
             .candidates.filter { it.choreography?.craft?.move == CraftMove.MARRIED }
         return relaxed.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * A gentle phrase sweep is already a continuous blend the listener can follow; only a
+     * relaxed married candidate with a better ordinary score may take its place. Any other
+     * unearned short wide swap is replaced outright. Scores include opening cost already.
+     */
+    internal fun prefersStandIn(winner: TransitionPlanV1, winnerTotal: Double, replacementTotal: Double): Boolean {
+        val gentleSweep = winner.choreography?.let {
+            it.technique == DjTechnique.PHRASE_BLEND && it.longSweep
+        } == true
+        return !gentleSweep || replacementTotal > winnerTotal
     }
 
     /** A dry Club-engine floor at the already chosen musical moment. Never reranks the refused move. */

@@ -34,12 +34,15 @@ object PlanSurvey {
         val generated = ClubEnginePlanner.generateCandidates(request, catalog, trace, stats)
         val strictScored = MaestroJointRanker.scored(request, generated.candidates, trace)
         // Same second pass as production (PairPlanner): a relaxed-evidence MARRIED stand-in
-        // for an unearned sub-two-bar wide-tier swap leads the rows, so the survey winner
-        // is the winner the app would play. Strict rows follow unchanged.
+        // for an unearned sub-two-bar wide-tier swap leads the rows when it stands in, so
+        // the survey winner is the winner the app would play. Strict rows follow unchanged.
         val strictWinner = strictScored.firstOrNull()
         val standIn = strictWinner?.let { (plan, score) ->
             PairPlanner.relaxedMarriedStandIn(request, catalog, generated.candidates, plan, score.parts)
                 ?.let { MaestroJointRanker.scored(request, it, trace).firstOrNull() }
+                ?.takeIf { (_, replacement) ->
+                    PairPlanner.prefersStandIn(plan, score.total, replacement.total)
+                }
         }
         val scored = if (standIn != null) listOf(standIn) + strictScored else strictScored
         val rows = scored.map { (plan, score) ->
