@@ -360,6 +360,22 @@ val testEngineTransport by tasks.registering(Test::class) {
         providers.gradleProperty(key).orNull?.let { systemProperty(key, it) }
     }
 }
+// The tape writer's bit-exact case needs the host analysis library (MelSpectrogram.resample), which the
+// app unit-test JVM deliberately does not have. Like the engine tests above it gets a JVM of its own,
+// with the library required, so a missing library fails instead of skipping. Runs alone as
+// :app:testTapePcmWriter; the same class still runs (and skips) inside the main suite.
+val hostAnalysisDir = project(":djmix-analysis").layout.buildDirectory.dir("host-native")
+val testTapePcmWriter by tasks.registering(Test::class) {
+    group = "verification"
+    description = "Drives TapePcmWriter against the real host analysis resampler, bit-exact across packets."
+    val unit = tasks.named<Test>("testProdDebugUnitTest").get()
+    testClassesDirs = unit.testClassesDirs
+    classpath = unit.classpath
+    include("**/TapePcmWriterTest*")
+    dependsOn(":djmix-analysis:buildHostAnalysis")
+    systemProperty("java.library.path", hostAnalysisDir.get().asFile.absolutePath)
+    systemProperty("bitchord.requireAnalysisLib", "true")
+}
 // MockK needs Byte Buddy's agent. Left alone it starts a second process to attach one to the running test JVM,
 // which a busy or locked-down machine can refuse; loading the same jar at start needs no attaching.
 // Read at execution: AGP fills the classpath after this block runs.
