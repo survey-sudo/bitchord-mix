@@ -13,7 +13,8 @@ object TeaseMaskResolver {
     /** Same scale as PerBeatFeatures' clash test (minor 2nd 1.0, tritone .50, major 2nd .45). */
     private const val ROUGHNESS_THRESHOLD = .30
     private const val GROOVE_CLASH_THRESHOLD = .38
-    private const val VOCAL_ACTIVE = .45f
+    /** Same active-voice evidence the ranker and verifier count: a lyric span, or presence at .42. */
+    private const val VOCAL_ACTIVE = .42f
     private const val VOCAL_CLASH_MAX_SEC = 1.2
     private const val VOCAL_STEP_MS = 20.0
 
@@ -107,8 +108,15 @@ object TeaseMaskResolver {
         var bothSec = 0.0
         var t = 0.0
         while (t < duration) {
-            val a = TrackSignalOps.vocalAtMs(out, plan.outgoingRhythmAt(t)) ?: 0f
-            val b = TrackSignalOps.vocalAtMs(incoming, plan.incomingAt(t)) ?: 0f
+            val aPos = plan.outgoingRhythmAt(t)
+            val bPos = plan.incomingAt(t)
+            // A lyric span counts as singing, exactly as in the mix-clock and verifier
+            // evidence: presence-only counting missed overlaps both of those charge for,
+            // so the Tier-2 dip the spec prescribes never fired on them.
+            val a = if (out.lyricSpans.any { it.contains(aPos) }) 1f
+                else TrackSignalOps.vocalAtMs(out, aPos) ?: 0f
+            val b = if (incoming.lyricSpans.any { it.contains(bPos) }) 1f
+                else TrackSignalOps.vocalAtMs(incoming, bPos) ?: 0f
             // Alternating phrases never put both voices in the same frame/window.
             if (a > VOCAL_ACTIVE && b > VOCAL_ACTIVE) bothSec += VOCAL_STEP_MS / 1000.0
             t += VOCAL_STEP_MS

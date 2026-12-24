@@ -17,6 +17,7 @@ import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.RecipeRegistry
 import com.music.bitchord.djmix.core.contracts.DeckTarget
+import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.PhraseBoundaryV3
 import com.music.bitchord.djmix.core.contracts.SectionType
 import com.music.bitchord.djmix.core.contracts.SongStructureV3
@@ -134,6 +135,19 @@ class MarriedBlendTest {
         val plans = married(runStrayed("a", 164.04), runStrayed("b", 130.03))
         assertTrue(plans.isEmpty(),
             "runs of stray beats must refuse married anchors: ${plans.map { it.planId }}")
+    }
+
+    @Test fun lyricSpansCountAsSingingForTheVocalMask() {
+        // Presence is silent on both fixtures, but both songs sing throughout: the ranker
+        // and verifier count lyric spans as active voices, so Tier 2 must resolve here too
+        // or the floor blends two lead vocals with no dip.
+        val spans = listOf(LyricPhraseSpan(0, 220_000))
+        val out = track("a", 100.0).copy(lyricSpans = spans)
+        val incoming = track("b", 130.03).copy(lyricSpans = spans)
+        val plans = married(out, incoming)
+        assertTrue(plans.isNotEmpty(), "vocal-masked married floor must still generate")
+        assertTrue(plans.all { assertNotNull(it.choreography?.craft).mask.vocalClash },
+            plans.map { it.planId }.toString())
     }
 
     @Test fun wideGapsOnlyGetTheLongestBlend() {
