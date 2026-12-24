@@ -4633,8 +4633,8 @@ class PlaybackService : MediaLibraryService() {
         val entryId = args.getString(EXTRA_QUEUE_MOVE_ENTRY)
         val mediaId = args.getString(EXTRA_QUEUE_MOVE_MEDIA)
         val reason = QueueCoordinator.moveQueueEntryToUser(
-            beforePlayer = { mediaSession?.player },
-            activePlayer = { mediaSession?.player },
+            beforePlayer = { sessionFacade?.currentDelegate },
+            activePlayer = { sessionFacade?.currentDelegate },
             requestedIndex = requestedIndex,
             entryId = entryId,
             mediaId = mediaId,

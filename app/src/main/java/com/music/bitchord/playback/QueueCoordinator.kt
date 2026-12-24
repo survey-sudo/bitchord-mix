@@ -56,6 +56,18 @@ object QueueCoordinator {
         upcomingPartyTracks.map { it.toSong() },
     )
 
+    // Match by ids + occurrence, never reference: settle or a session wrapper can rebuild MediaItems.
+    private fun queueEntryCandidates(player: Player, mediaId: String?, entryId: String?): List<Int> =
+        (0 until player.mediaItemCount).filter { index ->
+            val candidate = player.getMediaItemAt(index)
+            candidate.mediaId == mediaId && candidate.queueEntryId == entryId
+        }
+
+    private fun originalQueueEntryIndex(candidates: List<Int>, requestedIndex: Int, entryId: String?): Int? =
+        if (entryId != null) {
+            candidates.singleOrNull() ?: candidates.firstOrNull { it == requestedIndex }
+        } else candidates.firstOrNull { it == requestedIndex }
+
     internal suspend fun moveQueueEntryToUser(
         beforePlayer: () -> Player?,
         activePlayer: () -> Player?,
@@ -72,16 +84,11 @@ object QueueCoordinator {
     ): String? {
         if (controlsLocked()) return "controls_locked"
         val before = beforePlayer() ?: return "no_player"
-        val candidates = (0 until before.mediaItemCount).filter { index ->
-            val candidate = before.getMediaItemAt(index)
-            candidate.mediaId == mediaId && candidate.queueEntryId == entryId
-        }
-        val originalIndex = if (entryId != null) {
-            candidates.singleOrNull() ?: candidates.firstOrNull { it == requestedIndex }
-        } else candidates.firstOrNull { it == requestedIndex }
-        if (originalIndex == null) return "entry_not_found"
+        val candidates = queueEntryCandidates(before, mediaId, entryId)
+        val originalIndex = originalQueueEntryIndex(candidates, requestedIndex, entryId)
+            ?: return "entry_not_found"
         if (originalIndex == before.currentMediaItemIndex) return "current_item"
-        val original = before.getMediaItemAt(originalIndex)
+        val occurrence = candidates.indexOf(originalIndex)
         val wasHistory = originalIndex < before.currentMediaItemIndex
         val generation = contextGeneration()
         val party = partyToken()
@@ -90,8 +97,7 @@ object QueueCoordinator {
         if (partyToken() != party) return "party_changed"
         if (contextGeneration() != generation) return "context_generation_changed"
         val player = activePlayer() ?: return "no_active_player"
-        val from = (0 until player.mediaItemCount)
-            .filter { player.getMediaItemAt(it) === original }.singleOrNull()
+        val from = queueEntryCandidates(player, mediaId, entryId).getOrNull(occurrence)
             ?: return "entry_missing_after_settle"
         if (from == player.currentMediaItemIndex ||
             (from < player.currentMediaItemIndex) != wasHistory
@@ -127,21 +133,15 @@ object QueueCoordinator {
     ): Boolean {
         if (lockedOrInParty()) return false
         val before = beforePlayer() ?: return false
-        val candidates = (0 until before.mediaItemCount).filter { index ->
-            val candidate = before.getMediaItemAt(index)
-            candidate.mediaId == mediaId && candidate.queueEntryId == entryId
-        }
-        val originalIndex = if (entryId != null) {
-            candidates.singleOrNull() ?: candidates.firstOrNull { it == requestedIndex }
-        } else candidates.firstOrNull { it == requestedIndex }
-        if (originalIndex == null || originalIndex >= before.currentMediaItemIndex) return false
-        val original = before.getMediaItemAt(originalIndex)
-        if (isBoundedContextRow(original)) return false
+        val candidates = queueEntryCandidates(before, mediaId, entryId)
+        val originalIndex = originalQueueEntryIndex(candidates, requestedIndex, entryId) ?: return false
+        if (originalIndex >= before.currentMediaItemIndex) return false
+        val occurrence = candidates.indexOf(originalIndex)
+        if (isBoundedContextRow(before.getMediaItemAt(originalIndex))) return false
         val generation = contextGeneration()
         if (!settle() || lockedOrInParty() || contextGeneration() != generation) return false
         val player = activePlayer() ?: return false
-        val from = (0 until player.mediaItemCount)
-            .filter { player.getMediaItemAt(it) === original }.singleOrNull() ?: return false
+        val from = queueEntryCandidates(player, mediaId, entryId).getOrNull(occurrence) ?: return false
         if (!replayAt(player, from)) return false
         onReplayed(player)
         return true
