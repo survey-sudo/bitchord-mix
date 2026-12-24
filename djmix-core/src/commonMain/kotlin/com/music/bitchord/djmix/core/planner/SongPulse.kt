@@ -14,9 +14,14 @@ import kotlin.math.roundToInt
 internal class SongPulse(private val beatsMs: List<Long>, private val bpm: Double) {
     /** @property beatAtMs the beat nearest the requested moment, on the line.
      *  @property evidence how sure the beats around that moment make us.
-     *  @property jitterMs the stray that most of those beats stay within, NaN when no line was fitted. */
+     *  @property jitterMs the stray that most of those beats stay within, NaN when no line was fitted.
+     *  @property strayRunBeyondMs the longest run of consecutive beats straying past [MAX_STRAY_MS]:
+     *  isolated stray detections read 1, a bar or more of beats off the line reads 4+.
+     *  @property endDriftMs signed stray growth toward the window's end (last-quarter mean minus
+     *  first-quarter mean): near zero on one steady line, large when the grid drifts. */
     data class At(val beatAtMs: Double, val beatMs: Double, val evidence: Evidence, val jitterMs: Double = Double.NaN,
-                  val peakJitterMs: Double = Double.NaN) {
+                  val peakJitterMs: Double = Double.NaN, val strayRunBeyondMs: Int = 0,
+                  val endDriftMs: Double = 0.0) {
         val bpm: Double get() = 60_000 / beatMs
     }
 
@@ -39,20 +44,44 @@ internal class SongPulse(private val beatsMs: List<Long>, private val bpm: Doubl
                 held >= HELD_SHARE * near.size -> Evidence.HELD
                 else -> Evidence.UNSTEADY
             }
-            return At(song.nearest(atMs), song.beatMs, evidence, jitter(song, near), near.maxOfOrNull(song::stray) ?: Double.NaN)
+            return At(song.nearest(atMs), song.beatMs, evidence, jitter(song, near),
+                near.maxOfOrNull(song::stray) ?: Double.NaN, strayRun(song, near), endDrift(song, near))
         }
         if (near.size < MIN_BEATS) return At(atMs.toDouble(), nominal, Evidence.UNSTEADY)
         val line = around(near, atMs)?.takeIf { abs(it.beatMs / nominal - 1) <= MAX_TEMPO_SHIFT }
             ?: return At(atMs.toDouble(), nominal, Evidence.UNSTEADY)
         val held = near.count { line.stray(it) <= MAX_STRAY_MS }
         return At(line.nearest(atMs), line.beatMs, if (held >= HELD_SHARE * near.size) Evidence.HELD else Evidence.UNSTEADY,
-            jitter(line, near), near.maxOf(line::stray))
+            jitter(line, near), near.maxOf(line::stray), strayRun(line, near), endDrift(line, near))
     }
 
     /** The stray that [HELD_SHARE] of the beats stay within. */
     private fun jitter(line: Line, near: List<Long>): Double {
         val stray = near.map { line.stray(it) }.sorted()
         return stray.getOrNull(((stray.size - 1) * HELD_SHARE).toInt()) ?: Double.NaN
+    }
+
+    /** Longest run of consecutive beats straying past [MAX_STRAY_MS] off the line. */
+    private fun strayRun(line: Line, near: List<Long>): Int {
+        var run = 0
+        var longest = 0
+        for (at in near) {
+            if (line.stray(at) > MAX_STRAY_MS) {
+                run++
+                if (run > longest) longest = run
+            } else run = 0
+        }
+        return longest
+    }
+
+    /** Signed stray growth from the window's first quarter to its last: steady drift, not spikes. */
+    private fun endDrift(line: Line, near: List<Long>): Double {
+        if (near.size < 4) return 0.0
+        val quarter = maxOf(1, near.size / 4)
+        fun signed(at: Long): Double = at - line.nearest(at)
+        val first = near.subList(0, quarter).map { signed(it) }.average()
+        val last = near.subList(near.size - quarter, near.size).map { signed(it) }.average()
+        return last - first
     }
 
     /** Numbered outward from the moment itself, so that one missed beat far away moves nothing here. */
