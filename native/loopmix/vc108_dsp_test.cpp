@@ -1582,7 +1582,7 @@ void scheduledLoopRepeats(int rate) {
   assert(deck.sampleAt(rate + rate / 2 - 1) == rate / 2 - 1);
   assert(deck.sampleAt(rate + rate / 2) == 0);         // segment 2 restarts at the attack
   assert(deck.sampleAt(rate + rate / 2 + rate / 4) == rate / 4);  // open continuation
-  assert(deck.sampleAt(rate + rate / 2 + rate / 4 + rate / 2) == rate / 4 + rate / 2);  // continues past last repeat
+  assert(deck.sampleAt(rate + rate / 2 + rate / 4 + rate / 4) == rate / 2);  // open tail continues from last segment end
   assert(deck.sampleAt(int64_t(deck.releaseAt)) == deck.loopEnd);
   const int seam = int(.242 * rate);
   float a = 0, b = 0;
