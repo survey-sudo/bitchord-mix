@@ -613,12 +613,31 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             startMs = startBar * barMs, endMs = endBar * barMs,
             startBar = startBar, endBar = endBar, type = type, energy = energy,
         )
+        val barStarts = (0 until totalBars).map { it * barMs }
+        val craft = com.music.bitchord.djmix.core.contracts.CraftFeaturesV1(
+            barStartMs = barStarts, endMs = durationMs,
+            phraseOffset = 0, phraseOffset8 = 0, phraseConfidence = 1f,
+            subDb = List(totalBars) { bar ->
+                when {
+                    bar in (dropBar - 4) until dropBar -> -35f
+                    bar in dropBar until dropBar + 4 -> -10f
+                    else -> -20f
+                }
+            }, lowMidDb = List(totalBars) { -20f }, midDb = List(totalBars) { -20f },
+            highDb = List(totalBars) { -24f }, rmsDb = List(totalBars) { -14f },
+            onsetRate = List(totalBars) { 4f }, vocal = List(totalBars) { 0f },
+            payoff = List(totalBars) { 0f }, coreRmsDb = -14f,
+            payoffs = listOf(com.music.bitchord.djmix.core.contracts.PayoffBar(
+                bar = dropBar, timeMs = dropBar * barMs,
+                kind = com.music.bitchord.djmix.core.contracts.PayoffKind.DROP,
+                score = .9f, subRiseDb = 20f, buildTension = .8f)),
+        )
         return TrackAnalysisV3(
             trackId = id, durationMs = durationMs, analysisLevel = AnalysisLevel.FULL,
             bpm = bpm, gridConfidence = 0.9f,
             beatsMs = (0L until durationMs step beatMs).toList(),
             downbeatsMs = (0L until durationMs step barMs).toList(),
-            keyCamelot = "8A", keyConfidence = 0.85f,
+            keyCamelot = "8A", keyConfidence = 0.85f, craft = craft,
             vocalPresence50fps = List((durationMs / 20L).toInt()) { 0.05f },
             structure = SongStructureV3(
                 sections = listOf(
