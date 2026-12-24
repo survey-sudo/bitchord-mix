@@ -305,10 +305,15 @@ jobs:
                       /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
           df -h /
 
-      - uses: actions/setup-java@v4
-        with:
-          java-version: '21'
-          distribution: temurin
+      # The runner image ships Temurin 21; downloading it again broke every build on 24 Dec when
+      # the download host answered with an HTML error page. Fail loudly if the image ever drops it.
+      - name: Use the runner's own Java 21
+        run: |
+          set -euo pipefail
+          test -x "${JAVA_HOME_21_X64:?no preinstalled JDK 21 on this runner}/bin/javac"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          "$JAVA_HOME_21_X64/bin/java" -version
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -545,10 +550,15 @@ jobs:
                       /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
           df -h /
 
-      - uses: actions/setup-java@v4
-        with:
-          java-version: '21'
-          distribution: temurin
+      # The runner image ships Temurin 21; downloading it again broke every build on 24 Dec when
+      # the download host answered with an HTML error page. Fail loudly if the image ever drops it.
+      - name: Use the runner's own Java 21
+        run: |
+          set -euo pipefail
+          test -x "${JAVA_HOME_21_X64:?no preinstalled JDK 21 on this runner}/bin/javac"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          "$JAVA_HOME_21_X64/bin/java" -version
 
       - uses: gradle/actions/setup-gradle@v4
         with:
