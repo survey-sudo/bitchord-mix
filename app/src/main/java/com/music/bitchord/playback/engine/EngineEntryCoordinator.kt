@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.engine
 
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -10,7 +11,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -22,9 +22,11 @@ import kotlin.math.sin
 
 /**
  * Takes over an item ExoPlayer is already audibly playing without cutting the music: builds and
- * pre-warms a paused [EnginePlayer] at volume 0 while ExoPlayer keeps playing, aligns its position
- * silently, then crossfades over [rampSteps] and swaps session ownership in one main-thread [commit].
- * Every failure before commit leaves ExoPlayer untouched and playing.
+ * pre-warms a paused [EnginePlayer] at volume 0 while ExoPlayer keeps playing and keeps its own audio
+ * focus handling, aligns its position silently, then crossfades over a short equal-power [rampSteps]
+ * × [rampStepMs] window and swaps session ownership in one main-thread [commit]. ExoPlayer only gives
+ * up its focus/noisy handling around the engine's own focus request and gets it back in every exit.
+ * Every failure or cancellation before commit leaves ExoPlayer playing with its volume restored.
  */
 internal class EngineMidSongSwitch(
     private val checkStillValid: (ExoPlayer, MediaItem) -> Boolean,
@@ -38,10 +40,14 @@ internal class EngineMidSongSwitch(
     private val commit: (EnginePlayer, DspChain, ExoPlayer, Float) -> Unit,
     private val prewarmTimeoutMs: Long = 20_000L,
     private val primeTimeoutMs: Long = 1_500L,
-    private val alignAttempts: Int = 4,
-    private val positionToleranceMs: Long = 35L,
-    private val rampSteps: Int = 8,
-    private val rampStepMs: Long = 15L,
+    private val alignAttempts: Int = 8,
+    private val positionToleranceMs: Long = 8L,
+    private val rampSteps: Int = 5,
+    private val rampStepMs: Long = 5L,
+    private val minRemainingMs: Long = 20_000L,
+    private val setExoFocusHandling: (Boolean) -> Unit = {},
+    private val configureDsp: (DspChain) -> Unit = {},
+    private val seekEpoch: () -> Long = { 0L },
 ) {
 
     /** Returns null when the engine took over, or a short refusal code otherwise. */
@@ -49,6 +55,8 @@ internal class EngineMidSongSwitch(
         var committedNow = false
         var prewarmFailed = false
         var rampStarted = false
+        var exoFocusHandedOff = false
+        val startSeekEpoch = seekEpoch()
         val exoVolume = exo.volume
         val wrappedFallback: (Int, Long, String?, Boolean) -> Unit = { i, ms, id, failed ->
             if (committedNow) onFallback(i, ms, id, failed) else prewarmFailed = true
@@ -58,65 +66,102 @@ internal class EngineMidSongSwitch(
         }
         val (next, dsp) = makeEngine(wrappedFallback, wrappedBoundary)
         try {
+            if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
             next.repeatMode = exo.repeatMode
             next.volume = 0f
             next.playWhenReady = false
+            configureDsp(dsp)
             rememberLengths(next, exo)
             next.setMediaItems(queueOf(exo), exo.currentMediaItemIndex, exo.currentPosition)
             next.prepare()
 
             val prewarmDeadline = System.currentTimeMillis() + prewarmTimeoutMs
             while (!next.prewarmSettled && !prewarmFailed) {
+                if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
+                if (!valid(exo, item, startSeekEpoch)) return "no_longer_valid"
                 val remaining = prewarmDeadline - System.currentTimeMillis()
                 if (remaining <= 0L) return "prewarm_timeout"
-                if (!waitForSignal(remaining, next, exo) { next.prewarmSettled || prewarmFailed }) return "prewarm_timeout"
+                if (!waitForSignal(remaining, next, exo) {
+                        next.prewarmSettled || prewarmFailed || !valid(exo, item, startSeekEpoch)
+                    }
+                ) return "prewarm_timeout"
             }
             if (prewarmFailed) return "engine_gave_up"
-            if (!valid(exo, item)) return "no_longer_valid"
+            if (!valid(exo, item, startSeekEpoch)) return "no_longer_valid"
+            if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
             syncQueueTail(next, exo)
+
+            setExoFocusHandling(false)
+            exoFocusHandedOff = true
             if (!next.acquireFocus()) return "focus_unavailable"
             next.playWhenReady = true
             val primeStart = next.currentPosition
             val primed = withTimeoutOrNull(primeTimeoutMs) {
                 while (next.currentPosition <= primeStart && !prewarmFailed) {
-                    if (!valid(exo, item)) return@withTimeoutOrNull false
-                    delay(5)
+                    if (!valid(exo, item, startSeekEpoch) || !next.isPlaying) return@withTimeoutOrNull false
+                    if (waitForSignal(5L, next, exo) {
+                            !valid(exo, item, startSeekEpoch) || next.currentPosition > primeStart
+                        }
+                    ) return@withTimeoutOrNull false
                 }
                 true
             } == true
-            if (!primed) return if (prewarmFailed) "engine_gave_up" else "engine_did_not_start"
+            if (!primed) {
+                return when {
+                    prewarmFailed -> "engine_gave_up"
+                    !next.isPlaying || !valid(exo, item, startSeekEpoch) -> "no_longer_valid"
+                    else -> "engine_did_not_start"
+                }
+            }
 
             var leadMs = 0L
             var aligned = false
             for (attempt in 0 until alignAttempts) {
-                if (!valid(exo, item) || prewarmFailed) break
+                if (!valid(exo, item, startSeekEpoch) || prewarmFailed || !next.isPlaying) break
+                if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
                 val offset = next.currentPosition - exo.currentPosition
                 if (abs(offset) <= positionToleranceMs) { aligned = true; break }
                 leadMs -= offset
                 val target = (exo.currentPosition + leadMs).coerceAtLeast(0L)
                 next.seekTo(next.currentMediaItemIndex, target)
                 val landed = waitForSignal(primeTimeoutMs, next, exo) {
-                    (next.prewarmSettled && abs(next.currentPosition - target) <= 2L) || prewarmFailed
+                    (next.prewarmSettled && abs(next.currentPosition - target) <= 2L) || prewarmFailed ||
+                        !next.isPlaying || !valid(exo, item, startSeekEpoch)
                 }
                 if (!landed) break
             }
-            if (!aligned && !prewarmFailed && abs(next.currentPosition - exo.currentPosition) <= positionToleranceMs) {
+            if (!aligned && !prewarmFailed && next.playWhenReady &&
+                abs(next.currentPosition - exo.currentPosition) <= positionToleranceMs
+            ) {
                 aligned = true
             }
-            if (!aligned) return if (prewarmFailed) "engine_gave_up" else "position_not_aligned"
-            if (!valid(exo, item)) return "no_longer_valid"
+            if (!aligned) {
+                return when {
+                    prewarmFailed -> "engine_gave_up"
+                    !next.isPlaying || !valid(exo, item, startSeekEpoch) -> "no_longer_valid"
+                    else -> "position_not_aligned"
+                }
+            }
+            if (!valid(exo, item, startSeekEpoch) || !next.isPlaying) return "no_longer_valid"
+            if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
+            syncQueueTail(next, exo)
 
             rampStarted = true
             val steps = rampSteps.coerceAtLeast(1)
             for (i in 1..steps) {
-                if (!valid(exo, item) || prewarmFailed) return "aborted_during_ramp"
+                if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || prewarmFailed) return "aborted_during_ramp"
                 val angle = (PI / 2.0) * (i.toDouble() / steps)
                 next.volume = (exoVolume * sin(angle)).toFloat()
                 exo.volume = exoVolume * cos(angle).toFloat()
-                if (i < steps) delay(rampStepMs)
+                if (i < steps && waitForSignal(rampStepMs, next, exo) { !valid(exo, item, startSeekEpoch) }) {
+                    return "aborted_during_ramp"
+                }
             }
-            delay(rampStepMs)
-            if (!valid(exo, item) || prewarmFailed) return "aborted_during_ramp"
+            if (waitForSignal(rampStepMs, next, exo) { !valid(exo, item, startSeekEpoch) }) {
+                return "aborted_during_ramp"
+            }
+            if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || prewarmFailed) return "aborted_during_ramp"
+            if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
             commit(next, dsp, exo, exoVolume)
             committedNow = true
             return null
@@ -126,11 +171,12 @@ internal class EngineMidSongSwitch(
                 runCatching { next.playWhenReady = false }
                 runCatching { next.release() }
             }
+            if (exoFocusHandedOff) runCatching { setExoFocusHandling(true) }
         }
     }
 
-    private fun valid(exo: ExoPlayer, item: MediaItem): Boolean =
-        runCatching { checkStillValid(exo, item) }.getOrDefault(false)
+    private fun valid(exo: ExoPlayer, item: MediaItem, startSeekEpoch: Long): Boolean =
+        runCatching { seekEpoch() == startSeekEpoch && checkStillValid(exo, item) }.getOrDefault(false)
 
     private fun queueOf(exo: ExoPlayer): List<MediaItem> =
         (0 until exo.mediaItemCount).map(exo::getMediaItemAt)
@@ -172,11 +218,18 @@ internal class EngineMidSongSwitch(
     }
 }
 
+internal fun hasMidSongTimeLeft(exo: ExoPlayer, minRemainingMs: Long): Boolean {
+    val dur = exo.duration
+    if (dur == C.TIME_UNSET || dur <= 0L) return true
+    return dur - exo.currentPosition > minRemainingMs
+}
+
 /**
  * Event-driven owner of engine entry for the current item. Wakes come from queue/playback/state
  * callbacks, legacy crossfade phase changes, quality-upgrade changes and settings changes — never
  * from a polling or retry timer. At most one pass runs at a time; wakes arriving during a pass
- * schedule exactly one follow-up pass.
+ * schedule exactly one follow-up pass. An already running better-copy lookup for the current song
+ * is awaited (job completion, no timer) before entry so engine entry never cancels it mid-search.
  */
 internal class EngineEntryCoordinator(
     private val scope: CoroutineScope,
@@ -191,6 +244,8 @@ internal class EngineEntryCoordinator(
     private val note: (mediaId: String, index: Int, attempts: Int, outcome: String) -> Unit,
     private val onStatus: (String?) -> Unit,
     private val qualityChanges: Flow<String>,
+    private val awaitUpgradeLookup: suspend (mediaId: String) -> Unit = {},
+    private val minMidSongRemainingMs: (ExoPlayer) -> Long = { 20_000L },
 ) {
     private var targetMediaId: String? = null
     private var targetIndex: Int = 0
@@ -226,7 +281,11 @@ internal class EngineEntryCoordinator(
     }
 
     fun wake() {
-        if (!canConsiderEntry()) return
+        if (!canConsiderEntry()) {
+            cancelForTransition()
+            publishStatus(null)
+            return
+        }
         ensureWatching()
         val exo = exoProvider() ?: return
         val id = exo.currentMediaItem?.mediaId ?: return
@@ -237,8 +296,11 @@ internal class EngineEntryCoordinator(
         }
         targetIndex = exo.currentMediaItemIndex
         if (attemptJob?.isActive == true) {
-            wakeAgain = true
-            return
+            if (exo.isPlaying) {
+                wakeAgain = true
+                return
+            }
+            cancelForTransition()
         }
         attemptJob = scope.launch { runPasses() }
     }
@@ -273,8 +335,6 @@ internal class EngineEntryCoordinator(
                 }
             } while (wakeAgain && canConsiderEntry())
         } finally {
-            // Cleared before the Job completes, so a wake() after the loop can never
-            // mark a finished pass as running and get dropped.
             if (attemptJob === self) attemptJob = null
         }
     }
@@ -293,6 +353,10 @@ internal class EngineEntryCoordinator(
                 return
             }
             if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
+            if (verdictFor(id, false).reason == null) {
+                awaitUpgradeLookup(id)
+                if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
+            }
             if (verdictFor(id, false).reason == null) {
                 val failure = directEnter(exo)
                 if (failure == null) {
@@ -326,6 +390,21 @@ internal class EngineEntryCoordinator(
             }
             if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
             if (verdictFor(id, true).reason != null) return
+            // Let an already running lookup finish and swap (or fail) on Exo before taking over:
+            // Job.join() is an event, never a poll. A proved swap marks the URI with cacheTag so the
+            // verdict below then keeps the better copy on Exo instead of cancelling it.
+            awaitUpgradeLookup(id)
+            if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
+            val verdictNow = verdictFor(id, true)
+            if (verdictNow.reason != null) {
+                reportRefusal(id, verdictNow.reason, statusFor(verdictNow.reason))
+                return
+            }
+            if (!exo.isPlaying) return
+            if (!hasMidSongTimeLeft(exo, minMidSongRemainingMs(exo))) {
+                reportRefusal(id, "near_song_end", null)
+                return
+            }
             val failure = try {
                 midSongEnter(exo, item)
             } catch (c: CancellationException) {
@@ -339,9 +418,13 @@ internal class EngineEntryCoordinator(
                 note(id, targetIndex, attempts, "entered")
                 publishStatus(null)
             } else if (exoProvider() === exo && exo.currentMediaItem?.mediaId == id) {
-                midSongFailures[id] = failures + 1
-                note(id, targetIndex, attempts, "refused $failure")
-                publishStatus(if (failures + 1 < MAX_MID_SONG_FAILURES) "Getting AutoMix ready" else null)
+                if (failure in NON_FAULT_ABORTS) {
+                    reportRefusal(id, failure, if (failure == "near_song_end") null else "Getting AutoMix ready")
+                } else {
+                    midSongFailures[id] = failures + 1
+                    note(id, targetIndex, attempts, "refused $failure")
+                    publishStatus(if (failures + 1 < MAX_MID_SONG_FAILURES) "Getting AutoMix ready" else null)
+                }
             } else {
                 publishStatus(null)
             }
@@ -386,5 +469,6 @@ internal class EngineEntryCoordinator(
 
     private companion object {
         const val MAX_MID_SONG_FAILURES = 3
+        val NON_FAULT_ABORTS = setOf("no_longer_valid", "aborted_during_ramp", "near_song_end")
     }
 }

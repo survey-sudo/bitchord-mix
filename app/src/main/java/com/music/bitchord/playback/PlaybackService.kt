@@ -905,49 +905,62 @@ class PlaybackService : MediaLibraryService() {
         midSongEnter = { exo, item ->
             val controller = crossfade
             if (controller == null) "no_crossfade_controller" else {
-                // Exo's own focus handling must not pause Exo when the pre-warmed engine asks for focus;
-                // restored on abort (kept playing throughout) and on commit (before any later hand-back).
-                exo.setAudioAttributes(AUDIO_ATTRIBUTES, false)
-                exo.setHandleAudioBecomingNoisy(false)
-                try {
-                    EngineMidSongSwitch(
-                        checkStillValid = { e, current ->
-                            engine == null && !returningToExo && player === e &&
-                                e.currentMediaItem?.mediaId == current.mediaId && e.isPlaying &&
-                                crossfade != null && canEnterMidSongRendition(current) &&
-                                engineEntryVerdictFor(
-                                    EngineEntryTarget(current.mediaId, e.currentMediaItemIndex, 0L),
-                                    allowAudible = true,
-                                ).reason == null
-                        },
-                        makeEngine = { fallbackCb, boundaryCb ->
-                            val dsp = DspChain()
-                            val next = EnginePlayer(this, trackAnalyzer, controller, dsp, processDjmixServices?.telemetryWriter,
-                                ::loudnessGainFor, ::wantsEngine, ::needsExoSource, fallbackCb,
-                                processDjmixServices?.let { it::nextMixGeneration },
-                                stopAfterTrack = { SleepTimer.afterTrack.value }, onBoundaryFallback = boundaryCb)
-                            audioManager?.let { next.setPreferredDevice(preferredOutputDevice(it)) }
-                            next to dsp
-                        },
-                        rememberLengths = { next, sourceExo ->
-                            val timeline = sourceExo.currentTimeline
-                            if (timeline.windowCount == sourceExo.mediaItemCount) {
-                                for (i in 0 until sourceExo.mediaItemCount) {
-                                    next.rememberLength(sourceExo.getMediaItemAt(i).mediaId,
-                                        timeline.getWindow(i, Timeline.Window()).durationMs)
-                                }
+                EngineMidSongSwitch(
+                    checkStillValid = { e, current ->
+                        engine == null && !returningToExo && player === e &&
+                            e.currentMediaItem?.mediaId == current.mediaId && e.isPlaying &&
+                            crossfade != null && canEnterMidSongRendition(current) &&
+                            !(upgradeJob?.isActive == true && upgradeFor == current.mediaId) &&
+                            engineEntryVerdictFor(
+                                EngineEntryTarget(current.mediaId, e.currentMediaItemIndex, 0L),
+                                allowAudible = true,
+                            ).reason == null
+                    },
+                    makeEngine = { fallbackCb, boundaryCb ->
+                        val dsp = DspChain()
+                        val next = EnginePlayer(this, trackAnalyzer, controller, dsp, processDjmixServices?.telemetryWriter,
+                            ::loudnessGainFor, ::wantsEngine, ::needsExoSource, fallbackCb,
+                            processDjmixServices?.let { it::nextMixGeneration },
+                            stopAfterTrack = { SleepTimer.afterTrack.value }, onBoundaryFallback = boundaryCb)
+                        audioManager?.let { next.setPreferredDevice(preferredOutputDevice(it)) }
+                        next to dsp
+                    },
+                    rememberLengths = { next, sourceExo ->
+                        val timeline = sourceExo.currentTimeline
+                        if (timeline.windowCount == sourceExo.mediaItemCount) {
+                            for (i in 0 until sourceExo.mediaItemCount) {
+                                next.rememberLength(sourceExo.getMediaItemAt(i).mediaId,
+                                    timeline.getWindow(i, Timeline.Window()).durationMs)
                             }
-                        },
-                        onFallback = ::returnToExo,
-                        onBoundaryFallback = ::returnToExoBoundary,
-                        commit = { next, dsp, sourceExo, savedVolume ->
-                            commitMidSongEngine(next, dsp, sourceExo, savedVolume)
-                        },
-                    ).switch(exo, item)
-                } finally {
-                    exo.setAudioAttributes(AUDIO_ATTRIBUTES, true)
-                    exo.setHandleAudioBecomingNoisy(true)
-                }
+                        }
+                    },
+                    onFallback = ::returnToExo,
+                    onBoundaryFallback = ::returnToExoBoundary,
+                    commit = { next, dsp, sourceExo, savedVolume ->
+                        commitMidSongEngine(next, dsp, sourceExo, savedVolume)
+                    },
+                    minRemainingMs = minMidSongRemainingMs(exo),
+                    // Only disabled around the engine's own focus request; Exo keeps handling calls,
+                    // focus loss and becoming-noisy throughout the long decode/prewarm window.
+                    setExoFocusHandling = { handle ->
+                        exo.setAudioAttributes(AUDIO_ATTRIBUTES, handle)
+                        exo.setHandleAudioBecomingNoisy(handle)
+                    },
+                    configureDsp = { d ->
+                        val enabled = AppSettings.equalizerEnabled.value
+                        val curve = when (AppSettings.equalizerMode.value) {
+                            EqualizerMode.DYNAMIC -> toneCurve(
+                                x = AppSettings.equalizerToneX.value,
+                                y = AppSettings.equalizerToneY.value,
+                                focused = AppSettings.equalizerFocused.value,
+                            )
+                            EqualizerMode.MANUAL -> manualCurve(AppSettings.equalizerBands.value)
+                        }
+                        d.equalizer.setTuning(enabled, curve, AppSettings.equalizerBalance.value)
+                        d.spatial.enabled = AppSettings.spatialAudio.value && !activeTrackIsDolbyAtmos
+                    },
+                    seekEpoch = { engineEntrySeekEpoch },
+                ).switch(exo, item)
             }
         },
         note = { mediaId, index, attemptsCount, outcome ->
@@ -960,6 +973,17 @@ class PlaybackService : MediaLibraryService() {
             crossfade?.refreshAutomixStatus()
         },
         qualityChanges = QualityUpgrade.changes,
+        awaitUpgradeLookup = { mediaId ->
+            upgradeJob?.takeIf { it.isActive && upgradeFor == mediaId }?.join()
+        },
+        minMidSongRemainingMs = ::minMidSongRemainingMs,
+    )
+
+    private var engineEntrySeekEpoch: Long = 0L
+
+    private fun minMidSongRemainingMs(exo: ExoPlayer): Long = maxOf(
+        MID_SONG_MIN_REMAINING_MS,
+        AppSettings.crossfadeSeconds.value * 1000L + MID_SONG_CROSSFADE_MARGIN_MS,
     )
 
     private fun canEnterMidSongRendition(item: MediaItem): Boolean {
@@ -2016,6 +2040,8 @@ class PlaybackService : MediaLibraryService() {
         ) {
             val exoPlayer = activePlayer ?: return
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                engineEntrySeekEpoch++
+                engineEntryCoordinator.cancelForTransition()
                 engineEntryCoordinator.wake()
                 invalidateQueueUndo()
                 lastSeekAt = SystemClock.elapsedRealtime()
@@ -9665,6 +9691,10 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun requestOutputReconfiguration(rebuild: Boolean = false) {
+        if (engine == null) {
+            engineEntryCoordinator.cancelForTransition()
+            engineEntryCoordinator.wake()
+        }
         outputReconfigureJob?.cancel()
         outputReconfigureJob = scope.launch {
             // Replacing two renderers during a blend would cut one half of it.
@@ -13244,6 +13274,8 @@ class PlaybackService : MediaLibraryService() {
         const val ENGINE_REFUSED_MAX = 64
         /** Fresh-boundary grace so an async tapeRefusal check does not lose to ExoPlayer reaching positionMs=0. */
         const val ENGINE_ENTRY_AUDIBLE_GRACE_MS = 250L
+        const val MID_SONG_MIN_REMAINING_MS = 20_000L
+        const val MID_SONG_CROSSFADE_MARGIN_MS = 5_000L
         const val ENGINE_BREAKER_FAILURES = 3
         const val ENGINE_BREAKER_WINDOW_MS = 10 * 60_000L
 
