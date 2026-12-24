@@ -587,7 +587,7 @@ object ForbiddenFxGuard {
         if (!doubleDropPairVerified(out, incoming)) return "forbidden_unearned_double_drop"
         val strikeMix = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
         val outLanding = plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS]?.takeIf { it.isFinite() }
-            ?.roundToLong() ?: plan.outgoingRhythmAt(strikeMix).roundToLong()
+            ?.roundToLong() ?: plan.outgoingRhythmAt(strikeMix)
         if (!hasVerifiedDoubleDrop(out, outLanding, outgoingSide = true)) {
             return "forbidden_unearned_double_drop"
         }
