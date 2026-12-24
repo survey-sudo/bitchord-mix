@@ -718,6 +718,31 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    @Test fun sleepTimerClearedDuringRampRestagesNextSongAtCommit() {
+        val rig = Rig()
+        try {
+            rig.sleepAfterTrack = true // on when the takeover starts: stage() prepares nothing
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            var fired = false
+            rig.rampHook = {
+                fired = true
+                rig.sleepAfterTrack = false // user switches "pause after this song" off mid-takeover
+            }
+            c.start("ea", 0)
+            rig.pumpFineUntil(20_000) { fired || rig.activeEngine != null }
+            assertTrue("ramp phase was never reached", fired)
+            rig.pumpUntil("engine takeover after sleep-timer cleared", maxTicks = 900) { rig.activeEngine != null }
+            // The switch-off must be replayed at commit so the next song gets staged again.
+            rig.pumpUntil("next song staged after commit replay", maxTicks = 900) {
+                rig.activeEngine!!.upcomingMix != null
+            }
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
     // ---- Q3: order near planned mix / end of song ----
 
     @Test fun nearSongEndNeverStartsMidSongTakeoverAndLeavesExoBoundaryIntact() {
@@ -1248,17 +1273,99 @@ class EngineEntryCoordinatorTest {
         )
         try {
             c.start("ea", 0)
-            repeat(20) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
-            // External wakes (quality events, playback ticks) must not cause unbounded restarts.
+            // In-job backoff retries (5 s, then 15 s) reach the cap by themselves...
+            repeat(40) {
+                if (midCalls >= 3) return@repeat
+                looper.idleFor(Duration.ofSeconds(1)); Thread.sleep(2)
+            }
+            assertEquals(3, midCalls)
+            // ...and external wakes (quality events, playback ticks) must not exceed it.
             repeat(20) {
                 flow.tryEmit("ea")
                 repeat(5) { looper.idleFor(Duration.ofMillis(20)); Thread.sleep(5) }
             }
+            looper.idleFor(Duration.ofSeconds(20)); Thread.sleep(5)
             assertEquals(3, midCalls)
             assertTrue(reasons.any { it.contains("mid_song_unavailable") })
         } finally {
             c.stop()
             scope.cancel()
+        }
+    }
+
+    @Test fun faultedTakeoverRetriesByItselfWithBackoffAndStatusClears() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val exo = FakeExoState().also { it.setQueue(listOf(item("ea"), item("eb")), 0, 2_000L) }
+        var midCalls = 0
+        var lastStatus: String? = null
+        val c = EngineEntryCoordinator(
+            scope = scope, exoProvider = { exo.proxy() }, canConsiderEntry = { true },
+            verdictFor = { _, allowAudible ->
+                if (allowAudible) EngineEntryVerdict.ALLOWED else EngineEntryVerdict("exo_audible(2000)", false)
+            },
+            preflight = { _, _ -> null }, streamAllowed = { true }, canMidSongRendition = { true },
+            directEnter = { null },
+            midSongEnter = { _, _ -> midCalls++; "position_not_aligned" },
+            note = { _, _, _, _ -> }, onStatus = { lastStatus = it },
+            qualityChanges = MutableSharedFlow(),
+        )
+        try {
+            c.start("ea", 0)
+            // No external events at all: virtual time alone must drive the retries
+            // (5 s backoff, then 15 s) up to the unchanged cap of 3.
+            repeat(30) { looper.idleFor(Duration.ofSeconds(1)); Thread.sleep(2) }
+            assertEquals("faulted takeover must retry by itself inside the same job", 3, midCalls)
+            assertNull("status must clear when nothing is running or planned", lastStatus)
+        } finally {
+            c.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test fun prewarmKeepsWaitingWhileTapeStillGrowing() {
+        val rig = Rig()
+        try {
+            rig.prewarmTimeoutMsForTest = 250
+            val gate = newDecodeGate()
+            rig.decodeGate = gate
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(15)
+            assertNotNull("switch should be warming", rig.lastSwitchEngine)
+            Thread.sleep(120) // still inside the stall window, no frames written yet
+            gate.countDown()
+            rig.decodeGate = null
+            // The decode now grows past the original 250 ms deadline: waiting must continue
+            // while frames arrive instead of timing out at a fixed wall-clock deadline.
+            rig.pumpUntil("takeover despite slow growing decode", maxTicks = 1_500) { rig.activeEngine != null }
+            assertTrue(rig.fakeExoState.tornDown)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun prewarmStallStillTimesOut() {
+        val rig = Rig()
+        val gate = newDecodeGate()
+        try {
+            rig.prewarmTimeoutMsForTest = 300
+            rig.decodeGate = gate
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(10)
+            // Gate never releases: no frames written, so the stall deadline must still fire.
+            repeat(600) { rig.pumpTicks(1); Thread.sleep(1) }
+            rig.pumpTicks(20)
+            assertTrue("stalled prewarm must time out: ${rig.notes}", rig.notes.any { it.contains("prewarm_timeout") })
+            assertNull(rig.activeEngine)
+            assertEquals(0, rig.fakeExoState.stopCalls)
+        } finally {
+            gate.countDown()
+            rig.close()
         }
     }
 
@@ -1571,6 +1678,7 @@ class EngineEntryCoordinatorTest {
         var mixFromFrames = 518_400L
         var commitRefused = false
         var sleepAfterTrack = false
+        var prewarmTimeoutMsForTest = 10_000L
         private var lastAudioNs = System.nanoTime()
         private var lastLooperMs = 0L
 
@@ -1804,7 +1912,7 @@ class EngineEntryCoordinatorTest {
                                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), handle,
                             )
                         },
-                        prewarmTimeoutMs = 10_000L,
+                        prewarmTimeoutMs = prewarmTimeoutMsForTest,
                         primeTimeoutMs = 800L,
                         alignAttempts = 12,
                         minRemainingMs = 20_000L,
@@ -1821,6 +1929,7 @@ class EngineEntryCoordinatorTest {
                 note = { mediaId, index, attempts, outcome -> notes += "$mediaId@$index#$attempts $outcome" },
                 onStatus = { text -> currentStatus = text; if (text != null) statuses += text },
                 qualityChanges = qualityFlow,
+                downloadChanges = qualityFlow,
                 awaitUpgradeLookup = { upgradeJob?.takeIf { it.isActive }?.join() },
                 minMidSongRemainingMs = { 20_000L },
             )

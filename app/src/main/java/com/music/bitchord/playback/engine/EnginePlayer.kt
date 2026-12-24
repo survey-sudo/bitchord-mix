@@ -546,6 +546,9 @@ internal class EnginePlayer(
             return ((ownSource(p.sourceFrames, p.headFrames) - delta).coerceAtLeast(0L)) / 48
         }
 
+    /** Frames written by the current item's live decode so far ([Long.MAX_VALUE] once it ends either way). */
+    internal val tapeDecodeWrittenFrames: Long get() = live?.written?.value ?: 0L
+
     /** The platform audio session of every AudioTrack the engine opens: what a system equalizer or an
      * OEM sound-effect app attaches to. Reported as [Player.getAudioSessionId], which the service
      * advertises while the engine plays. */

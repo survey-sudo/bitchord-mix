@@ -11,7 +11,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -78,6 +80,7 @@ internal class EngineMidSongSwitch(
             if (committedNow) onBoundaryFallback(i, ms, id, failed, ended) else prewarmFailed = true
         }
         val (next, dsp) = makeEngine(wrappedFallback, wrappedBoundary)
+        val stopAfterAtStart = stopAfterTrackPending()
         try {
             if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
             next.repeatMode = exo.repeatMode
@@ -88,14 +91,22 @@ internal class EngineMidSongSwitch(
             next.setMediaItems(queueOf(exo), exo.currentMediaItemIndex, exo.currentPosition)
             next.prepare()
 
-            val prewarmDeadline = System.currentTimeMillis() + prewarmTimeoutMs
+            // Stall deadline, not a total deadline: a slow stream may need far longer than
+            // [prewarmTimeoutMs] to decode the whole tape, but while frames keep arriving the
+            // wait continues. Only a real stall (no progress for the whole window) times out.
+            var lastWritten = next.tapeDecodeWrittenFrames
+            var lastProgressMs = System.currentTimeMillis()
             while (!next.prewarmSettled && !prewarmFailed) {
                 if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
                 if (!valid(exo, item, startSeekEpoch)) return "no_longer_valid"
-                val remaining = prewarmDeadline - System.currentTimeMillis()
+                val nowMs = System.currentTimeMillis()
+                val written = next.tapeDecodeWrittenFrames
+                if (written != lastWritten) { lastWritten = written; lastProgressMs = nowMs }
+                val remaining = prewarmTimeoutMs - (nowMs - lastProgressMs)
                 if (remaining <= 0L) return "prewarm_timeout"
                 if (!waitForSignal(remaining, next, exo) {
-                        next.prewarmSettled || prewarmFailed || !valid(exo, item, startSeekEpoch)
+                        next.prewarmSettled || prewarmFailed || !valid(exo, item, startSeekEpoch) ||
+                            next.tapeDecodeWrittenFrames != lastWritten
                     }
                 ) return "prewarm_timeout"
             }
@@ -219,8 +230,13 @@ internal class EngineMidSongSwitch(
             committedNow = true
             // The sleep timer may have flipped while this switch was pending (the service
             // collector only reaches the installed engine, which did not exist yet): deliver
-            // it now, before any armed mix can play.
-            if (stopAfterTrackPending()) runCatching { next.onStopAfterTrackChanged(true) }
+            // the current state now, before any armed mix can play — including a switch-off,
+            // which must re-stage the next song the blocked stage() never prepared.
+            if (stopAfterTrackPending()) {
+                runCatching { next.onStopAfterTrackChanged(true) }
+            } else if (stopAfterAtStart) {
+                runCatching { next.onStopAfterTrackChanged(false) }
+            }
             return null
         } finally {
             if (!committedNow) {
@@ -326,6 +342,8 @@ internal class EngineEntryCoordinator(
     private val note: (mediaId: String, index: Int, attempts: Int, outcome: String) -> Unit,
     private val onStatus: (String?) -> Unit,
     private val qualityChanges: Flow<String>,
+    /** Comma-separated ids whose cached/downloaded copy just completed; resets that item's fault count and wakes entry once. */
+    private val downloadChanges: Flow<String> = emptyFlow(),
     private val awaitUpgradeLookup: suspend (mediaId: String) -> Unit = {},
     private val minMidSongRemainingMs: (ExoPlayer) -> Long = { 20_000L },
 ) {
@@ -339,6 +357,7 @@ internal class EngineEntryCoordinator(
     private var preflightOkKey: Triple<String, String?, Boolean>? = null
     private val midSongFailures = mutableMapOf<String, Int>()
     private var qualityWatchJob: Job? = null
+    private var downloadWatchJob: Job? = null
     private var started = false
 
     private fun ensureWatching() {
@@ -346,6 +365,13 @@ internal class EngineEntryCoordinator(
         started = true
         qualityWatchJob = scope.launch {
             qualityChanges.collect { wake() }
+        }
+        downloadWatchJob = scope.launch {
+            downloadChanges.collect { ids ->
+                // A just-completed copy earns the item a fresh attempt budget, once per completion.
+                ids.split(',').forEach { midSongFailures.remove(it.trim()) }
+                wake()
+            }
         }
     }
 
@@ -398,6 +424,8 @@ internal class EngineEntryCoordinator(
         cancelForTransition()
         qualityWatchJob?.cancel()
         qualityWatchJob = null
+        downloadWatchJob?.cancel()
+        downloadWatchJob = null
         started = false
         publishStatus(null)
     }
@@ -408,12 +436,24 @@ internal class EngineEntryCoordinator(
             do {
                 wakeAgain = false
                 attempts++
-                try {
+                val failure = try {
                     runOnePass()
                 } catch (c: CancellationException) {
                     throw c
                 } catch (_: Throwable) {
                     if (canConsiderEntry()) publishStatus(null)
+                    null
+                }
+                // A counted mid-song fault must not strand the song on plain playback until
+                // some unrelated event happens: retry by itself inside this job after a
+                // backoff (fetched bytes stay cached, so a retry often succeeds). The
+                // per-item cap of 3 still bounds it, and cancellation stops the wait.
+                if (failure != null && canConsiderEntry()) {
+                    val failures = targetMediaId?.let { midSongFailures[it] ?: 0 } ?: 0
+                    if (failures in 1 until MAX_MID_SONG_FAILURES) {
+                        delay(if (failures == 1) FAULT_RETRY_FIRST_MS else FAULT_RETRY_SECOND_MS)
+                        wakeAgain = true
+                    }
                 }
             } while (wakeAgain && canConsiderEntry())
         } finally {
@@ -421,10 +461,10 @@ internal class EngineEntryCoordinator(
         }
     }
 
-    private suspend fun runOnePass() {
-        val exo = exoProvider() ?: return
-        if (!canConsiderEntry()) return
-        val item = exo.currentMediaItem ?: return
+    private suspend fun runOnePass(): String? {
+        val exo = exoProvider() ?: return null
+        if (!canConsiderEntry()) return null
+        val item = exo.currentMediaItem ?: return null
         val id = targetMediaId ?: item.mediaId.also { targetMediaId = it }
         targetIndex = exo.currentMediaItemIndex
 
@@ -432,12 +472,12 @@ internal class EngineEntryCoordinator(
             val refusal = checkTape(item)
             if (refusal != null) {
                 reportRefusal(id, "not_tapeable($refusal)", "Preparing audio for AutoMix")
-                return
+                return null
             }
-            if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
+            if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return null
             if (verdictFor(id, false).reason == null) {
                 awaitUpgradeLookup(id)
-                if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
+                if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return null
             }
             // Never direct-enter a song already heard past the grace, even if ExoPlayer is
             // momentarily not playing (call, rebuffer, pause): stand down here and let the
@@ -448,10 +488,10 @@ internal class EngineEntryCoordinator(
                     lastNoteKey = null
                     note(id, targetIndex, attempts, "entered")
                     publishStatus(null)
-                    return
+                    return null
                 }
                 reportRefusal(id, failure, statusFor(failure))
-                return
+                return null
             }
         }
 
@@ -459,36 +499,36 @@ internal class EngineEntryCoordinator(
         if (allowAudible.reason == null) {
             if (!canMidSongRendition(item)) {
                 reportRefusal(id, "source_rendition", "Using the best audio copy")
-                return
+                return null
             }
-            if (!exo.isPlaying) return
+            if (!exo.isPlaying) { publishStatus(null); return null }
             val failures = midSongFailures[id] ?: 0
             if (failures >= MAX_MID_SONG_FAILURES) {
                 reportRefusal(id, "mid_song_unavailable", null)
-                return
+                return null
             }
             publishStatus("Getting AutoMix ready")
             val tapeRefusal = checkTape(item)
             if (tapeRefusal != null) {
                 reportRefusal(id, "not_tapeable($tapeRefusal)", "Preparing audio for AutoMix")
-                return
+                return null
             }
-            if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
-            if (verdictFor(id, true).reason != null) return
+            if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return null
+            if (verdictFor(id, true).reason != null) return null
             // Let an already running lookup finish and swap (or fail) on Exo before taking over:
             // Job.join() is an event, never a poll. A proved swap marks the URI with cacheTag so the
             // verdict below then keeps the better copy on Exo instead of cancelling it.
             awaitUpgradeLookup(id)
-            if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return
+            if (!canConsiderEntry() || exoProvider() !== exo || exo.currentMediaItem?.mediaId != id) return null
             val verdictNow = verdictFor(id, true)
             if (verdictNow.reason != null) {
                 reportRefusal(id, verdictNow.reason, statusFor(verdictNow.reason))
-                return
+                return null
             }
-            if (!exo.isPlaying) return
+            if (!exo.isPlaying) { publishStatus(null); return null }
             if (!hasMidSongTimeLeft(exo, minMidSongRemainingMs(exo))) {
                 reportRefusal(id, "near_song_end", null)
-                return
+                return null
             }
             val failure = try {
                 midSongEnter(exo, item)
@@ -509,11 +549,12 @@ internal class EngineEntryCoordinator(
                     midSongFailures[id] = failures + 1
                     note(id, targetIndex, attempts, "refused $failure")
                     publishStatus(if (failures + 1 < MAX_MID_SONG_FAILURES) "Getting AutoMix ready" else null)
+                    return failure
                 }
             } else {
                 publishStatus(null)
             }
-            return
+            return null
         }
         reportRefusal(id, allowAudible.reason, statusFor(allowAudible.reason))
     }
@@ -554,6 +595,8 @@ internal class EngineEntryCoordinator(
 
     private companion object {
         const val MAX_MID_SONG_FAILURES = 3
+        const val FAULT_RETRY_FIRST_MS = 5_000L
+        const val FAULT_RETRY_SECOND_MS = 15_000L
         val NON_FAULT_ABORTS = setOf("no_longer_valid", "aborted_during_ramp", "near_song_end", "focus_lost", "focus_unavailable", "queue_changed")
         val NO_ENTRY_STATUS = setOf("near_song_end", "focus_lost", "focus_unavailable")
     }

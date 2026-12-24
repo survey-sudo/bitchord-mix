@@ -979,6 +979,7 @@ class PlaybackService : MediaLibraryService() {
             crossfade?.refreshAutomixStatus()
         },
         qualityChanges = QualityUpgrade.changes,
+        downloadChanges = Downloads.saved.map { it.keys.joinToString(",") },
         awaitUpgradeLookup = { mediaId ->
             upgradeJob?.takeIf { it.isActive && upgradeFor == mediaId }?.join()
         },
