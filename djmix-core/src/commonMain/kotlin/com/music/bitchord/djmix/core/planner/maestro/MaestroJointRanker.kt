@@ -567,6 +567,23 @@ internal object MaestroJointRanker {
         return result
     }
 
+    /**
+     * A short swap (under two bars both audible) with a musical reason to stand: a verified
+     * drop it lands on (payoff-gated techniques only reach scoring with one; arrival moves
+     * earn the positive song credit by landing on the drop), a measured natural fade, a
+     * hook build, or prepared stems. Used by the wide-tier relaxed-married second pass in
+     * PairPlanner, which may only stand in for a swap with no such reason.
+     */
+    internal fun earnedShortSwap(plan: TransitionPlanV1, parts: Map<String, Double>): Boolean {
+        if (plan.recipeParams["naturalFadeOut"] == 1.0) return true
+        if (plan.requiredStems.isNotEmpty()) return true
+        val move = plan.choreography ?: return false
+        return move.craft?.move == CraftMove.HOOK_BUILD_DROP ||
+            (move.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES &&
+                (parts["payoffScore"] ?: 0.0) >= ForbiddenFxGuard.REAL_DROP_MIN_SCORE) ||
+            (move.technique in ARRIVAL_MOVES && (parts["song"] ?: 0.0) > 0.0)
+    }
+
     private fun craftBonus(plan: TransitionPlanV1): Double = when (plan.choreography?.craft?.move) {
         CraftMove.HOOK_BUILD_DROP -> .17
         CraftMove.PHRASE_LOOP_CARRY -> .145
