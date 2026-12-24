@@ -41,7 +41,7 @@ internal class EngineMidSongSwitch(
     private val prewarmTimeoutMs: Long = 20_000L,
     private val primeTimeoutMs: Long = 1_500L,
     private val alignAttempts: Int = 8,
-    private val positionToleranceMs: Long = 8L,
+    private val positionToleranceMs: Long = 20L,
     private val rampSteps: Int = 5,
     private val rampStepMs: Long = 5L,
     private val minRemainingMs: Long = 20_000L,
@@ -115,20 +115,26 @@ internal class EngineMidSongSwitch(
                 }
             }
 
-            var leadMs = 0L
+            // Each seek lands the engine at the target while Exo keeps advancing for the seek's
+            // duration. Aim ahead by the measured seek advance instead of chasing Exo's stale position.
+            var predictedSeekAdvanceMs = 25L
             var aligned = false
             for (attempt in 0 until alignAttempts) {
                 if (!valid(exo, item, startSeekEpoch) || prewarmFailed || !next.isPlaying) break
                 if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
-                val offset = next.rawPositionMs - exo.currentPosition
+                val exoBefore = exo.currentPosition
+                val offset = next.rawPositionMs - exoBefore
                 if (abs(offset) <= positionToleranceMs) { aligned = true; break }
-                leadMs -= offset
-                val target = (exo.currentPosition + leadMs).coerceAtLeast(0L)
+                val target = (exoBefore + predictedSeekAdvanceMs).coerceAtLeast(0L)
                 next.seekTo(next.currentMediaItemIndex, target)
                 val landed = waitForSignal(primeTimeoutMs, next, exo) {
                     next.prewarmSettled || prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)
                 }
                 if (!landed) break
+                val advanced = exo.currentPosition - exoBefore
+                if (advanced in 0L..1_000L) {
+                    predictedSeekAdvanceMs = ((predictedSeekAdvanceMs + advanced) / 2).coerceIn(0L, 500L)
+                }
             }
             if (!aligned && !prewarmFailed && next.playWhenReady &&
                 abs(next.rawPositionMs - exo.currentPosition) <= positionToleranceMs

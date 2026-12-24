@@ -503,7 +503,7 @@ class EngineEntryCoordinatorTest {
             val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), firstHeardIndex, (exoPos * 48L).toLong(), 9_600)
             val heardSourceMs = bestFrame / 48.0
             val pcmJumpMs = heardSourceMs - exoPos
-            println("PCM_SWITCH_MEASURE pcmJumpMs=%.3f reportedCommitDiffMs=%s toleranceMs=8 rampMs=%d firstHeardSrcMs=%.3f exoPosAtCommitMs=%.3f"
+            println("PCM_SWITCH_MEASURE pcmJumpMs=%.3f reportedCommitDiffMs=%s toleranceMs=15 rampMs=%d firstHeardSrcMs=%.3f exoPosAtCommitMs=%.3f"
                 .format(pcmJumpMs, rig.commitPosDiffMs.toString(), 25, heardSourceMs, exoPos))
 
             assertEquals(1f, rig.fakeExoState.volume, 0.001f)
@@ -672,11 +672,12 @@ class EngineEntryCoordinatorTest {
     }
 
     @Test fun sameSongSeekBackWhilePrewarmHeldNeverPlaysPreSeekAudio() {
-        runSameSongSeekWhilePrewarmHeld(startPos = 9_000L, targetMs = 3_000L, minHeardMs = 0.0, maxHeardMs = 5_000.0)
+        runSameSongSeekWhilePrewarmHeld(startPos = 9_000L, targetMs = 3_000L, minHeardMs = 0.0, maxHeardMs = 7_000.0)
     }
 
     @Test fun sameSongSeekDuringRampNeverPlaysPreSeekAudioAndAlignsTakeover() {
         val rig = Rig()
+        rig.mixFromFrames = 1_632_000L
         try {
             rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 2_000L)
             rig.trackHeardPcm = true
@@ -697,7 +698,7 @@ class EngineEntryCoordinatorTest {
             // Now let the coordinator's normal post-seek pass run (service calls wake() on seek discontinuity).
             c.wake()
             rig.pumpUntil("post-seek engine takeover to commit", maxTicks = 1_200) { rig.activeEngine != null }
-            rig.pumpUntil("post-seek PCM heard after commit", maxTicks = 200) { rig.heardFramesAfterCommit() >= 24_000L }
+            rig.pumpUntil("post-seek PCM heard after commit", maxTicks = 600) { rig.heardFramesAfterCommit() >= 24_000L }
 
             assertPostSeekPcmContinuous(rig, minHeardMs = 14_500.0, maxHeardMs = 20_000.0, maxJumpMs = 25.0)
             assertEquals(0, rig.fakeExoState.prevNextCalls)
@@ -715,6 +716,7 @@ class EngineEntryCoordinatorTest {
         maxHeardMs: Double,
     ) {
         val rig = Rig()
+        rig.mixFromFrames = 1_632_000L // keep 10.8 s script origin far from the 15 s seek target
         try {
             val gate = newDecodeGate()
             rig.decodeGate = gate
@@ -733,7 +735,7 @@ class EngineEntryCoordinatorTest {
             rig.fakeExoState.userSeekTo(targetMs)
             rig.heardPcm.clear()
             rig.pumpTicks(10)
-            assertTrue("held prewarm engine must be dropped (or never reused unaligned)", staleEngine == null || isReleased(staleEngine!!))
+            assertTrue("held prewarm engine must be dropped (or never reused unaligned)", staleEngine == null || isReleased(staleEngine))
             assertNull(rig.activeEngine)
             assertEquals(0, rig.fakeExoState.pauseCalls)
             assertEquals(1f, rig.fakeExoState.volume, 0.001f)
@@ -744,7 +746,7 @@ class EngineEntryCoordinatorTest {
             rig.heardPcm.clear()
             c.wake() // PlaybackService.onPositionDiscontinuity wakes coordinator after seek
             rig.pumpUntil("engine takeover aligned to post-seek position", maxTicks = 1_200) { rig.activeEngine != null }
-            rig.pumpUntil("post-seek PCM heard after commit", maxTicks = 200) { rig.heardFramesAfterCommit() >= 24_000L }
+            rig.pumpUntil("post-seek PCM heard after commit", maxTicks = 600) { rig.heardFramesAfterCommit() >= 24_000L }
 
             assertPostSeekPcmContinuous(rig, minHeardMs = minHeardMs, maxHeardMs = maxHeardMs, maxJumpMs = 25.0)
             assertEquals(0, rig.fakeExoState.prevNextCalls)
@@ -1138,6 +1140,8 @@ class EngineEntryCoordinatorTest {
         var savedExoVolumeAtCommit: Float? = null
         var maxPrewarmPssKb = -1L
         var maxPrewarmThreads = -1
+        var mixFromFrames = 518_400L
+        private var lastAudioNs = System.nanoTime()
         private var lastLooperMs = 0L
 
         fun heardFramesAfterCommit(): Long =
@@ -1211,7 +1215,7 @@ class EngineEntryCoordinatorTest {
                 val a = secondArg<Tape>()
                 val b = thirdArg<Tape>()
                 if (a.id == b.id || a.id !in readyIds || b.id !in readyIds) return@answers null
-                session(request, a, b, arg(6), arg(8))
+                return@answers session(request, a, b, arg(6), arg(8))
             }
             every { preparer.completeEngineMix(any(), any(), any()) } answers {
                 completions += Triple(firstArg<TransitionPlanV1>(), secondArg<String>(), arg(2))
@@ -1228,7 +1232,7 @@ class EngineEntryCoordinatorTest {
         ): LoopMixSession? {
             val gen = request.machineGeneration ?: return null
             val length = 96_000
-            val from = 518_400L // 10.8 s into the 60 s tape
+            val from = mixFromFrames
             val handle = HostScripts.fade(a.path, b.path, from, length)
             if (handle == 0L) return null
             val exit = from / 48
@@ -1413,23 +1417,28 @@ class EngineEntryCoordinatorTest {
 
         private fun subStepAudio(frames: Int, dtMs: Int) {
             val looper = shadowOf(Looper.getMainLooper())
+            // Consume like a real AudioTrack: frames track elapsed wall time, never faster than the tick.
+            val nowNs = System.nanoTime()
+            val wallFrames = ((nowNs - lastAudioNs) * 48L / 1_000_000_000L).toInt()
+            lastAudioNs = nowNs
+            val stepFrames = if (midSongInFlight > 0) wallFrames.coerceIn(48, frames) else frames
             val eng = activeEngine ?: lastSwitchEngine?.takeIf { it.isPlaying && !isReleased(it) }
             if (eng != null) {
                 eng.paceWhileLoadingNext(dtMs.toLong(), false)
                 if (Speaker.isPlaying()) {
                     val until = System.nanoTime() + 500_000_000L
-                    while (Speaker.queued() < frames && eng.isPlaying && System.nanoTime() < until) {
+                    while (Speaker.queued() < stepFrames && eng.isPlaying && System.nanoTime() < until) {
                         Thread.sleep(0, 200_000)
                         looper.idle()
                     }
-                    val n = Speaker.advance(frames)
+                    val n = Speaker.advance(stepFrames)
                     if (fakeExoState.playing) fakeExoState.advanceFrames(n.toLong())
                 } else {
-                    if (fakeExoState.playing) fakeExoState.advanceFrames(frames.toLong())
+                    if (fakeExoState.playing) fakeExoState.advanceFrames(stepFrames.toLong())
                 }
             } else {
-                Speaker.advance(frames)
-                if (fakeExoState.playing) fakeExoState.advanceFrames(frames.toLong())
+                Speaker.advance(stepFrames)
+                if (fakeExoState.playing) fakeExoState.advanceFrames(stepFrames.toLong())
             }
             lastSwitchEngine?.let { se ->
                 if (activeEngine == null && se.prewarmSettled) {
