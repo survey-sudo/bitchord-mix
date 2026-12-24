@@ -446,7 +446,8 @@ class ContinuousEngine {
   int64_t releaseIdleTapePages(bool restart);
   static constexpr int64_t kIdleReleaseFrames = 2 * 1024 * 1024 / 8;
   /**
-   * The same while playing, for what the playing song has already played: one step of at most
+   * The same while playing, for what the playing song has already played, and then for the song it was mixed
+   * from, whose tape the mix keeps mapped for as long as this song plays: one step of at most
    * kIdleReleaseFrames, and only once that much lies more than kPlayedBehindSec behind the playhead.
    * Without it every second played stayed resident (~375 KiB) until the song ended. Nothing ahead of the
    * playhead is touched, so playback never reads a released page unless the listener seeks back, and a
@@ -463,6 +464,8 @@ class ContinuousEngine {
   using FrameRange = std::pair<int64_t, int64_t>;
   /** Frames of [file] that any live deck, standby start or script may read soon. Sorted by start. */
   std::vector<FrameRange> tapeKeepWindows(TapeSource::FileKey file) const;
+  /** One step of releasing the outgoing song of a finished mix; see releasePlayedTapePages(). */
+  int64_t releaseMixedOutTapePages(const TapeSource* active, int64_t source);
   /** Every live mapping of a tape file, grouped by file. */
   std::map<TapeSource::FileKey, std::vector<const TapeSource*>> liveTapes() const;
   /** Drops [from, to) of one file from memory; false when a window came to need it meanwhile. */
@@ -613,6 +616,11 @@ class ContinuousEngine {
   /** Where [releasePlayedTapePages] is in the playing song: everything before it is out of memory or kept for a mix. */
   TapeSource::FileKey playedReleaseFile_{0, 0};
   int64_t playedReleaseFrame_ = 0;
+  TapeSource::FileKey mixedOutFile_{0, 0};
+  int64_t mixedOutFrame_ = 0;
+  // The script the walk belongs to (compared, never dereferenced): a new mix resets it above.
+  const PreparedScript* mixedOutScript_ = nullptr;
+  int64_t mixedOutGeneration_ = 0;
   std::chrono::steady_clock::time_point nextScriptTopUp_{};
   int64_t controlSeekFrame_ = -1;
   int64_t controlSeekEngineFrame_ = 0;
