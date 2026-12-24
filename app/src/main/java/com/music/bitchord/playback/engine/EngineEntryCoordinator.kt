@@ -102,7 +102,7 @@ internal class EngineMidSongSwitch(
             if (prewarmFailed) return "engine_gave_up"
             if (!valid(exo, item, startSeekEpoch)) return "no_longer_valid"
             if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
-            syncQueueTail(next, exo)
+            if (!syncQueueTail(next, exo)) return "queue_changed"
 
             setExoFocusHandling(false)
             exoFocusHandedOff = true
@@ -165,7 +165,7 @@ internal class EngineMidSongSwitch(
             }
             if (!valid(exo, item, startSeekEpoch) || !next.isPlaying) return "no_longer_valid"
             if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
-            syncQueueTail(next, exo)
+            if (!syncQueueTail(next, exo)) return "queue_changed"
 
             exoVolume = exo.volume
             rampStarted = true
@@ -190,7 +190,7 @@ internal class EngineMidSongSwitch(
             if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
             // A queue/repeat edit during the ramp waits must reach the engine before it owns the
             // session; after commit the session queue edits would hit the engine directly instead.
-            syncQueueTail(next, exo)
+            if (!syncQueueTail(next, exo)) return "queue_changed"
             next.repeatMode = exo.repeatMode
             val tookOwnership = try {
                 commit(next, dsp, exo, exoVolume)
@@ -229,16 +229,23 @@ internal class EngineMidSongSwitch(
     private fun queueOf(exo: ExoPlayer): List<MediaItem> =
         (0 until exo.mediaItemCount).map(exo::getMediaItemAt)
 
-    private fun syncQueueTail(next: EnginePlayer, exo: ExoPlayer) {
-        if (!next.prewarmSettled || next.currentMediaItemIndex != exo.currentMediaItemIndex) return
+    /**
+     * Mirrors Exo's queue tail (strictly after the current item) into the engine. Returns false
+     * when the head up to and including the current item no longer matches — a deleted/reordered
+     * head song must never come back via a stale committed queue — so the caller aborts with
+     * `queue_changed` and a fresh pass rebuilds from Exo's current queue.
+     */
+    private fun syncQueueTail(next: EnginePlayer, exo: ExoPlayer): Boolean {
+        if (!next.prewarmSettled || next.currentMediaItemIndex != exo.currentMediaItemIndex) return false
         val index = exo.currentMediaItemIndex
         val nextIds = (0 until next.mediaItemCount).map { next.getMediaItemAt(it).mediaId }
         val exoIds = (0 until exo.mediaItemCount).map { exo.getMediaItemAt(it).mediaId }
-        if (nextIds == exoIds) return
+        if (nextIds == exoIds) return true
         val headSize = minOf(nextIds.size, exoIds.size, index + 1)
-        if (nextIds.subList(0, headSize) != exoIds.subList(0, headSize)) return
+        if (nextIds.subList(0, headSize) != exoIds.subList(0, headSize)) return false
         if (next.mediaItemCount > index + 1) next.removeMediaItems(index + 1, next.mediaItemCount)
         if (exo.mediaItemCount > index + 1) next.addMediaItems(index + 1, queueOf(exo).subList(index + 1, exo.mediaItemCount))
+        return true
     }
 
     // Timeouts run on Dispatchers.Default's real-time clock and re-check [cond] on the caller
@@ -533,7 +540,7 @@ internal class EngineEntryCoordinator(
 
     private companion object {
         const val MAX_MID_SONG_FAILURES = 3
-        val NON_FAULT_ABORTS = setOf("no_longer_valid", "aborted_during_ramp", "near_song_end", "focus_lost", "focus_unavailable")
+        val NON_FAULT_ABORTS = setOf("no_longer_valid", "aborted_during_ramp", "near_song_end", "focus_lost", "focus_unavailable", "queue_changed")
         val NO_ENTRY_STATUS = setOf("near_song_end", "focus_lost", "focus_unavailable")
     }
 }

@@ -926,6 +926,58 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    // ---- Finding 4: head-of-queue edits during a pending takeover must not be lost. ----
+
+    @Test fun headRemovedDuringRampAbortsAndRetriesWithFreshQueue() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb"), rig.item("ec")), startIndex = 1, startPos = 600L)
+            val c = rig.coordinator()
+            var fired = false
+            rig.rampHook = {
+                fired = true
+                rig.fakeExoState.removeAt(0) // user deletes the song before the current one
+                c.wake()
+            }
+            c.start("eb", 1)
+            rig.pumpFineUntil(20_000) { fired || rig.activeEngine != null }
+            assertTrue("ramp phase was never reached", fired)
+            rig.pumpUntil("takeover with the edited queue", maxTicks = 1_500) { rig.activeEngine != null }
+            val engine = rig.activeEngine!!
+            val ids = (0 until engine.mediaItemCount).map { engine.getMediaItemAt(it).mediaId }
+            assertEquals("deleted head song must never come back in the committed engine", listOf("eb", "ec"), ids)
+            assertEquals(0, engine.currentMediaItemIndex)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun headRemovedWhilePrewarmHeldAbortsAndRetriesWithFreshQueue() {
+        val rig = Rig()
+        try {
+            val gate = newDecodeGate()
+            rig.decodeGate = gate
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb"), rig.item("ec")), startIndex = 1, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("eb", 1)
+            rig.pumpTicks(15)
+            assertNotNull("switch should be warming before the edit", rig.lastSwitchEngine)
+            rig.fakeExoState.removeAt(0)
+            c.wake()
+            gate.countDown()
+            rig.decodeGate = null
+            rig.pumpUntil("takeover with the edited queue", maxTicks = 1_500) { rig.activeEngine != null }
+            val engine = rig.activeEngine!!
+            val ids = (0 until engine.mediaItemCount).map { engine.getMediaItemAt(it).mediaId }
+            assertEquals("deleted head song must never come back in the committed engine", listOf("eb", "ec"), ids)
+            assertEquals(0, engine.currentMediaItemIndex)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
     @Test fun bluetoothRouteChangeDuringWarmupAndRampRestoresAttributesAndStopsSwitch() {
         assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
             rig.routeOk = false // PlaybackService route-change guard (cancelForTransition + wake)
@@ -1819,6 +1871,12 @@ class EngineEntryCoordinatorTest {
 
         fun addTail(item: MediaItem) {
             items.add(item)
+            emit()
+        }
+
+        fun removeAt(at: Int) {
+            items.removeAt(at)
+            if (at < index) index--
             emit()
         }
 
