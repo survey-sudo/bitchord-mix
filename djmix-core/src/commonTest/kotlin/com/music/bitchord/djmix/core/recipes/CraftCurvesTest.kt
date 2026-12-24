@@ -385,7 +385,7 @@ class CraftCurvesTest {
                 val inFilter = assertNotNull(curves.filterLane(DeckTarget.IN))
                 assertTrue(at(inFilter, minOf(curves.strike + .025, curves.release)) >= 19_000.0,
                     "$craft tail $tail B LPF opens within 25 ms")
-                assertEquals(0.0, at(lowB, curves.strike - curves.beat), 1e-4, "$craft tail $tail B bass off in tease")
+                assertEquals(0.0, at(lowB, 0.0), 1e-4, "$craft tail $tail B bass off at entry, opens with the loop")
             }
         }
     }
@@ -440,23 +440,24 @@ class CraftCurvesTest {
             val bar = curves.beat * 4
             val outFilter = assertNotNull(curves.filterLane(DeckTarget.OUT))
             assertEquals(EnvelopeKind.HIGH_PASS_HZ, outFilter.kind)
-            assertEquals(20.0, at(outFilter, 0.0), 1e-3)
-            assertEquals(40.0, at(outFilter, bar * 4 * .5), 1.0)
-            assertTrue(at(outFilter, bar * 5.75) in 80.0..200.0, "HPF mid sweep ${at(outFilter, bar * 5.75)}")
+            assertEquals(12.0, at(outFilter, 0.0), 1.0)
+            assertTrue(at(outFilter, bar * 2) in 160.0..175.0, "HPF past bass swap ${at(outFilter, bar * 2)}")
+            assertTrue(at(outFilter, bar * 5.75) in 285.0..305.0, "HPF mid sweep ${at(outFilter, bar * 5.75)}")
             assertEquals(350.0, at(outFilter, curves.strike), 1.0)
             val inFilter = assertNotNull(curves.filterLane(DeckTarget.IN))
             assertEquals(EnvelopeKind.LOW_PASS_HZ, inFilter.kind)
-            assertEquals(950.0, at(inFilter, 0.0), 5.0)
-            if (tail > 0.0) assertTrue(at(inFilter, curves.strike - .01) in 1_750.0..1_850.0,
-                "B LPF before strike ${at(inFilter, curves.strike - .01)}")
+            assertEquals(300.0, at(inFilter, 0.0), 5.0)
+            assertTrue(at(inFilter, curves.strike - .01) >= 19_000.0,
+                "B LPF already open before strike ${at(inFilter, curves.strike - .01)}")
             assertTrue(at(inFilter, minOf(curves.strike + .025, curves.release)) >= 19_000.0)
             val inFader = curves.fader(DeckTarget.IN)
-            val midDb = 20.0 * log10(at(inFader, curves.strike * .5))
-            assertTrue(midDb in -6.5..-3.5, "B gain mid tease $midDb dB")
+            assertTrue(at(inFader, 0.0) in .05..0.08, "B enters well under A ${at(inFader, 0.0)}")
+            assertEquals(1.0, at(inFader, bar * 4), 1e-4, "B full four bars into the loop, no landing step")
             assertTrue(at(inFader, curves.strike * .25) < at(inFader, curves.strike * .75))
             assertEquals(1.0, at(inFader, curves.strike), 1e-4)
             val outFader = curves.fader(DeckTarget.OUT)
-            assertTrue(at(outFader, curves.strike - .016) > .98)
+            assertTrue(at(outFader, curves.strike - .016) in .45..0.56, "A cut fade ${at(outFader, curves.strike - .016)}")
+            assertTrue(at(outFader, curves.strike - bar) in .70..0.85, "A eased but audible in last bar ${at(outFader, curves.strike - bar)}")
             assertTrue(at(outFader, curves.strike) <= .21)
             if (tail > 0.0) {
                 assertEquals(.2, at(outFader, curves.strike), .01)
@@ -499,6 +500,54 @@ class CraftCurvesTest {
                 assertTrue(lanes.all { it.timesSec.all { time -> time in 0.0..curves.release + 1e-6 } }, "$deck rack range")
             }
         }
+    }
+
+    @Test
+    fun hookPreRollEntersMuffledOpensOverTheLoopWithoutSteps() {
+        // Twelve-bar overlap: four muffled pre-roll bars, then eight loop bars to the landing.
+        val bpm = 124.0
+        val bar = 4 * 60.0 / bpm
+        val loopStart = 4 * bar
+        val base = plan(12, 0, bpm, CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0))
+        val p = base.copy(choreography = base.choreography!!.copy(outgoingLoopStartMixSec = loopStart))
+        val curves = ClubEngineCurves(p, p.choreography!!)
+        assertEquals(12 * bar, curves.strike, .01)
+        val inFilter = assertNotNull(curves.filterLane(DeckTarget.IN))
+        assertEquals(EnvelopeKind.LOW_PASS_HZ, inFilter.kind)
+        assertEquals(300.0, at(inFilter, 0.0), 5.0)
+        assertEquals(650.0, at(inFilter, loopStart), 10.0)
+        assertEquals(1800.0, at(inFilter, loopStart + 2 * bar), 30.0)
+        assertTrue(at(inFilter, loopStart + 5 * bar) >= 19_000.0, "B open five loop bars in")
+        assertTrue(at(inFilter, curves.strike - .01) >= 19_000.0, "no cutoff step at the landing")
+        val inFader = curves.fader(DeckTarget.IN)
+        assertTrue(at(inFader, 0.0) in .05..0.08, "B entry gain ${at(inFader, 0.0)}")
+        assertEquals(10.0.pow(-7.0 / 20.0), at(inFader, loopStart - bar), .02)
+        assertEquals(10.0.pow(-5.0 / 20.0), at(inFader, loopStart), .02)
+        assertEquals(1.0, at(inFader, loopStart + 4 * bar), 1e-4)
+        assertEquals(1.0, at(inFader, curves.strike - curves.beat), 1e-4, "no gain step at the landing")
+        val outFilter = assertNotNull(curves.filterLane(DeckTarget.OUT))
+        assertEquals(12.0, at(outFilter, loopStart), .5)
+        assertEquals(150.0, at(outFilter, loopStart + 1.5 * bar), 3.0)
+        assertEquals(350.0, at(outFilter, curves.strike), 1.0)
+        val lowA = bands(curves, DeckTarget.OUT).getValue(Vc109LaneKind.LR4_LOW_GAIN)
+        val lowB = bands(curves, DeckTarget.IN).getValue(Vc109LaneKind.LR4_LOW_GAIN)
+        assertEquals(0.0, at(lowB, loopStart), 1e-4, "B bass still out as the loop starts")
+        assertEquals(1.0, at(lowB, loopStart + 1.5 * bar), 1e-3, "B bass in after the swap bars")
+        assertEquals(0.0, at(lowA, loopStart + 1.5 * bar), 1e-3, "A bass handed over")
+        var t = 0.0
+        while (t <= curves.release + 1e-9) {
+            assertTrue(at(lowA, t) + at(lowB, t) <= 1.000001, "dual bass at $t")
+            t += .01
+        }
+        val outFader = curves.fader(DeckTarget.OUT)
+        assertEquals(10.0.pow(2.0 / 20.0), at(outFader, loopStart + 3 * bar), .01)
+        assertEquals(10.0.pow(-4.0 / 20.0), at(outFader, curves.strike - .02), .01)
+        assertEquals(0.0, at(outFader, curves.strike), 1e-6)
+        val wet = curves.rackLanes(DeckTarget.OUT)
+            .filter { it.kind == Vc109LaneKind.FLANGER_LANE_WET }.single()
+        assertEquals(0.0, at(wet, loopStart), 1e-4, "tunnel starts with the loop")
+        assertTrue(at(wet, loopStart + 4 * bar) >= .50, "tunnel grown by loop bar 4")
+        assertEquals(0.0, at(wet, curves.strike), 1e-4)
     }
 
     @Test

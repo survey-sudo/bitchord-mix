@@ -66,5 +66,22 @@ internal class MarriedTiming private constructor(
             return BlendTempoClock.create(0.0, settled, ratio, 1 / ratio)?.copy(linear = true)
                 ?.let { MarriedTiming(ratio, teaseBars, carryBars, it, bar, outBpm) }
         }
+
+        /**
+         * Hook-and-drop timing with a muffled pre-roll: B enters [prerollBars] before A's loop
+         * repeats start, then the loop rides [loopBars] to B's drop. The mix clock spans both
+         * phases (strike at loopBars+prerollBars), so leads/spans count the pre-roll; the loop
+         * start inside the overlap is stamped separately by the planner. Tight gaps only, like
+         * every other zero-carry drop.
+         */
+        fun hookPreroll(outBpm: Double, inBpm: Double, loopBars: Int, prerollBars: Int): MarriedTiming? {
+            val ratio = TempoBridgePlanner.longSweepRatio(outBpm, inBpm) ?: return null
+            if (abs(ln(ratio)) > TIGHT_GAP) return null
+            val totalBars = loopBars + prerollBars
+            val bar = 240.0 / outBpm
+            val settled = totalBars * bar / ((1 + ratio) / 2)
+            return BlendTempoClock.create(0.0, settled, ratio, 1 / ratio)?.copy(linear = true)
+                ?.let { MarriedTiming(ratio, totalBars, 0, it, bar, outBpm) }
+        }
     }
 }

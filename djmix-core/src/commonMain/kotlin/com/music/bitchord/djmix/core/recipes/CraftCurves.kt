@@ -14,13 +14,16 @@ import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-/** Mix-clock geometry of a craft blend: B enters at 0, [strike] is the landing, [release] is A gone. */
+/** Mix-clock geometry of a craft blend: B enters at 0, [strike] is the landing, [release] is A gone.
+ *  [loopStart] marks where A's loop starts repeating inside the overlap (0 unless the planner
+ *  stamped a pre-roll before the loop, as hook-and-drop does). */
 internal data class CraftTiming(
     val strike: Double,
     val release: Double,
     val beat: Double,
     val bar: Double,
     val clock: BlendTempoClock? = null,
+    val loopStart: Double = 0.0,
 )
 
 /**
@@ -50,17 +53,26 @@ internal object CraftCurves {
     private const val PHRASE_LOOP_HPF_START = 40.0
     private const val PHRASE_LOOP_HPF_STRIKE = 240.0
     private const val PHRASE_LOOP_HPF_END = 900.0
-    private const val HOOK_HPF_START = 40.0
     private const val HOOK_HPF_END = 350.0
-    private const val HOOK_LPF_START = 950.0
-    private const val HOOK_LPF_END = 1800.0
-    private const val HOOK_LPF_OPEN_SEC = .025
+    // Hook opening, in bars from the loop start: B enters muffled well before the loop
+    // (300 Hz at entry, 650 Hz as the loop starts), keeps its bass out until the loop, then
+    // opens smoothly to full over the first five loop bars -- no step at the landing.
+    private const val HOOK_IN_LPF_ENTRY_HZ = 300.0
+    private const val HOOK_IN_LPF_LOOP_HZ = 650.0
+    private const val HOOK_IN_LPF_MID_HZ = 1800.0
+    private const val HOOK_IN_LPF_LATE_HZ = 7000.0
+    private const val HOOK_HPF_OPEN_HZ = 12.0
+    private const val HOOK_BASS_SWAP_BARS = 1.5
+    private const val HOOK_OUT_HPF_MID_HZ = 150.0
+    private const val HOOK_OUT_HPF_LATE_HZ = 260.0
     private const val HOOK_CUT_SEC = .015
     private const val HOOK_TAIL_GAIN = .2f
-    private const val HOOK_GAIN_START_DB = -8.0
-    private const val HOOK_GAIN_END_DB = -2.0
-    private const val HOOK_GAIN_RISE_SEC = .020
-    private const val HOOK_GAIN_LANDING_SEC = .025
+    private const val HOOK_IN_GAIN_ENTRY_DB = -24.0
+    private const val HOOK_IN_GAIN_P_REROLL_DB = -7.0
+    private const val HOOK_IN_GAIN_LOOP_DB = -5.0
+    private const val HOOK_OUT_GAIN_BOOST_DB = 2.0
+    private const val HOOK_OUT_GAIN_END_DB = -4.0
+    private const val HOOK_OUT_CUT_FADE_SEC = .020
     private const val HOOK_UPPER_MID_DB = 1.5
     private const val HOOK_FLANGER_WET = .55f
     private const val HOOK_FLANGER_FEEDBACK_START = .45f
@@ -158,7 +170,9 @@ internal object CraftCurves {
         if (craft.move == CraftMove.HOOK_BUILD_DROP) critical += listOf(
             strike * .5, strike * .9375,
             (strike - minOf(HOOK_CUT_SEC, strike)).coerceIn(0.0, release),
-            minOf(strike + HOOK_LPF_OPEN_SEC, release),
+            minOf(strike + t.beat, release),
+            t.loopStart, t.loopStart + HOOK_BASS_SWAP_BARS * t.bar,
+            t.loopStart + 4 * t.bar, t.loopStart + 5.5 * t.bar,
         )
         if (craft.mask.vocalClash || craft.mask.vocalTrading) critical += fg.times
         val sorted = critical.map { it.coerceIn(0.0, release) }.sorted()
@@ -185,6 +199,14 @@ internal object CraftCurves {
             .coerceAtLeast(0.0)
 
     private fun bassShare(deck: DeckTarget, time: Double, t: CraftTiming, craft: CraftBlend, exchangeSec: Double = t.strike): Double {
+        // Hook-and-drop hands the bass over early and smoothly: B's bass stays out through the
+        // muffled pre-roll, then swaps in over the first loop bars while A thins out -- never
+        // both decks' lows at once, and no step at the landing.
+        if (craft.move == CraftMove.HOOK_BUILD_DROP) {
+            val span = (HOOK_BASS_SWAP_BARS * t.bar).coerceAtLeast(1e-9)
+            val u = ease(((time - t.loopStart) / span).coerceIn(0.0, 1.0))
+            return if (deck == DeckTarget.OUT) 1.0 - u else u
+        }
         val start = swapStart(t, craft, exchangeSec)
         val incoming = if (time >= exchangeSec) 1.0 else ((time - start) / (exchangeSec - start)).coerceAtLeast(0.0)
         return if (deck == DeckTarget.OUT) 1.0 - incoming else incoming
@@ -311,7 +333,7 @@ internal object CraftCurves {
     ): Double {
         var value = 1.0
         if (kind == Vc109LaneKind.LR4_HIGH_MID_GAIN) {
-            val start = t.strike * .5
+            val start = t.loopStart + (t.strike - t.loopStart) * .5
             val boost = 10.0.pow(HOOK_UPPER_MID_DB / 20.0)
             val u = if (t.strike <= start + 1e-9) 1.0
                 else ((time - start) / (t.strike - start)).coerceIn(0.0, 1.0)
@@ -341,7 +363,7 @@ internal object CraftCurves {
                 } else 1.0
                 tailOut * fg.both(time)
             } else {
-                val span = minOf(HOOK_LPF_OPEN_SEC, t.beat, (t.release - t.strike).coerceAtLeast(1e-9))
+                val span = minOf(t.beat, (t.release - t.strike).coerceAtLeast(1e-9))
                 (1.0 - ease(((time - t.strike) / span).coerceIn(0.0, 1.0))) * fg.both(time)
             }
             if (weight > 0.0) value *= 10.0.pow(VOCAL_DIP_DB * weight / 20.0)
@@ -445,29 +467,32 @@ internal object CraftCurves {
         return FilterCurve(EnvelopeKind.LOW_PASS_HZ, points)
     }
 
-    private fun hookInLpfHz(time: Double, t: CraftTiming): Double {
-        val release = t.release
-        val strike = t.strike.coerceIn(0.0, release)
-        if (strike <= 1e-9) return OPEN_HZ
-        if (release > strike + 1e-9) {
-            val openEnd = minOf(strike + HOOK_LPF_OPEN_SEC, release)
-            return when {
-                time <= strike -> HOOK_LPF_START * (HOOK_LPF_END / HOOK_LPF_START)
-                    .pow((time / strike).coerceIn(0.0, 1.0))
-                time < openEnd -> HOOK_LPF_END * (OPEN_HZ / HOOK_LPF_END)
-                    .pow(((time - strike) / (openEnd - strike).coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))
-                else -> OPEN_HZ
-            }
+    /** Piecewise log-domain interpolation through (time, hz) anchors; clamped at both ends. */
+    private fun piecewiseLogHz(time: Double, anchors: List<Pair<Double, Double>>): Double {
+        if (time <= anchors.first().first) return anchors.first().second
+        for (i in 1 until anchors.size) {
+            val (t1, hz1) = anchors[i - 1]
+            val (t2, hz2) = anchors[i]
+            if (t2 <= t1 + 1e-9) continue
+            if (time <= t2) return hz1 * (hz2 / hz1).pow(((time - t1) / (t2 - t1)).coerceIn(0.0, 1.0))
         }
-        val openStart = maxOf(0.0, strike - HOOK_LPF_OPEN_SEC)
-        return when {
-            time <= openStart -> if (openStart <= 1e-9) HOOK_LPF_END else
-                HOOK_LPF_START * (HOOK_LPF_END / HOOK_LPF_START).pow((time / openStart).coerceIn(0.0, 1.0))
-            time <= strike -> HOOK_LPF_END * (OPEN_HZ / HOOK_LPF_END)
-                .pow(((time - openStart) / (strike - openStart).coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))
-            else -> OPEN_HZ
-        }
+        return anchors.last().second
     }
+
+    /** B's hook low-pass: muffled at entry, brighter as the loop starts, fully open five loop
+     *  bars in -- long before the landing, so the drop itself carries no cutoff step. */
+    private fun hookInLpfAnchors(t: CraftTiming): List<Pair<Double, Double>> {
+        val l = t.loopStart
+        return listOf(
+            0.0 to HOOK_IN_LPF_ENTRY_HZ,
+            l to HOOK_IN_LPF_LOOP_HZ,
+            l + 2 * t.bar to HOOK_IN_LPF_MID_HZ,
+            l + 4 * t.bar to HOOK_IN_LPF_LATE_HZ,
+            l + 5 * t.bar to OPEN_HZ,
+        )
+    }
+
+    private fun hookInLpfHz(time: Double, t: CraftTiming): Double = piecewiseLogHz(time, hookInLpfAnchors(t))
 
     private fun hookBuildDropFilter(
         deck: DeckTarget, t: CraftTiming, craft: CraftBlend, fg: Foreground,
@@ -475,25 +500,24 @@ internal object CraftCurves {
         val release = t.release
         val strike = t.strike.coerceIn(0.0, release)
         if (deck == DeckTarget.OUT) {
-            val edge = minOf(LOOP_EDGE_SEC, strike * .25)
-            val sweepStart = strike * .5
-            val sweepEnd = strike * .9375
-            val points = curveTimes(release, 0.0, edge, sweepStart, sweepEnd, strike, release).map { time ->
-                val hz = when {
-                    time <= 0.0 -> CLOSED_HZ
-                    time <= edge -> CLOSED_HZ * (HOOK_HPF_START / CLOSED_HZ).pow(time / edge.coerceAtLeast(1e-9))
-                    time <= sweepStart -> HOOK_HPF_START
-                    time <= sweepEnd -> if (sweepEnd <= sweepStart + 1e-9) HOOK_HPF_END else
-                        HOOK_HPF_START * (HOOK_HPF_END / HOOK_HPF_START)
-                            .pow(((time - sweepStart) / (sweepEnd - sweepStart)).coerceIn(0.0, 1.0))
-                    else -> HOOK_HPF_END
-                }
-                time to hz.coerceIn(CLOSED_HZ, OPEN_HZ).toFloat()
+            // A's bass thins over the first loop bars as B's bass opens (the shared bass swap),
+            // then keeps rising to the landing; the loop's voice stays above it throughout.
+            val l = t.loopStart
+            val anchors = listOf(
+                0.0 to HOOK_HPF_OPEN_HZ,
+                l to HOOK_HPF_OPEN_HZ,
+                l + HOOK_BASS_SWAP_BARS * t.bar to HOOK_OUT_HPF_MID_HZ,
+                l + 4 * t.bar to HOOK_OUT_HPF_LATE_HZ,
+                strike to HOOK_HPF_END,
+                release to HOOK_HPF_END,
+            )
+            val points = curveTimes(release, *anchors.map { it.first }.toDoubleArray()).map { time ->
+                time to piecewiseLogHz(time, anchors).coerceIn(CLOSED_HZ, OPEN_HZ).toFloat()
             }
             return FilterCurve(EnvelopeKind.HIGH_PASS_HZ, clean(points, release))
         }
-        val times = curveTimes(release, 0.0, maxOf(0.0, strike - HOOK_LPF_OPEN_SEC), strike,
-            minOf(strike + HOOK_LPF_OPEN_SEC, release), release)
+        val l = t.loopStart
+        val times = curveTimes(release, 0.0, l, l + 2 * t.bar, l + 4 * t.bar, l + 5 * t.bar, strike, release)
         val points = clean(times.map { time ->
             var hz = hookInLpfHz(time, t)
             if (craft.mask.vocalClash) {
@@ -504,7 +528,7 @@ internal object CraftCurves {
                     } else 1.0
                     tailOut * fg.both(time)
                 } else {
-                    val span = minOf(HOOK_LPF_OPEN_SEC, t.beat, (release - strike).coerceAtLeast(1e-9))
+                    val span = minOf(t.beat, (release - strike).coerceAtLeast(1e-9))
                     (1.0 - ease(((time - strike) / span).coerceIn(0.0, 1.0))) * fg.both(time)
                 }
                 if (weight > 0.0) {
@@ -644,38 +668,52 @@ internal object CraftCurves {
         val points = mutableListOf<Pair<Double, Float>>()
         if (out) {
             val cutStart = (strike - minOf(HOOK_CUT_SEC, strike)).coerceAtLeast(0.0)
-            points += 0.0 to 1f
-            if (cutStart > 0.0) points += cutStart to 1f
             val hasTail = release > strike + 1e-9
-            points += strike to if (hasTail) HOOK_TAIL_GAIN else 0f
             if (hasTail) {
+                points += 0.0 to 1f
+                if (cutStart > 0.0) points += cutStart to 1f
+                points += strike to HOOK_TAIL_GAIN
                 for (step in 1..16) {
                     val u = step / 16.0
                     val time = strike + (release - strike) * u
                     val value = if (step == 16) 0f else (HOOK_TAIL_GAIN * (1.0 - ease(u))).toFloat()
                     points += time to value
                 }
+            } else {
+                // A rides at unity through the pre-roll, lifts a little under the loop's first
+                // bars, eases down toward the landing and cuts in the last 20 ms, so the ad-lib
+                // reaches the drop and B (already full) carries the level across it.
+                val l = t.loopStart
+                val endGain = 10.0.pow(HOOK_OUT_GAIN_END_DB / 20.0)
+                val cutIn = minOf(strike, maxOf(l + 5.5 * t.bar, strike - HOOK_OUT_CUT_FADE_SEC))
+                points += 0.0 to 1f
+                points += l to 1f
+                points += (l + 3 * t.bar) to 10.0.pow(HOOK_OUT_GAIN_BOOST_DB / 20.0).toFloat()
+                points += (l + 5.5 * t.bar) to 1f
+                points += cutIn to endGain.toFloat()
+                points += strike to 0f
+                points += release to 0f
             }
             return clean(points, release)
         }
-        val g8 = 10.0.pow(HOOK_GAIN_START_DB / 20.0)
-        val g2 = 10.0.pow(HOOK_GAIN_END_DB / 20.0)
-        val rise = minOf(HOOK_GAIN_RISE_SEC, strike * .5).coerceAtLeast(0.0)
-        val landing = minOf(HOOK_GAIN_LANDING_SEC, (strike - rise).coerceAtLeast(0.0))
-        val preStrike = (strike - landing).coerceAtLeast(rise)
-        points += 0.0 to 0f
-        if (rise > 1e-9) points += rise to g8.toFloat()
-        if (preStrike > rise + 1e-9) {
-            for (step in 1 until 16) {
-                val u = step / 16.0
-                val time = rise + (preStrike - rise) * u
-                val gain = g8 * (g2 / g8).pow(u)
-                points += time to gain.toFloat()
-            }
-            points += preStrike to g2.toFloat()
+        // B swells in under A during the pre-roll, sits just under the loop, and reaches full
+        // level four loop bars in -- no gain step at the landing.
+        val l = t.loopStart
+        val anchors = listOf(
+            0.0 to 10.0.pow(HOOK_IN_GAIN_ENTRY_DB / 20.0),
+            (l - t.bar).coerceAtLeast(0.0) to 10.0.pow(HOOK_IN_GAIN_P_REROLL_DB / 20.0),
+            l to 10.0.pow(HOOK_IN_GAIN_LOOP_DB / 20.0),
+            minOf(strike, l + 4 * t.bar) to 1.0,
+            release to 1.0,
+        )
+        val kept = ArrayList<Pair<Double, Double>>()
+        for (anchor in anchors) {
+            // First anchor wins a duplicated time (a zero-length pre-roll keeps the quiet entry).
+            if (kept.isEmpty() || anchor.first > kept.last().first + 1e-9) kept += anchor
         }
-        points += strike to 1f
-        if (release > strike + 1e-9) points += release to 1f
+        for (time in curveTimes(release, *kept.map { it.first }.toDoubleArray())) {
+            points += time to piecewiseLogHz(time, kept).toFloat()
+        }
         return clean(points, release)
     }
 
@@ -684,13 +722,16 @@ internal object CraftCurves {
         if (craft.move != CraftMove.HOOK_BUILD_DROP) return emptyList()
         val release = t.release
         val strike = t.strike.coerceIn(0.0, release)
-        val half = strike * .5
-        val riseEnd = minOf(half, strike)
-        val fallStart = strike * .9375
-        val wet = curveTimes(release, 0.0, riseEnd, fallStart, strike, release).map { time ->
+        // The tunnel lives on the loop: it grows over the first four loop bars, holds, and
+        // retires in the last three quarters of a bar before the landing.
+        val l = t.loopStart
+        val riseEnd = minOf(l + 4 * t.bar, strike)
+        val fallStart = maxOf(riseEnd, strike - .75 * t.bar)
+        val wet = curveTimes(release, 0.0, l, riseEnd, fallStart, strike, release).map { time ->
             val value = when {
-                time <= 0.0 -> 0f
-                time <= riseEnd -> HOOK_FLANGER_WET * ease((time / riseEnd.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0)).toFloat()
+                time <= l -> 0f
+                time <= riseEnd -> HOOK_FLANGER_WET *
+                    ease(((time - l) / (riseEnd - l).coerceAtLeast(1e-9)).coerceIn(0.0, 1.0)).toFloat()
                 time <= fallStart -> HOOK_FLANGER_WET
                 time <= strike -> HOOK_FLANGER_WET *
                     (1.0 - ease(((time - fallStart) / (strike - fallStart).coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))).toFloat()
@@ -699,7 +740,7 @@ internal object CraftCurves {
             time to value.coerceIn(0f, Vc109LaneKind.FLANGER_MAX_WET)
         }
         val feedback = curveTimes(release, 0.0, strike, release).map { time ->
-            val u = if (strike <= 1e-9) 1.0 else (time / strike).coerceIn(0.0, 1.0)
+            val u = if (strike <= l + 1e-9) 1.0 else ((time - l) / (strike - l)).coerceIn(0.0, 1.0)
             val value = HOOK_FLANGER_FEEDBACK_START +
                 (HOOK_FLANGER_FEEDBACK_END - HOOK_FLANGER_FEEDBACK_START) * ease(u)
             time to value.toFloat().coerceIn(0f, Vc109LaneKind.FLANGER_MAX_FEEDBACK)
@@ -710,9 +751,9 @@ internal object CraftCurves {
             .coerceIn(Vc109LaneKind.FLANGER_MIN_PERIOD_SEC, Vc109LaneKind.FLANGER_MAX_PERIOD_SEC)
         val periodPoints = mutableListOf<Pair<Double, Float>>()
         periodPoints += 0.0 to fourBars
-        val eps = minOf(.001, half * .1)
-        if (half > eps) periodPoints += (half - eps) to fourBars
-        if (half > 0.0) periodPoints += half to twoBars
+        val eps = minOf(.001, riseEnd * .1)
+        if (riseEnd > eps) periodPoints += (riseEnd - eps) to fourBars
+        if (riseEnd > 0.0) periodPoints += riseEnd to twoBars
         periodPoints += release to twoBars
         val period = clean(periodPoints, release)
         return listOf(

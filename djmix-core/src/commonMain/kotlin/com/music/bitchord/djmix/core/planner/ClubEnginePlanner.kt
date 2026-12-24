@@ -49,6 +49,8 @@ internal object ClubEnginePlanner {
     const val NORMAL_PLACEMENTS_PER_MODE = 12
     private const val SECTION_ATTEMPTS = 4
     const val COMPACT_PLACEMENTS_PER_MODE = 6
+    /** Bars of muffled B before A's hook loop starts repeating (both decks advance naturally). */
+    private const val HOOK_PREROLL_BARS = 4
     /**
      * Craft 7 separated-drum lead on key clashes. Off: on three real pairs the stem never beat the
      * dry band masks by the required 10 dB, and the gain-matched check failed too. The interpreter
@@ -748,7 +750,8 @@ internal object ClubEnginePlanner {
                 continue
             }
             if (tease == 4 && gap > MarriedTiming.TIGHT_GAP && !shortMask) continue
-            val typical = MarriedTiming.of(out.bpm, incoming.bpm, tease, carry, shortMask)
+            val typical = if (isHook) MarriedTiming.hookPreroll(out.bpm, incoming.bpm, tease, HOOK_PREROLL_BARS)
+                else MarriedTiming.of(out.bpm, incoming.bpm, tease, carry, shortMask)
             if (typical == null) {
                 if (isHook) ht?.hit("typical-timing")
                 continue
@@ -858,7 +861,8 @@ internal object ClubEnginePlanner {
                     val pulseB = pulses.second
                     val hook = hooks.firstOrNull { it.startMs == a.startMs }
                     val bpmA = hook?.let { 240000.0 * it.bars / (it.endMs - it.startMs) } ?: pulseA.bpm
-                    val timing = MarriedTiming.of(bpmA, pulseB.bpm, tease, carry, shortMask)
+                    val timing = if (isHook) MarriedTiming.hookPreroll(bpmA, pulseB.bpm, tease, HOOK_PREROLL_BARS)
+                        else MarriedTiming.of(bpmA, pulseB.bpm, tease, carry, shortMask)
                     if (timing == null) {
                         if (isHook) ht?.hit("pair-timing")
                         continue
@@ -867,10 +871,22 @@ internal object ClubEnginePlanner {
                         if (isHook) ht?.hit("pair-ratio")
                         continue
                     }
-                    // Exit stays on the loop's beat; a dip-shifted cut point moves only the
+                    // Exit stays on the loop's beat grid; a dip-shifted cut point moves only the
                     // loop bounds (choreography below), so the first pass plays naturally
-                    // from the beat and every repeat lands back on the grid.
-                    val exit = hook?.exitBeatMs ?: (pulseA.beatAtMs.roundToLong() - timing.outLeadMs)
+                    // from the beat and every repeat lands back on the grid. Hook-and-drop
+                    // enters HOOK_PREROLL_BARS earlier on the same grid: B is already audible
+                    // (muffled) while A plays forward into the loop, then opens over the loop.
+                    val hookExit = hook?.let { h ->
+                        if (isHook) {
+                            val beatIdx = out.beatsMs.indexOf(h.exitBeatMs)
+                            if (beatIdx >= 4 * HOOK_PREROLL_BARS) out.beatsMs[beatIdx - 4 * HOOK_PREROLL_BARS] else null
+                        } else h.exitBeatMs
+                    }
+                    if (isHook && hook != null && hookExit == null) {
+                        ht?.hit("pair-hook-preroll")
+                        continue
+                    }
+                    val exit = hookExit ?: (pulseA.beatAtMs.roundToLong() - timing.outLeadMs)
                     val cue = pulseB.beatAtMs.roundToLong() - timing.inLeadMs
                     // Under a loud A, B does not start from a mellow intro: it is teased from its groove, as in a blend.
                     // A hook build is the exception by design: B's quiet build bars are the runway the
@@ -896,7 +912,9 @@ internal object ClubEnginePlanner {
                     val tempo = move.copy(outgoingRate = timing.ratio, incomingRate = 1 / timing.ratio,
                         blendTempoClock = clock, tempoGlide = timing.glide,
                         outgoingLoopStartSec = hook?.startMs?.div(1000.0), outgoingLoopEndSec = hook?.endMs?.div(1000.0),
-                        outgoingLoopStartMixSec = hook?.let { 0.0 },
+                        outgoingLoopStartMixSec = hook?.let {
+                            if (isHook) clock.mixTimeAtAdvance(DeckTarget.OUT, HOOK_PREROLL_BARS * 240.0 / bpmA) else 0.0
+                        },
                         outgoingLoopReleaseMixSec = hook?.let { clock.releaseSeconds })
                     val plan = TransitionPlanV1(
                         planId = "plan-${request.generation}-${recipe.id}-${kind.name.lowercase()}-$exit-$cue-${timing.releaseMs}",
@@ -917,9 +935,13 @@ internal object ClubEnginePlanner {
                         hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot,
                         lastPhraseDownbeatMs = pulseA.beatAtMs.roundToLong(),
                         recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0, "incomingBeatSec" to inBeatSec,
-                            "overlapBars" to (tease + carry).toDouble(), "teaseBars" to tease.toDouble(), "carryBars" to carry.toDouble()),
+                            "overlapBars" to (tease + carry + if (isHook) HOOK_PREROLL_BARS else 0).toDouble(),
+                            "teaseBars" to tease.toDouble(), "carryBars" to carry.toDouble(),
+                            "prerollBars" to if (isHook) HOOK_PREROLL_BARS.toDouble() else 0.0),
                         choreography = tempo,
-                        placementReasons = listOfNotNull("$kind: B teased $tease bars, lands on its phrase, A carried $carry bars",
+                        placementReasons = listOfNotNull(
+                            if (isHook) "$kind: B enters muffled $HOOK_PREROLL_BARS bars before A's loop, teased $tease bars to its drop, A carried $carry bars"
+                            else "$kind: B teased $tease bars, lands on its phrase, A carried $carry bars",
                             CandidateGenerator.ENTRY_GROOVE_TAG.takeIf { groove != null && abs(pulseB.beatAtMs - groove) <= 40 }))
                     // Same key, vocal and bass handling as every other blend.
                     val frozen = MusicalEventAlignment.freeze(plan, out, incoming)
