@@ -631,6 +631,9 @@ object ForbiddenFxGuard {
      * gate or it is refused. Stutter slices (negative division) stay refused everywhere.
      */
     fun scheduledGateRefusal(plan: TransitionPlanV1, script: TransitionScriptV1): String? {
+        // The scheduled chop is a double-drop shape; legacy swell peaks on other techniques
+        // are untouched by the allowance below.
+        if (plan.choreography?.technique?.signatureMove != DjTechnique.DOUBLE_DROP) return null
         val lane = script.envelopes.firstOrNull {
             it.deck == DeckTarget.OUT && it.kind == EnvelopeKind.GATE_DEPTH
         } ?: return null
