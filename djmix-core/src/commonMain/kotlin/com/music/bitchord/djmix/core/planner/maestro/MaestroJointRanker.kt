@@ -365,10 +365,10 @@ internal object MaestroJointRanker {
     ): List<Pair<TransitionPlanV1, CandidateScore>> {
         val tolerance = SessionPacer.policyForEnergy(mixEnergy).scoreTolerance * energyFraction(mixEnergy)
         if (recentRecipes.isEmpty() || tolerance <= 0.0) return entries
-        // Playback records a craft loop move under its own name, not under the recipe id it shares with every
-        // ordinary blend. One that already earned the lead (CraftPlanner.spaced paces it) repeats nothing.
-        val leadingLoopMove = entries.firstOrNull()?.first?.let(CraftPlanner::loopMoveName)
-        if (leadingLoopMove != null && leadingLoopMove !in recentRecipes) return entries
+        // A craft move that earned the lead over the married blend repeats nothing just because it shares a recipe id
+        // with every ordinary blend. Loop moves are recorded, and paced, under their own name (CraftPlanner.spaced).
+        val leadingCraft = entries.firstOrNull()?.first?.choreography?.craft?.move?.takeUnless { it == CraftMove.MARRIED }
+        if (leadingCraft != null && leadingCraft.name !in recentRecipes) return entries
         val (fresh, freshScore) = entries.firstOrNull { (plan, _) -> plan.recipeId !in recentRecipes } ?: return entries
         // The first fresh candidate could become the winner: require at least
         // a real bar on both sides, not a weak B cue or an emergency floor mix.
