@@ -13,6 +13,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -217,9 +218,15 @@ struct Listener {
       // off-callback prebuffering, so let the producer advance the old script meanwhile as EngineOutput does.
       pumping.store(true, std::memory_order_release);
       pump = std::thread([&] {
-        // The listener's normal play() updates what is sounding, settles checks and processes
-        // handover events. Keep doing that while control waits, not just release ring slots.
-        while (pumping.load(std::memory_order_acquire)) play(OutputRing::kBlock);
+        // play() keeps the listener's sounding song, settle checks and handover events current.
+        // Consume one 480-frame block per 10 ms of wall time, not as fast as the CPU can render:
+        // an unpaced pump drains whole scripts before a real output thread would finish them.
+        using Clock = std::chrono::steady_clock;
+        while (pumping.load(std::memory_order_acquire)) {
+          const auto start = Clock::now();
+          play(OutputRing::kBlock);
+          std::this_thread::sleep_until(start + std::chrono::milliseconds(10));
+        }
       });
     }
     const bool armed = ring.engine.armScript(std::move(script));
