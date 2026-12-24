@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.machine.RendererTier
+import kotlin.math.roundToInt
 
 /** Wave 1 clean handover never claims a real deck overlap above this. */
 const val CLEAN_HANDOVER_MAX_OVERLAP_MS: Long = 350L
@@ -37,6 +38,10 @@ data class CommittedExecutionFacts(
     val plannedStemKinds: Set<String> = emptySet(),
     val overlapMs: Long = -1L,
     val overlapBars: Int = 0,
+    /** Seconds both songs are audible together (plan lane evidence); null when absent. */
+    val audibleOverlapSec: Double? = null,
+    /** [audibleOverlapSec] in bars; null alongside it when unmeasured. */
+    val audibleOverlapBars: Double? = null,
     val placementCleanHandover: Boolean = false,
     val recipeId: String? = null,
     val recipeName: String? = null,
@@ -99,10 +104,38 @@ fun formatMixClock(seconds: Int): String {
     return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
 }
 
-fun overlapUserCopy(overlapMs: Long, overlapBars: Int, cleanHandover: Boolean): String = when {
+/**
+ * Listener words for how long both songs are audible together. The planned overlap
+ * window is never presented as heard length: without audible evidence the copy says
+ * nothing rather than borrowing the plan's number.
+ */
+fun audibleOverlapCopy(audibleSec: Double?, audibleBars: Double?): String {
+    val secText = audibleSec?.takeIf { it.isFinite() }?.let {
+        val tenths = (it * 10.0).roundToInt().coerceAtLeast(0)
+        "${tenths / 10}.${tenths % 10} s"
+    }
+    return when {
+        audibleBars != null && audibleBars >= 1.0 -> {
+            val bars = audibleBars.roundToInt().coerceAtLeast(1)
+            "about $bars ${if (bars == 1) "bar" else "bars"} together"
+        }
+        audibleBars != null || audibleSec != null -> {
+            val length = secText?.let { "about $it" } ?: "under a bar"
+            "quick swap, $length together"
+        }
+        else -> ""
+    }
+}
+
+fun overlapUserCopy(
+    overlapMs: Long,
+    overlapBars: Int,
+    cleanHandover: Boolean,
+    audibleSec: Double? = null,
+    audibleBars: Double? = null,
+): String = when {
     cleanHandover && overlapMs in 0..CLEAN_HANDOVER_MAX_OVERLAP_MS -> "Clean Handover"
-    overlapBars > 0 -> "$overlapBars bars"
-    overlapMs >= 0 -> overlapSecondsLabel(overlapMs)
+    audibleSec != null || audibleBars != null -> audibleOverlapCopy(audibleSec, audibleBars)
     else -> ""
 }
 
@@ -116,7 +149,10 @@ fun automixStatusLine(status: AutomixStatus?): String {
     val reason = splitUserFacingCopy(status.reason).first
     // Waiting / no-mix states have no move rung yet but still carry a plain reason.
     if (rung.isBlank()) return reason
-    val overlap = overlapUserCopy(status.actualDeckOverlapMs, status.overlapBars, status.cleanHandover)
+    val overlap = overlapUserCopy(
+        status.actualDeckOverlapMs, status.overlapBars, status.cleanHandover,
+        audibleSec = status.audibleOverlapSec, audibleBars = status.audibleOverlapBars,
+    )
     return when {
         overlap.isBlank() && reason.isBlank() -> rung
         overlap.isBlank() -> "$rung — $reason"
@@ -144,7 +180,10 @@ fun describeCommitted(facts: CommittedExecutionFacts): CommittedExecutionDescrip
     }
     val family = familyLabel(facts, stemMode)
     val strategy = tempoKeyStrategy(facts)
-    val overlap = overlapUserCopy(facts.overlapMs, facts.overlapBars, clean)
+    val overlap = overlapUserCopy(
+        facts.overlapMs, facts.overlapBars, clean,
+        audibleSec = facts.audibleOverlapSec, audibleBars = facts.audibleOverlapBars,
+    )
     val headline = committedHeadline(facts, move)
     val technical = facts.rawDiagnostics
     return CommittedExecutionDescriptor(
@@ -323,7 +362,11 @@ private fun ratioDropLabel(facts: CommittedExecutionFacts): String {
 
 private fun committedHeadline(facts: CommittedExecutionFacts, move: String): String {
     val clock = formatMixClock(facts.secondsLeft ?: 0)
-    val barsTail = (facts.barsRemaining ?: facts.overlapBars).takeIf { it > 0 }?.let { "$it bars" }
+    // Length in the headline is the audible length only; the planned window stays out.
+    val barsTail = facts.audibleOverlapBars?.takeIf { it >= 1.0 }?.let {
+        val bars = it.roundToInt().coerceAtLeast(1)
+        if (bars == 1) "1 bar" else "$bars bars"
+    }
     val shortMove = move.substringBefore(" · ")
     val moveTail = shortMove.takeIf { it.isNotBlank() && it != "Native Blend" }
     val bpm = when {
@@ -351,7 +394,8 @@ private fun familyLabel(facts: CommittedExecutionFacts, stemMode: ActualStemMode
         "FESTIVAL_PEAK_DROP" -> "Festival Peak"
         "TEMPO_BRIDGE" -> "Tempo Bridge"
         "CLEAN_PHRASE_HANDOVER" -> "Clean Phrase Handover"
-        else -> family
+        // Unknown families say nothing rather than showing a raw enum name to the listener.
+        else -> ""
     }
     if (stemMode == ActualStemMode.NONE && (label.contains("Stem") || label.contains("Vocal Stem"))) return ""
     return label

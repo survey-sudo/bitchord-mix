@@ -50,6 +50,13 @@ class LyricStripFadeTest {
     }
 
     @Test
+    fun aTrackChangeSnapsInsteadOfSlidingTheOldLineOverTheNewOne() {
+        assertTrue(lyricStripSnapTransition("track-a", "track-b", reduceAnimation = false))
+        assertTrue(lyricStripSnapTransition("track-a", "track-a", reduceAnimation = true))
+        assertTrue(!lyricStripSnapTransition("track-a", "track-a", reduceAnimation = false))
+    }
+
+    @Test
     fun theFadeIsTheOneItWas() {
         val clock = mutableLongStateOf(0L)
         val alpha = stripLineAlpha(clock, 10_000L, 14_000L)

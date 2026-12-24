@@ -37,6 +37,14 @@ data class AutomixStatus(
     val overlapBars: Int = 0,
     /** Deck overlap of the armed session, in ms. Negative means it was not measured. */
     val actualDeckOverlapMs: Long = -1L,
+    /**
+     * Seconds both songs are audible together, from the plan's simulated lane evidence
+     * (`TransitionPlanV1.scoreParts`). Null when that evidence is absent — the UI then
+     * makes no length claim instead of falling back to the planned overlap window.
+     */
+    val audibleOverlapSec: Double? = null,
+    /** [audibleOverlapSec] in bars. Null alongside it when unmeasured. */
+    val audibleOverlapBars: Double? = null,
     /** True only when the armed session itself is a clean handover. */
     val cleanHandover: Boolean = false,
     /** Raw renderer and clock diagnostics. The primary line does not show these. */
