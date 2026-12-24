@@ -872,7 +872,7 @@ internal object ClubEnginePlanner {
                     // early loop keeps its hook with a shorter muffled entry.
                     val hookBeatIdx = if (isHook && hook != null) out.beatsMs.indexOf(hook.exitBeatMs) else -1
                     val prerollBars = if (isHook && hook != null) {
-                        val landingBeatIdx = incoming.beatsMs.indexOf(pulseB.beatAtMs.roundToLong())
+                        val landingBeatIdx = incoming.beatsMs.indexOfFirst { it >= pulseB.beatAtMs }
                         val cueFloorIdx = incoming.beatsMs.indexOfFirst { it >= craftCueFloor }
                         val availB = if (landingBeatIdx >= 0 && cueFloorIdx >= 0)
                             (landingBeatIdx - tease * 4 - cueFloorIdx) / 4 else 0
