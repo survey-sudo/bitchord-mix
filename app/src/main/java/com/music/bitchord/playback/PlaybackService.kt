@@ -4611,121 +4611,88 @@ class PlaybackService : MediaLibraryService() {
      * row could not be found or the caller should fall back to that seek.
      */
     private suspend fun replayFromHistory(args: Bundle): Boolean {
-        if (ListenTogether.state.value.controlsLocked || ListenTogether.state.value.inParty) return false
-        val before = sessionFacade?.currentDelegate ?: return false
-        val requestedIndex = args.getInt(EXTRA_QUEUE_MOVE_INDEX, -1)
-        val entryId = args.getString(EXTRA_QUEUE_MOVE_ENTRY)
-        val mediaId = args.getString(EXTRA_QUEUE_MOVE_MEDIA)
-        val candidates = (0 until before.mediaItemCount).filter { index ->
-            val candidate = before.getMediaItemAt(index)
-            candidate.mediaId == mediaId && candidate.queueEntryId == entryId
-        }
-        val originalIndex = if (entryId != null) {
-            candidates.singleOrNull() ?: candidates.firstOrNull { it == requestedIndex }
-        } else candidates.firstOrNull { it == requestedIndex }
-        if (originalIndex == null || originalIndex >= before.currentMediaItemIndex) return false
-        val original = before.getMediaItemAt(originalIndex)
-        if (boundedContextWindow != null && original.queueTier == QueueTier.CONTEXT) return false
-        val contextGeneration = boundedEditState.contextGeneration
-        // A standby owns a snapshot of the old running order. Settle it before
-        // editing, then reacquire the player in case the handoff adopted it.
-        if (!settleQueueUndoEdit() || ListenTogether.state.value.controlsLocked ||
-            ListenTogether.state.value.inParty || boundedEditState.contextGeneration != contextGeneration
-        ) return false
-        val activePlayer = sessionFacade?.currentDelegate ?: return false
-        val from = (0 until activePlayer.mediaItemCount)
-            .filter { activePlayer.getMediaItemAt(it) === original }.singleOrNull() ?: return false
-        if (!activePlayer.replayFromHistory(from)) return false
-        activePlayer?.let(::saveQueueSnapshotImmediately)
-        return true
+        return QueueCoordinator.replayQueueHistoryEntry(
+            beforePlayer = { sessionFacade?.currentDelegate },
+            activePlayer = { sessionFacade?.currentDelegate },
+            requestedIndex = args.getInt(EXTRA_QUEUE_MOVE_INDEX, -1),
+            entryId = args.getString(EXTRA_QUEUE_MOVE_ENTRY),
+            mediaId = args.getString(EXTRA_QUEUE_MOVE_MEDIA),
+            settle = ::settleQueueUndoEdit,
+            lockedOrInParty = { ListenTogether.state.value.controlsLocked || ListenTogether.state.value.inParty },
+            contextGeneration = { boundedEditState.contextGeneration },
+            isBoundedContextRow = { item -> boundedContextWindow != null && item.queueTier == QueueTier.CONTEXT },
+            replayAt = { player, index ->
+                (player as? SessionPlayer)?.replayFromHistory(index) ?: false
+            },
+            onReplayed = { player -> saveQueueSnapshotImmediately(player) },
+        )
     }
 
     private suspend fun moveQueueEntryToUser(args: Bundle): Boolean {
-        if (ListenTogether.state.value.controlsLocked) return false
-        val before = mediaSession?.player ?: return false
         val requestedIndex = args.getInt(EXTRA_QUEUE_MOVE_INDEX, -1)
         val entryId = args.getString(EXTRA_QUEUE_MOVE_ENTRY)
         val mediaId = args.getString(EXTRA_QUEUE_MOVE_MEDIA)
-        val candidates = (0 until before.mediaItemCount).filter { index ->
-            val candidate = before.getMediaItemAt(index)
-            candidate.mediaId == mediaId && candidate.queueEntryId == entryId
-        }
-        val originalIndex = if (entryId != null) {
-            candidates.singleOrNull() ?: candidates.firstOrNull { it == requestedIndex }
-        } else candidates.firstOrNull { it == requestedIndex }
-        if (originalIndex == null || originalIndex == before.currentMediaItemIndex) return false
-        val original = before.getMediaItemAt(originalIndex)
-        val wasHistory = originalIndex < before.currentMediaItemIndex
-        val contextGeneration = boundedEditState.contextGeneration
-        val partyCode = ListenTogether.state.value.code
-        // A standby owns a snapshot of the old running order. Settle it before
-        // editing, then reacquire the player in case the handoff adopted it.
-        if (!settleQueueUndoEdit() || ListenTogether.state.value.controlsLocked ||
-            ListenTogether.state.value.code != partyCode || boundedEditState.contextGeneration != contextGeneration
-        ) return false
-        val activePlayer = mediaSession?.player ?: return false
-        val from = (0 until activePlayer.mediaItemCount)
-            .filter { activePlayer.getMediaItemAt(it) === original }.singleOrNull() ?: return false
-        if (from == activePlayer.currentMediaItemIndex ||
-            (from < activePlayer.currentMediaItemIndex) != wasHistory
-        ) return false
-        val item = activePlayer.getMediaItemAt(from)
-        val timeline = (0 until activePlayer.mediaItemCount).map { activePlayer.getMediaItemAt(it).toSong() }
-        val insertion = QueueCoordinator.findUserQueueInsertionIndex(
-            timeline = timeline,
-            currentIndex = activePlayer.currentMediaItemIndex,
+        val reason = QueueCoordinator.moveQueueEntryToUser(
+            beforePlayer = { mediaSession?.player },
+            activePlayer = { mediaSession?.player },
+            requestedIndex = requestedIndex,
+            entryId = entryId,
+            mediaId = mediaId,
             isNext = AppSettings.swipeToPlayNext.value,
+            settle = ::settleQueueUndoEdit,
+            controlsLocked = { ListenTogether.state.value.controlsLocked },
+            partyToken = { ListenTogether.state.value.code },
+            contextGeneration = { boundedEditState.contextGeneration },
+            boundedMoveRefusal = ::boundedContextMoveRefusal,
+            onMoved = { player, item, from, target ->
+                noteManualQueueReorder()
+                if (from == target) {
+                    val entryId = item.queueEntryId
+                    if (entryId != null) {
+                        mediaSession?.let { session ->
+                            val extras = Bundle(session.sessionExtras)
+                            val revision = extras.getLong(EXTRA_QUEUE_REFRESH_REVISION, 0L) + 1L
+                            extras.putLong(EXTRA_QUEUE_REFRESH_REVISION, revision)
+                            extras.putString(EXTRA_QUEUE_REFRESH_ENTRY_ID, entryId)
+                            extras.putString(EXTRA_QUEUE_REFRESH_MEDIA_ID, item.mediaId)
+                            extras.putString(EXTRA_QUEUE_REFRESH_TIER, QueueTier.USER_QUEUE.name)
+                            session.setSessionExtras(extras)
+                        }
+                    }
+                }
+                // Retiering the first context row can leave its index unchanged; that
+                // still counts as an explicit queue edit for a listening party.
+                partySync?.onLocalIntent()
+                saveQueueSnapshotImmediately(player)
+            },
         )
-        val target = if (from < insertion) insertion - 1 else insertion
-        if (item.queueTier == QueueTier.USER_QUEUE && from == target) return false
-        val window = boundedContextWindow
-        if (!wasHistory && item.queueTier == QueueTier.CONTEXT && window != null &&
-            !ListenTogether.state.value.inParty
-        ) {
-            if (boundedContextToken == null ||
-                boundedContextRegistry.snapshot()?.contextToken != boundedContextToken
-            ) return false
-            val canonicalIndex = item.canonicalIndex ?: return false
-            val cycleId = item.contextCycleId ?: return false
-            // The canonical index identifies this source occurrence, even when
-            // other source positions have the same media id. Filtering this
-            // cycle prevents refill/refresh from recreating the promoted row.
-            val excluded = window.snapshot().excludedEntries
-            val lastPlannedOccurrence = cycleId > window.cycleId &&
-                (0 until window.canonicalSize).none { index ->
-                    index != canonicalIndex && QueueWindowEntry(index, cycleId) !in excluded
-                }
-            // Materialization and commit admit only the immediately following
-            // cycle. Retain its last source occurrence rather than strand refill;
-            // the move still succeeds, so this one occurrence can appear twice.
-            if (!lastPlannedOccurrence &&
-                !window.exclude(QueueWindowEntry(canonicalIndex, cycleId))
-            ) return false
-        }
-        // This is the session's native player, not a controller round-trip through
-        // resolveMediaItems: retain canonical metadata, URI, and occurrence identity.
-        activePlayer.replaceMediaItem(from, QueueShuffle.withQueueMetadata(item, newTier = QueueTier.USER_QUEUE))
-        if (from != target) activePlayer.moveMediaItem(from, target)
-        noteManualQueueReorder()
-        if (from == target) {
-            val entryId = item.queueEntryId
-            if (entryId != null) {
-                mediaSession?.let { session ->
-                    val extras = Bundle(session.sessionExtras)
-                    val revision = extras.getLong(EXTRA_QUEUE_REFRESH_REVISION, 0L) + 1L
-                    extras.putLong(EXTRA_QUEUE_REFRESH_REVISION, revision)
-                    extras.putString(EXTRA_QUEUE_REFRESH_ENTRY_ID, entryId)
-                    extras.putString(EXTRA_QUEUE_REFRESH_MEDIA_ID, item.mediaId)
-                    extras.putString(EXTRA_QUEUE_REFRESH_TIER, QueueTier.USER_QUEUE.name)
-                    session.setSessionExtras(extras)
-                }
+        if (reason != null) Log.w("BitChord", "queue move to user refused: reason=$reason")
+        return reason == null
+    }
+
+    private fun boundedContextMoveRefusal(item: MediaItem, wasHistory: Boolean): String? {
+        val window = boundedContextWindow ?: return null
+        if (wasHistory || item.queueTier != QueueTier.CONTEXT || ListenTogether.state.value.inParty) return null
+        if (boundedContextToken == null ||
+            boundedContextRegistry.snapshot()?.contextToken != boundedContextToken
+        ) return "bounded_context_token_mismatch"
+        val canonicalIndex = item.canonicalIndex ?: return "missing_canonical_index"
+        val cycleId = item.contextCycleId ?: return "missing_context_cycle_id"
+        // The canonical index identifies this source occurrence, even when
+        // other source positions have the same media id. Filtering this
+        // cycle prevents refill/refresh from recreating the promoted row.
+        val excluded = window.snapshot().excludedEntries
+        val lastPlannedOccurrence = cycleId > window.cycleId &&
+            (0 until window.canonicalSize).none { index ->
+                index != canonicalIndex && QueueWindowEntry(index, cycleId) !in excluded
             }
+        // Materialization and commit admit only the immediately following
+        // cycle. Retain its last source occurrence rather than strand refill;
+        // the move still succeeds, so this one occurrence can appear twice.
+        if (!lastPlannedOccurrence && !window.exclude(QueueWindowEntry(canonicalIndex, cycleId))) {
+            return "bounded_window_refused"
         }
-        // Retiering the first context row can leave its index unchanged; that
-        // still counts as an explicit queue edit for a listening party.
-        partySync?.onLocalIntent()
-        activePlayer?.let(::saveQueueSnapshotImmediately)
-        return true
+        return null
     }
 
     private fun toggleShuffleFromSession() {
