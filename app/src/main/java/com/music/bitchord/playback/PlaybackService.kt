@@ -944,11 +944,12 @@ class PlaybackService : MediaLibraryService() {
                         commitMidSongEngine(next, dsp, sourceExo, savedVolume)
                     },
                     minRemainingMs = minMidSongRemainingMs(exo),
-                    // Only disabled around the engine's own focus request; Exo keeps handling calls,
-                    // focus loss and becoming-noisy throughout the long decode/prewarm window.
+                    // Only focus handling is disabled, and only around the engine's own focus
+                    // request; becoming-noisy stays handled by ExoPlayer for the whole switch
+                    // (the broadcast cannot be replayed after the fact, and disabling it let
+                    // music move to the loudspeaker on unplug).
                     setExoFocusHandling = { handle ->
                         exo.setAudioAttributes(AUDIO_ATTRIBUTES, handle)
-                        exo.setHandleAudioBecomingNoisy(handle)
                     },
                     configureDsp = { d ->
                         val enabled = AppSettings.equalizerEnabled.value

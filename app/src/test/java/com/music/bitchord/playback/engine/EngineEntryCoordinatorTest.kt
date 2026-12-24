@@ -815,6 +815,93 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    // ---- Finding 2: unplug/call inside the focus handoff window. Neither player may keep
+    // sounding, music must not move to the loudspeaker, and takeover must not restart alone. ----
+
+    @Test fun headphoneUnplugDuringRampPausesExoAndDoesNotRestartOnLoudspeaker() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            var fired = false
+            var noisyDuringRamp: Boolean? = null
+            rig.rampHook = {
+                fired = true
+                noisyDuringRamp = rig.fakeExoState.noisy
+                rig.lastSwitchEngine?.pause() // engine noisy receiver trips and pauses the engine
+                rig.fakeExoState.noisyLoss() // Exo hears the same broadcast if its handling is on
+                c.wake()
+            }
+            c.start("ea", 0)
+            rig.pumpFineUntil(20_000) { fired }
+            assertTrue("ramp phase was never reached", fired)
+            assertTrue("Exo becoming-noisy handling must stay ON during the handoff window", noisyDuringRamp == true)
+            var settle = 0
+            while (rig.midSongInFlight > 0 && settle < 400) { rig.pumpTicks(1); settle++ }
+            rig.pumpTicks(10)
+            assertNull(rig.activeEngine)
+            assertFalse("neither player may keep sounding after unplug", rig.fakeExoState.playing)
+            assertFalse(rig.fakeExoState.tornDown)
+            assertEquals(1f, rig.fakeExoState.volume, 0.001f)
+            assertTrue(rig.fakeExoState.handlesFocus && rig.fakeExoState.noisy)
+            assertAllPrewarmEnginesReleased(rig)
+            assertSingleAudibleOwner(rig)
+
+            // onAudioDevicesRemoved -> requestOutputReconfiguration -> wake: still no restart.
+            c.wake()
+            rig.pumpTicks(30)
+            assertNull("takeover must not restart by itself after unplug", rig.activeEngine)
+            assertFalse(rig.fakeExoState.playing)
+            assertFalse(rig.fakeExoState.tornDown)
+
+            // User replugs / presses play: Exo resumes audibly, then takeover may proceed.
+            rig.fakeExoState.playing = true
+            rig.fakeExoState.playWhenReady = true
+            c.wake()
+            rig.pumpUntil("takeover after replug and play", maxTicks = 1_200) { rig.activeEngine != null }
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun focusLossDuringRampSilencesExoAndResumesOnGain() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            var fired = false
+            rig.rampHook = {
+                fired = true
+                rig.fakeExoState.focusHeldByOther = true // a call gains focus; engine listener pauses it
+                rig.lastSwitchEngine?.pause()
+                c.wake()
+            }
+            c.start("ea", 0)
+            rig.pumpFineUntil(20_000) { fired }
+            assertTrue("ramp phase was never reached", fired)
+            var settle = 0
+            while (rig.midSongInFlight > 0 && settle < 400) { rig.pumpTicks(1); settle++ }
+            rig.pumpTicks(10)
+            assertNull(rig.activeEngine)
+            assertFalse("Exo must not keep sounding into the call after the missed focus loss", rig.fakeExoState.playing)
+            assertTrue("play intent must survive, as plain ExoPlayer transient loss leaves it",
+                rig.fakeExoState.playWhenReady)
+            assertFalse(rig.fakeExoState.tornDown)
+            assertTrue(rig.fakeExoState.handlesFocus && rig.fakeExoState.noisy)
+            assertAllPrewarmEnginesReleased(rig)
+            assertSingleAudibleOwner(rig)
+
+            // Transient loss ends: Exo resumes as plain playback would, then takeover may proceed.
+            rig.fakeExoState.focusGain()
+            c.wake()
+            rig.pumpUntil("takeover after focus regained", maxTicks = 1_200) { rig.activeEngine != null }
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
     @Test fun bluetoothRouteChangeDuringWarmupAndRampRestoresAttributesAndStopsSwitch() {
         assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
             rig.routeOk = false // PlaybackService route-change guard (cancelForTransition + wake)
@@ -1552,11 +1639,11 @@ class EngineEntryCoordinatorTest {
                             }
                         },
                         setExoFocusHandling = { handle ->
+                            // Production-equivalent: focus only; becoming-noisy stays handled.
                             p.setAudioAttributes(
                                 AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
                                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), handle,
                             )
-                            p.setHandleAudioBecomingNoisy(handle)
                         },
                         prewarmTimeoutMs = 10_000L,
                         primeTimeoutMs = 800L,
@@ -1724,6 +1811,25 @@ class EngineEntryCoordinatorTest {
             emit()
         }
 
+        /** Another app (call) currently holds audio focus. */
+        var focusHeldByOther = false
+
+        /** Headphones unplugged: Media3 pauses Exo itself iff its becoming-noisy handling is on. */
+        fun noisyLoss() {
+            if (noisy) {
+                playing = false
+                playWhenReady = false
+            }
+            emit()
+        }
+
+        /** Transient focus regain: Media3 resumes iff play intent survived the loss. */
+        fun focusGain() {
+            focusHeldByOther = false
+            if (playWhenReady) playing = true
+            emit()
+        }
+
         fun userSeekTo(targetMs: Long) {
             userSeekCalls++
             seekEpoch++
@@ -1802,7 +1908,12 @@ class EngineEntryCoordinatorTest {
                     "addListener" -> { listeners.add(a[0] as Player.Listener); null }
                     "removeListener" -> { listeners.remove(a[0]); null }
                     "setAudioAttributes" -> {
-                        if (a.size >= 2 && a[1] is Boolean) handlesFocus = a[1] as Boolean
+                        if (a.size >= 2 && a[1] is Boolean) {
+                            handlesFocus = a[1] as Boolean
+                            // Media3 re-requests focus when handling returns: while another app
+                            // holds it, playback waits silently with intent intact (resumes on gain).
+                            if (handlesFocus && focusHeldByOther && playWhenReady) playing = false
+                        }
                         null
                     }
                     "getAudioAttributes" -> AudioAttributes.Builder()

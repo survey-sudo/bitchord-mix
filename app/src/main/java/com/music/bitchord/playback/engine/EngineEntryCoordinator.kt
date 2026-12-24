@@ -25,8 +25,13 @@ import kotlin.math.sin
  * pre-warms a paused [EnginePlayer] at volume 0 while ExoPlayer keeps playing and keeps its own audio
  * focus handling, aligns its position silently, then crossfades over a short equal-power [rampSteps]
  * × [rampStepMs] window and swaps session ownership in one main-thread [commit]. ExoPlayer only gives
- * up its focus/noisy handling around the engine's own focus request and gets it back in every exit.
- * Every failure or cancellation before commit leaves ExoPlayer playing with its volume restored.
+ * up its focus handling around the engine's own focus request and gets it back in every exit; its
+ * becoming-noisy handling is never disabled (the broadcast cannot be replayed, so disabling it let
+ * music move to the loudspeaker on unplug). On a focus loss the engine hears first, abort cleanup
+ * releases the engine before Exo's handling returns, so ExoPlayer's own re-request sees the true
+ * focus holder: silent while another app holds focus, resuming on gain exactly as plain playback.
+ * Every failure or cancellation before commit leaves ExoPlayer playing with its volume restored,
+ * unless a focus/noisy loss has paused both players.
  */
 internal class EngineMidSongSwitch(
     private val checkStillValid: (ExoPlayer, MediaItem) -> Boolean,
@@ -116,6 +121,7 @@ internal class EngineMidSongSwitch(
             if (!primed) {
                 return when {
                     prewarmFailed -> "engine_gave_up"
+                    !next.playWhenReady -> "focus_lost"
                     !next.isPlaying || !valid(exo, item, startSeekEpoch) -> "no_longer_valid"
                     else -> "engine_did_not_start"
                 }
@@ -150,6 +156,7 @@ internal class EngineMidSongSwitch(
             if (!aligned) {
                 return when {
                     prewarmFailed -> "engine_gave_up"
+                    !next.playWhenReady -> "focus_lost"
                     !next.isPlaying || !valid(exo, item, startSeekEpoch) -> "no_longer_valid"
                     else -> "position_not_aligned"
                 }
@@ -160,20 +167,24 @@ internal class EngineMidSongSwitch(
 
             exoVolume = exo.volume
             rampStarted = true
+            // A focus/noisy stop of the engine (its play intent cleared by its own listener)
+            // during the ramp is a focus_lost abort, not a ramp fault: neither player may sound.
+            fun rampAbort(): String =
+                if (!prewarmFailed && !next.playWhenReady) "focus_lost" else "aborted_during_ramp"
             val steps = rampSteps.coerceAtLeast(1)
             for (i in 1..steps) {
-                if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || prewarmFailed) return "aborted_during_ramp"
+                if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || prewarmFailed) return rampAbort()
                 val angle = (PI / 2.0) * (i.toDouble() / steps)
                 next.volume = (exoVolume * sin(angle)).toFloat()
                 exo.volume = exoVolume * cos(angle).toFloat()
                 if (i < steps && waitForSignal(rampStepMs, next, exo) { !valid(exo, item, startSeekEpoch) }) {
-                    return "aborted_during_ramp"
+                    return rampAbort()
                 }
             }
             if (waitForSignal(rampStepMs, next, exo) { !valid(exo, item, startSeekEpoch) }) {
-                return "aborted_during_ramp"
+                return rampAbort()
             }
-            if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || prewarmFailed) return "aborted_during_ramp"
+            if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || prewarmFailed) return rampAbort()
             if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
             // A queue/repeat edit during the ramp waits must reach the engine before it owns the
             // session; after commit the session queue edits would hit the engine directly instead.
@@ -197,6 +208,11 @@ internal class EngineMidSongSwitch(
                 runCatching { next.playWhenReady = false }
                 runCatching { next.release() }
             }
+            // Restored only after any prewarm engine is released (its focus abandoned): if a
+            // call/noisy loss was missed while handling was off, ExoPlayer's own re-request now
+            // sees the true holder, stays silent while it holds focus and resumes on gain —
+            // exactly plain playback, with play intent intact. A manual pause here would
+            // destroy that resume-on-gain behaviour, so none is issued.
             if (exoFocusHandedOff) runCatching { setExoFocusHandling(true) }
         }
     }
@@ -461,7 +477,7 @@ internal class EngineEntryCoordinator(
                 publishStatus(null)
             } else if (exoProvider() === exo && exo.currentMediaItem?.mediaId == id) {
                 if (failure in NON_FAULT_ABORTS) {
-                    reportRefusal(id, failure, if (failure == "near_song_end") null else "Getting AutoMix ready")
+                    reportRefusal(id, failure, if (failure in NO_ENTRY_STATUS) null else "Getting AutoMix ready")
                 } else {
                     midSongFailures[id] = failures + 1
                     note(id, targetIndex, attempts, "refused $failure")
@@ -511,6 +527,7 @@ internal class EngineEntryCoordinator(
 
     private companion object {
         const val MAX_MID_SONG_FAILURES = 3
-        val NON_FAULT_ABORTS = setOf("no_longer_valid", "aborted_during_ramp", "near_song_end")
+        val NON_FAULT_ABORTS = setOf("no_longer_valid", "aborted_during_ramp", "near_song_end", "focus_lost", "focus_unavailable")
+        val NO_ENTRY_STATUS = setOf("near_song_end", "focus_lost", "focus_unavailable")
     }
 }
