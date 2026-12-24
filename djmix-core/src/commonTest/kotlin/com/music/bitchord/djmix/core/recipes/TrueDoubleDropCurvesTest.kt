@@ -120,11 +120,11 @@ class TrueDoubleDropCurvesTest {
         assertEquals(0f, at(inFader, curves.strike - .25 * curves.beat), 1e-4f)
         assertEquals(1f, at(outFader, curves.strike), 1e-4f)
         assertEquals(1f, at(inFader, curves.strike), 1e-4f)
-        // Outgoing ride-down: full level at bar -8, -3 dB by bar -4, held to the air.
+        // Outgoing ride-down: full level at bar -8, -5 dB by bar -4, held to the air.
         assertEquals(1f, at(outFader, curves.strike - 8 * bar), 1e-3f)
-        assertEquals(.708f, at(outFader, curves.strike - 4 * bar), 1e-3f)
-        assertEquals(.708f, at(outFader, curves.strike - 2 * bar), 1e-3f)
-        assertEquals(.708f, at(outFader, curves.strike - .6 * curves.beat), 1e-3f)
+        assertEquals(.562f, at(outFader, curves.strike - 4 * bar), 1e-3f)
+        assertEquals(.562f, at(outFader, curves.strike - 2 * bar), 1e-3f)
+        assertEquals(.562f, at(outFader, curves.strike - .6 * curves.beat), 1e-3f)
         // Bass only from B at the drop.
         val outLow = curves.rackLanes(DeckTarget.OUT).single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
         val inLow = curves.rackLanes(DeckTarget.IN).single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }

@@ -1232,12 +1232,14 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 val airShut = strike - .5 * beat
                 val airEnd = strike - .02 * beat
                 if (out) {
-                    // Ride the outgoing song (and with it the build) down 3 dB smoothly from
+                    // Ride the outgoing song (and with it the build) down 5 dB smoothly from
                     // bar -8 to bar -4 and hold, so the shared drop gets its full level back
-                    // on the beat instead of both songs running into the ceiling. The half-beat
+                    // on the beat instead of both songs running into the ceiling. (3 dB was
+                    // refilled by the limiter at the gate-slice peaks; 5 dB puts bar -1's
+                    // peaks below the ceiling so the step survives the master.) The half-beat
                     // air hides the restore; nothing before the mix start is touched.
-                    points += ramp(strike - 8 * barSec, strike - 4 * barSec, 1f, .708f)
-                    add(airOpen, .708f)
+                    points += ramp(strike - 8 * barSec, strike - 4 * barSec, 1f, .562f)
+                    add(airOpen, .562f)
                     add(airShut, 0f)
                     add(airEnd, 0f)
                     if (clashDD) {
