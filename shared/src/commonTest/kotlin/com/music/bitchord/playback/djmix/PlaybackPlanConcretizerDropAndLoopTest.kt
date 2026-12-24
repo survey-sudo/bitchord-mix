@@ -604,7 +604,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
     }
 
     private fun dropSectionTrack(id: String, bpm: Double, lateDrop: Boolean = id == "out",
-        durationMs: Long = 240_000L, lateOutDrop: Boolean = false): TrackAnalysisV3 {
+        durationMs: Long = 240_000L, lateOutDrop: Boolean = false, withCraft: Boolean = false): TrackAnalysisV3 {
         val barMs = (240_000.0 / bpm).roundToLong().coerceAtLeast(1000L)
         val beatMs = barMs / 4L
         val totalBars = (durationMs / barMs).toInt()
@@ -616,7 +616,9 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             startBar = startBar, endBar = endBar, type = type, energy = energy,
         )
         val barStarts = (0 until totalBars).map { it * barMs }
-        val craft = com.music.bitchord.djmix.core.contracts.CraftFeaturesV1(
+        // Only the true-double-drop case needs craft features; elsewhere the fixture stays
+        // exactly the structure-only track the other cases were written against.
+        val craft = if (!withCraft) null else com.music.bitchord.djmix.core.contracts.CraftFeaturesV1(
             barStartMs = barStarts, endMs = durationMs,
             phraseOffset = 0, phraseOffset8 = 0, phraseConfidence = 1f,
             subDb = List(totalBars) { bar ->
@@ -787,9 +789,11 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             val outLegacy = legacyTrack("out", outBpm)
             val inLegacy = legacyTrack("in", inBpm)
             for ((recipeId, expectedGeometry, level) in cases) {
-                // Only the true-double-drop case needs the outgoing drop past the exit floor.
-                val outV3 = dropSectionTrack("out", outBpm, lateOutDrop = recipeId == "F8")
-                val inV3 = dropSectionTrack("in", inBpm)
+                // Only the true-double-drop case needs the outgoing drop past the exit floor
+                // and verified craft drops on both sides.
+                val outV3 = dropSectionTrack("out", outBpm, lateOutDrop = recipeId == "F8",
+                    withCraft = recipeId == "F8")
+                val inV3 = dropSectionTrack("in", inBpm, withCraft = recipeId == "F8")
                 val entry = requireNotNull(BuiltInRecipeCatalog.byId(recipeId))
                 val request = PlannerRequest(
                     1L, outV3, inV3, djLevel = level, positionMs = 0L, preferNoStemVariant = true,
