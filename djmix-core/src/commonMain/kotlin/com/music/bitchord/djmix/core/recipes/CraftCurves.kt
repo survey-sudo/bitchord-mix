@@ -38,6 +38,8 @@ internal object CraftCurves {
     private const val CROSSING_STEPS = 64
     private const val VOCAL_DIP_DB = -9.0
     private const val VOCAL_DIP_HZ = 1_200.0
+    /** Tier 1 trading notch: -3 dB on the momentarily inactive deck's vocal band. */
+    private const val VOCAL_TRADE_DIP_DB = -3.0
     private const val THIN_BAND_GAIN = .4467f // -7 dB
     private const val FOREGROUND_AMOUNT = .6
     private const val EDGE_SEC = .001
@@ -113,6 +115,10 @@ internal object CraftCurves {
             return (1.0 - fg / FOREGROUND_AMOUNT).coerceIn(0.0, 1.0)
         }
 
+        /** 1 inside [deck]'s single-singer foreground span, 0 elsewhere. */
+        fun foreground(deck: DeckTarget, time: Double): Double =
+            (at(if (deck == DeckTarget.OUT) out else incoming, time) / FOREGROUND_AMOUNT).coerceIn(0.0, 1.0)
+
         private fun at(lane: Vc109AutomationLane?, time: Double): Double {
             if (lane == null || lane.timesSec.isEmpty()) return 0.0
             val ts = lane.timesSec
@@ -154,7 +160,7 @@ internal object CraftCurves {
             (strike - minOf(HOOK_CUT_SEC, strike)).coerceIn(0.0, release),
             minOf(strike + HOOK_LPF_OPEN_SEC, release),
         )
-        if (craft.mask.vocalClash) critical += fg.times
+        if (craft.mask.vocalClash || craft.mask.vocalTrading) critical += fg.times
         val sorted = critical.map { it.coerceIn(0.0, release) }.sorted()
         val out = ArrayList<Double>()
         for (i in sorted.indices) {
@@ -206,6 +212,10 @@ internal object CraftCurves {
             val weight = ease(((time - t.strike) / t.beat.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0)) * fg.both(time)
             if (weight > 0.0) value *= 10.0.pow(VOCAL_DIP_DB * weight / 20.0)
         }
+        if (trading(craft) && kind == Vc109LaneKind.LR4_HIGH_MID_GAIN) {
+            val weight = fg.foreground(DeckTarget.IN, time)
+            if (weight > 0.0) value *= 10.0.pow(VOCAL_TRADE_DIP_DB * weight / 20.0)
+        }
         return value.coerceIn(0.0, 4.0)
     }
 
@@ -252,6 +262,10 @@ internal object CraftCurves {
                 else 1.0 - ease(((time - t.strike) / t.beat.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))) * fg.both(time)
             if (weight > 0.0) value *= 10.0.pow(VOCAL_DIP_DB * weight / 20.0)
         }
+        if (trading(craft) && kind == Vc109LaneKind.LR4_HIGH_MID_GAIN) {
+            val weight = fg.foreground(DeckTarget.OUT, time)
+            if (weight > 0.0) value *= 10.0.pow(VOCAL_TRADE_DIP_DB * weight / 20.0)
+        }
         return value.coerceIn(0.0, 4.0)
     }
 
@@ -262,6 +276,10 @@ internal object CraftCurves {
         if (craft.mask.vocalClash && kind == Vc109LaneKind.LR4_HIGH_MID_GAIN && time >= t.strike) {
             val weight = ease(((time - t.strike) / t.beat.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0)) * fg.both(time)
             if (weight > 0.0) value *= 10.0.pow(VOCAL_DIP_DB * weight / 20.0)
+        }
+        if (trading(craft) && kind == Vc109LaneKind.LR4_HIGH_MID_GAIN) {
+            val weight = fg.foreground(DeckTarget.IN, time)
+            if (weight > 0.0) value *= 10.0.pow(VOCAL_TRADE_DIP_DB * weight / 20.0)
         }
         return value.coerceIn(0.0, 4.0)
     }
@@ -281,6 +299,10 @@ internal object CraftCurves {
                 else 1.0 - ease(((time - t.strike) / t.beat.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0))) * fg.both(time)
             if (weight > 0.0) value *= 10.0.pow(VOCAL_DIP_DB * weight / 20.0)
         }
+        if (trading(craft) && kind == Vc109LaneKind.LR4_HIGH_MID_GAIN) {
+            val weight = fg.foreground(DeckTarget.OUT, time)
+            if (weight > 0.0) value *= 10.0.pow(VOCAL_TRADE_DIP_DB * weight / 20.0)
+        }
         return value.coerceIn(0.0, 4.0)
     }
 
@@ -298,6 +320,10 @@ internal object CraftCurves {
                 val span = minOf(t.beat, (t.release - t.strike).coerceAtLeast(1e-9))
                 val weight = ease(((time - t.strike) / span).coerceIn(0.0, 1.0)) * fg.both(time)
                 if (weight > 0.0) value *= 10.0.pow(VOCAL_DIP_DB * weight / 20.0)
+            }
+            if (trading(craft)) {
+                val weight = fg.foreground(DeckTarget.IN, time)
+                if (weight > 0.0) value *= 10.0.pow(VOCAL_TRADE_DIP_DB * weight / 20.0)
             }
         }
         return value.coerceIn(0.0, 4.0)
@@ -320,8 +346,15 @@ internal object CraftCurves {
             }
             if (weight > 0.0) value *= 10.0.pow(VOCAL_DIP_DB * weight / 20.0)
         }
+        if (trading(craft) && kind == Vc109LaneKind.LR4_HIGH_MID_GAIN) {
+            val weight = fg.foreground(DeckTarget.OUT, time)
+            if (weight > 0.0) value *= 10.0.pow(VOCAL_TRADE_DIP_DB * weight / 20.0)
+        }
         return value.coerceIn(0.0, 4.0)
     }
+
+    /** Tier 1 applies only beside Tier 2's absence: a submerged mask keeps its full dip alone. */
+    private fun trading(craft: CraftBlend): Boolean = craft.mask.vocalTrading && !craft.mask.vocalClash
 
     fun bandCurves(
         deck: DeckTarget,

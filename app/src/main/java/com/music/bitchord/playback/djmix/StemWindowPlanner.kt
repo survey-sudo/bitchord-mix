@@ -79,7 +79,7 @@ internal interface StemWindowHost {
     /** Craft 7 fresh-inference budget (NOMINAL thermal, battery > 20%, >= 45 s lead); null admits. */
     fun freshStemDeferReason(plan: TransitionPlanV1?, positionSec: Double): String? = null
     fun capabilities(): Int
-    fun recentRecipeIdsSnapshot(): List<String>
+    fun recentRecipeIdsSnapshot(planningGeneration: Long): List<String>
     fun currentTransitionsSinceLastAbrupt(): Int
     fun tasteWeights(
         outTrackId: String,
@@ -329,7 +329,7 @@ internal class StemWindowPlanner(private val host: StemWindowHost) {
             lyricsIn = request.lyricsIn,
             upcomingTracks = request.upcomingTracks,
             caps = caps,
-            recentRecipeIds = host.recentRecipeIdsSnapshot(),
+            recentRecipeIds = host.recentRecipeIdsSnapshot(gen),
             transitionsSinceLastAbrupt = host.currentTransitionsSinceLastAbrupt(),
             minExitMs = request.minExitMs,
             preferNoStemVariant = request.preferNoStemVariant || !stemsAllowed,

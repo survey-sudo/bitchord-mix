@@ -100,7 +100,8 @@ class CommittedExecutionDescriptorTest {
 
     @Test
     fun overlapCopyFollowsTheArmedDeckOverlap() {
-        val overlapping = describeCommitted(dryFacts("S2", "Bass Swap").copy(overlapMs = 8_000L, overlapBars = 8))
+        val overlapping = describeCommitted(dryFacts("S2", "Bass Swap").copy(
+            overlapMs = 8_000L, overlapBars = 8, audibleOverlapSec = 8.0, audibleOverlapBars = 8.0))
         val line = automixStatusLine(
             AutomixStatus(
                 headline = overlapping.headline,
@@ -111,6 +112,8 @@ class CommittedExecutionDescriptorTest {
                 reason = "still blending",
                 overlapBars = 0,
                 actualDeckOverlapMs = 8_000L,
+                audibleOverlapSec = 8.0,
+                audibleOverlapBars = 8.0,
             ),
         )
         assertFalse(line.contains("no overlap"))
@@ -174,6 +177,8 @@ class CommittedExecutionDescriptorTest {
                 phase = CommittedPhase.READY,
                 overlapMs = 16_000L,
                 overlapBars = 8,
+                audibleOverlapSec = 16.0,
+                audibleOverlapBars = 8.0,
                 secondsLeft = 14,
             ),
         )

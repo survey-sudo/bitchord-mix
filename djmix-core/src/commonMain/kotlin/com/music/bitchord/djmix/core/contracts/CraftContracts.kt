@@ -90,6 +90,9 @@ data class TeaseMask(
     val grooveClash: Boolean = false,
     /** Both songs sing at once for longer than a trade: A leads before the landing, B after it. */
     val vocalClash: Boolean = false,
+    /** Tier 1 trading: both sing at least 2 s in the window but overlap at most 1.2 s, so the
+     * momentarily inactive deck takes only a -3 dB vocal-band notch while the other sings. */
+    val vocalTrading: Boolean = false,
 )
 
 /**

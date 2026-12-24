@@ -207,6 +207,47 @@ class PhraseBlendTest {
     }
 
     @Test
+    fun loopRollKeepsIncomingClosedWhenIncomingSingsThroughEveryRollWindow() {
+        // 100 vs 140 reaches only the slam (see above). B singing throughout its entry
+        // window must not remove the move: every safe roll is the B-closed execution.
+        val singing = track("b", 140.0).copy(
+            vocalPresence50fps = List((220_000 / 20).toInt()) { .9f })
+        val request = PlannerRequest(1, track("a", 100.0), singing, djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val rolls = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+            .filter { it.choreography?.technique == DjTechnique.LOOP_ROLL_DROP_SLAM }
+        assertTrue(rolls.isNotEmpty(), "loop roll must stay offered when B sings")
+        val safe = rolls.filter { it.recipeParams["beatRollSafe"] == 1.0 }
+        assertTrue(safe.isNotEmpty(), "outgoing-safe rolls: ${rolls.map { it.recipeParams }}")
+        assertTrue(safe.all { it.recipeParams["rollIncomingClosed"] == 1.0 },
+            "every safe roll keeps B closed until the slam: ${safe.map { it.recipeParams }}")
+    }
+
+    @Test
+    fun loopRollStaysOpenWhenIncomingIsSilentThroughTheRoll() {
+        val request = PlannerRequest(1, track("a", 100.0), track("b", 140.0), djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val rolls = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+            .filter { it.choreography?.technique == DjTechnique.LOOP_ROLL_DROP_SLAM }
+        assertTrue(rolls.isNotEmpty())
+        assertTrue(rolls.none { it.recipeParams["rollIncomingClosed"] == 1.0 },
+            "silent B: no placement needs the closed execution: ${rolls.map { it.recipeParams }}")
+    }
+
+    @Test
+    fun loopRollPrefersAVocalFreePlacementOverKeepingIncomingClosed() {
+        // B sings only around the first placement's incoming window (~5-20 s); the later
+        // placement's roll window is vocal-free on both sides and must win over the
+        // closed fallback, so B is never kept closed anywhere in the pool.
+        val partlySinging = track("b", 140.0).copy(
+            vocalPresence50fps = List((220_000 / 20).toInt()) { if (it * 20L in 5_000L..20_000L) .9f else 0f })
+        val request = PlannerRequest(1, track("a", 100.0), partlySinging, djLevel = DjLevel.FESTIVAL, positionMs = 20_000)
+        val rolls = ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+            .filter { it.choreography?.technique == DjTechnique.LOOP_ROLL_DROP_SLAM }
+        assertTrue(rolls.isNotEmpty())
+        assertTrue(rolls.none { it.recipeParams["rollIncomingClosed"] == 1.0 },
+            "a both-sides-clean placement exists, so B is never kept closed: ${rolls.map { it.recipeParams }}")
+    }
+
+    @Test
     fun halfTimePairsFoldIntoABlendInsteadOfACut() {
         // Key Beats (151.9) into Saucin' (72.6, i.e. 145.2 at double time): a 4.4% gap once folded.
         val request = PlannerRequest(1, track("fast", 151.9), track("half", 72.6), djLevel = DjLevel.CLUB, positionMs = 20_000)

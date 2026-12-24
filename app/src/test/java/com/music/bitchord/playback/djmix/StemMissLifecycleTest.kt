@@ -252,7 +252,7 @@ class StemMissLifecycleTest {
         override fun sungFor(trackId: String) = null
         override fun canUseStems() = false
         override fun capabilities() = ChoreoCaps.ALL
-        override fun recentRecipeIdsSnapshot() = emptyList<String>()
+        override fun recentRecipeIdsSnapshot(planningGeneration: Long) = emptyList<String>()
         override fun currentTransitionsSinceLastAbrupt() = 999
         override fun lookupStems(id: String, dry: LoopRegion, rate: Int,
             kinds: Collection<com.music.bitchord.playback.smart.StemKind>): StemSet? {

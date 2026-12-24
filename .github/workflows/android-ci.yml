@@ -157,6 +157,13 @@ jobs:
               native/loopmix/tape_idle_release_test.cpp \
               -o /tmp/tape_idle_release_test
           /tmp/tape_idle_release_test "$PWD"
+          echo "--- post-handover solo ring regression ---"
+          g++ -std=c++20 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -pthread -I native -I native/third_party \
+              native/loopmix/loop_mix_renderer.cpp \
+              native/loopmix/continuous_engine.cpp \
+              native/loopmix/handover_solo_regression_test.cpp \
+              -o /tmp/handover_solo_regression_test
+          /tmp/handover_solo_regression_test
 
       # Batch 8B: 24-band ERB vocal unmasker unit checks + callback budget
       # (master plan: ERB callback delta <= 0.6 ms; host gate uses budget / 2.5).
@@ -246,6 +253,16 @@ jobs:
                native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
                native/loopmix/solo_ring_move_test.cpp -o /tmp/solo_ring_move_test_asan
            /tmp/solo_ring_move_test_asan
+           echo "--- continuous engine: post-handover solo prime top-up (ASan/UBSan) ---"
+           g++ $CXXFLAGS -pthread -I native -I native/third_party \
+               native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
+               native/loopmix/handover_solo_regression_test.cpp -o /tmp/handover_solo_regression_test_asan
+           /tmp/handover_solo_regression_test_asan
+           echo "--- idle tape page release (ASan/UBSan) ---"
+           g++ $CXXFLAGS -pthread -I native -I native/third_party \
+               native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \
+               native/loopmix/tape_idle_release_test.cpp -o /tmp/tape_idle_release_test_asan
+           /tmp/tape_idle_release_test_asan "$PWD"
            echo "--- loopmix 48 kHz probe-vs-playback parity (ASan/UBSan) ---"
            g++ $CXXFLAGS -pthread -I native -I native/third_party \
                native/loopmix/loop_mix_renderer.cpp native/loopmix/continuous_engine.cpp \

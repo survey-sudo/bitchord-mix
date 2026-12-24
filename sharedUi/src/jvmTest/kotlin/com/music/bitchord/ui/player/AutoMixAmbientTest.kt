@@ -1,6 +1,7 @@
 package com.music.bitchord.ui.player
 
 import com.music.bitchord.data.model.QueueEntryIdentity
+import com.music.bitchord.playback.AutoMixArtworkTuning
 import com.music.bitchord.playback.AutoMixVisualPhase
 import com.music.bitchord.playback.AutoMixVisualState
 import com.music.bitchord.playback.AutoMixVisualTrack
@@ -8,6 +9,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 class AutoMixAmbientTest {
     private val outgoing = QueueEntryIdentity("a", null, 0)
@@ -18,6 +20,34 @@ class AutoMixAmbientTest {
         phase = AutoMixVisualPhase.MIXING,
     )
     private val off = AutoMixArtworkGate(enabled = false)
+
+    @Test
+    fun theBackdropSnapsAtTheSwapOnlyWhenThereWasNoLeadTimeToFadeWith() {
+        // No window (manual skip / seek into the mix): snap with cover and title.
+        assertEquals(1f, ambientHandoverEase(swapped = true, currentIsIncoming = true, hasWindow = false))
+        // With a window the fade was started early and finishes at the swap by
+        // following its own progress — no one-frame jump to 100%.
+        assertNull(ambientHandoverEase(swapped = true, currentIsIncoming = true, hasWindow = true))
+        assertNull(ambientHandoverEase(swapped = false, currentIsIncoming = true, hasWindow = false))
+        assertNull(ambientHandoverEase(swapped = true, currentIsIncoming = false, hasWindow = false))
+    }
+
+    /**
+     * The precondition the backdrop fade relies on, against the pre-existing
+     * [com.music.bitchord.playback.AutoMixArtworkTuning.windowAfter]: a mix
+     * armed in good time gets a window that ends at the takeover, so following
+     * its progress finishes the backdrop fade at the swap. A late arm (seek
+     * into the mix) gets no window — the snap case.
+     */
+    @Test
+    fun theArtworkWindowEndsAtTheTakeoverWhenThereWasLeadTime() {
+        val takeover = 100.0
+        val earlySwap = takeover - AutoMixArtworkTuning.START_LAG_AFTER_SWAP - AutoMixArtworkTuning.WINDOW_SECONDS
+        val window = AutoMixArtworkTuning.windowAfter(earlySwap, takeover, preparedForSeconds = 10.0)
+        assertEquals(takeover, window!!.endSeconds, 0.0)
+        assertTrue(window.startSeconds < takeover)
+        assertNull(AutoMixArtworkTuning.windowAfter(takeover - 0.5, takeover, preparedForSeconds = 10.0))
+    }
 
     @Test
     fun onlyTheFullArtworkGateControlsAmbientHandoff() {

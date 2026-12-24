@@ -2901,6 +2901,17 @@ private fun Modifier.lyricStripScroll(
         }
 }
 
+/** What the strip is showing: the track matters, not just the line within it. */
+private data class LyricStripTarget(val trackKey: Any, val index: Int, val line: LyricLine?, val text: String)
+
+/**
+ * Whether the strip snaps instead of sliding: reduced motion, or a different
+ * track. Across tracks the exiting line must leave at once — sliding it out
+ * draws the old song's words on top of the new song's first line.
+ */
+internal fun lyricStripSnapTransition(previousTrack: Any?, nextTrack: Any?, reduceAnimation: Boolean): Boolean =
+    reduceAnimation || previousTrack != nextTrack
+
 /**
  * The single lyric line above the scrubber.
  *
@@ -3028,10 +3039,13 @@ private fun CurrentLyricLine(
             Spacer(Modifier.width(6.dp))
         }
         AnimatedContent(
-            targetState = Triple(index, current, text),
+            targetState = LyricStripTarget(trackKey, index, current, text),
             transitionSpec = {
                 val duration = if (reduceAnimation) 0 else 340
-                if (reduceAnimation) {
+                // A track change is not a line change: retaining the exiting
+                // line for the slide/fade draws the old song's words over the
+                // new song's first line. Snap across tracks, slide within one.
+                if (lyricStripSnapTransition(initialState.trackKey, targetState.trackKey, reduceAnimation)) {
                     (fadeIn(snap()) togetherWith fadeOut(snap())).using(
                         SizeTransform(clip = false, sizeAnimationSpec = { _, _ -> snap() })
                     )
@@ -3050,7 +3064,10 @@ private fun CurrentLyricLine(
             },
             label = "currentLyricTransition",
             modifier = Modifier.weight(1f, fill = false),
-        ) { (itemIndex, lineItem, lineText) ->
+        ) { target ->
+            val itemIndex = target.index
+            val lineItem = target.line
+            val lineText = target.text
             val itemInstrumental = lineItem == null || lineItem.isGap
             val swept = lineItem?.takeIf { !itemInstrumental && it.isWordSynced }
             // Each line carries its own fade, read against its own end: the line
