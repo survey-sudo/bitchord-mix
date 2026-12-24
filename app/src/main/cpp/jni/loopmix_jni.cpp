@@ -705,7 +705,8 @@ Java_com_music_bitchord_playback_loopmix_LoopMixRenderer_nativeSetLoopSchedule(
     if (!arr) return;
     const jsize n = env->GetArrayLength(arr);
     if (n <= 0) return;
-    std::vector<jlong> buf(size_t(n));
+    std::vector<jlong> buf;
+    buf.resize(static_cast<size_t>(n));
     env->GetLongArrayRegion(arr, 0, n, buf.data());
     for (jlong v : buf) out.push_back(int64_t(v));
   };
