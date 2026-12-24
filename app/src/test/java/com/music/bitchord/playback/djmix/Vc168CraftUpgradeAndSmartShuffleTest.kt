@@ -1,6 +1,7 @@
 package com.music.bitchord.playback.djmix
 
 import android.app.Application
+import com.music.bitchord.djmix.core.analysis.CraftFeatureExtractor
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.CraftFeaturesV1
 import com.music.bitchord.djmix.core.contracts.HookLoop
@@ -332,5 +333,47 @@ class Vc168CraftUpgradeAndSmartShuffleTest {
             this[1] = first
         }
         assertFalse(visibleQueueMatchesWindow(swapped, restartedUpcoming))
+    }
+
+    @Test
+    fun staleCraftStampRefreshesLoopsOnlyAndKeepsStoredPayoffs() {
+        // Stored perception frames (1000 hops of 1024) + a craft block measured with
+        // live section hints the stored structure does not carry: recomputation
+        // alone cannot reproduce its payoffs, so refresh must keep them exactly
+        // and replace only the loops.
+        val frames = CraftFeatureExtractor.BandFrames(
+            size = 1024,
+            ms = FloatArray(1000 * 17) { (it % 17 + 1) * 0.001f },
+            ssq = FloatArray(1000) { 0.5f },
+            flux = FloatArray(1000) { 0.01f },
+            grooveEnv = FloatArray(8000) { 0.02f },
+        )
+        val storedCraft = populatedCraft()
+        val row = fullV3Row(
+            "craft-refresh", "hash-craft-refresh",
+            currentModels + ("craft" to "vc168-craft1"),
+            craft = storedCraft, durationMs = 46_439L,
+        ).copy(
+            craftBandFrames = frames.toV3(),
+            perBeatChroma = List(93) { List(12) { 0f } },
+        )
+        val expectedLoops = CraftFeatureExtractor.extractStored(
+            row.durationMs, 22_050, row.beatsMs, row.downbeatsMs, 4,
+            row.perBeatChroma, FloatArray(0), emptyList(), frames,
+        )?.loops
+        assertTrue(expectedLoops != null)
+
+        val refreshed = CraftMeasure.refresh(row)
+        assertTrue(refreshed != null)
+        assertEquals(storedCraft.payoffs, refreshed!!.craft?.payoffs)
+        assertEquals(expectedLoops, refreshed.craft?.loops)
+        assertEquals(CraftMeasure.VERSION, refreshed.modelVersions["craft"])
+
+        assertTrue(store.putAnalysis(row, createdAtMs = 1_700_000_000_000L))
+        val fresh = store.getAnalysis("craft-refresh", "hash-craft-refresh", currentModels)
+            as AnalysisLookupResult.Fresh
+        assertEquals(storedCraft.payoffs, fresh.analysis.craft?.payoffs)
+        assertEquals(expectedLoops, fresh.analysis.craft?.loops)
+        assertEquals(CraftMeasure.VERSION, fresh.analysis.modelVersions["craft"])
     }
 }

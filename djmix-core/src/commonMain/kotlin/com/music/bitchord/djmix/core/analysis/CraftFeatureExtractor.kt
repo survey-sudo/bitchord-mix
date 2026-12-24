@@ -140,10 +140,13 @@ object CraftFeatureExtractor {
         frames: BandFrames,
     ): CraftFeaturesV1? {
         if (beatsPerBar != 4 || rate < 8_000 || durationMs < 8_000L) return null
-        val grooveEnv = frames.grooveEnv ?: return null
         if (beatsMs.isEmpty() || perBeatChroma.size != beatsMs.size) return null
         if (frames.size != frameSizeForRate(rate)) return null
-        val pcmSize = grooveEnv.size * grooveBlockSize(rate)
+        // With a stored groove envelope its block count sizes the synthesis;
+        // without one the frame count does (groove is then skipped; loops,
+        // the refresh graft target, do not depend on it).
+        val pcmSize = frames.grooveEnv?.let { it.size * grooveBlockSize(rate) }
+            ?: (frames.count * frames.size)
         if (!frames.matches(pcmSize, rate)) return null
         return extractCore(pcmSize, durationMs, rate, beatsMs, downbeatsMs, beatsPerBar,
             perBeatChroma, vocal50, marks, frames, null)

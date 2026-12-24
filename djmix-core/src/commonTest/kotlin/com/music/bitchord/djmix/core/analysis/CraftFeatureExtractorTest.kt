@@ -116,18 +116,29 @@ class CraftFeatureExtractorTest {
             )
         )
         assertEquals(fresh, stored)
-        // Missing stored inputs refuse (caller falls back to full re-analysis).
-        assertNull(
-            CraftFeatureExtractor.extractStored(
-                pcm.size * 1000L / rate, rate, beatsMs, downs, 4, chroma, FloatArray(0), emptyList(),
-                CraftFeatureExtractor.BandFrames(computed.size, computed.ms, computed.ssq, computed.flux),
-            )
-        )
+        // Missing stored chroma refuses (caller falls back to full re-analysis).
         assertNull(
             CraftFeatureExtractor.extractStored(
                 pcm.size * 1000L / rate, rate, beatsMs, downs, 4, emptyList(), FloatArray(0), emptyList(), frames,
             )
         )
+    }
+
+    @Test
+    fun storedRefreshWithoutGrooveEnvStillFindsLoops() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = if (bar >= 16) .6 else .1, hats = .2) }
+        val pcm = render(song)
+        val beatsMs = (0 until pcm.size / (rate / 2)).map { it * 500L }
+        val downs = (0 until pcm.size / barSamples).map { it * 2000L }
+        val computed = CraftFeatureExtractor.computeBandFrames(pcm, rate)
+        val chroma = PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs).map { it.toList() }
+        val fresh = assertNotNull(extract(pcm))
+        val stored = assertNotNull(
+            CraftFeatureExtractor.extractStored(
+                pcm.size * 1000L / rate, rate, beatsMs, downs, 4, chroma, FloatArray(0), emptyList(), computed,
+            )
+        )
+        assertEquals(fresh.loops, stored.loops)
     }
 
     @Test

@@ -46,13 +46,18 @@ object CraftMeasure {
     }.getOrNull()
 
     /**
-     * Rebuilds [TrackAnalysisV3.craft] from the row's stored perception output
-     * (band frames, beats, chroma, vocal curve, structure) — no decode, no FFT.
-     * Null when any input is missing or malformed, so callers fall back to a
-     * full re-analysis. The decode rate is recovered from the stored frame
-     * count and duration (error < 1 frame-hop, snapped to a standard rate).
+     * Refreshes only the loop set of a stored row's craft block, using the new
+     * detector over the stored perception output (band frames, beats, chroma,
+     * vocal curve) — no decode, no FFT. Everything else in the stored craft
+     * (payoffs included) is kept byte-identical: payoffs were measured with
+     * live section hints that the stored structure does not reproduce, while
+     * loops are marks-independent and match a fresh analysis exactly. The
+     * decode rate is recovered from the stored frame count and duration
+     * (error < 1 frame-hop, snapped to a standard rate). Null when any input
+     * is missing or malformed, so callers fall back to a full re-analysis.
      */
     fun refresh(row: TrackAnalysisV3): TrackAnalysisV3? = runCatching {
+        val stored = row.craft ?: return@runCatching null
         val frames = row.craftBandFrames?.toBandFrames() ?: return@runCatching null
         if (row.durationMs <= 0L || frames.count <= 0) return@runCatching null
         val estimatedRate = frames.count.toDouble() * frames.size * 1000.0 / row.durationMs
@@ -74,11 +79,14 @@ object CraftMeasure {
             } ?: return@mapNotNull null
             Mark(span.startMs, hint, span.confidence * .5f)
         }
-        val craft = CraftFeatureExtractor.extractStored(
+        val recomputed = CraftFeatureExtractor.extractStored(
             row.durationMs, rate, row.beatsMs, row.downbeatsMs, row.beatsPerBar,
             row.perBeatChroma, row.vocalPresence50fps.toFloatArray(), marks, frames,
         ) ?: return@runCatching null
-        row.copy(craft = craft, modelVersions = row.modelVersions + ("craft" to VERSION))
+        row.copy(
+            craft = stored.copy(loops = recomputed.loops),
+            modelVersions = row.modelVersions + ("craft" to VERSION),
+        )
     }.getOrNull()
 
     private val STANDARD_RATES = intArrayOf(8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 88_200, 96_000, 192_000)
