@@ -988,6 +988,7 @@ object RecipeInterpreter {
                 echoSend = if (landingTail) 1f else if (echo) .7f else 0f,
                 echoReturn = if (landingTail || echo) echoReturn * wetGain else 0f,
                 echoBeats = when {
+                    plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0 -> .5f
                     technique == DjTechnique.STAGGERED_STEM_SHUFFLE -> .875f
                     technique == DjTechnique.ACAPELLA_RIDE -> .75f
                     landingTail && move.family != DjArchetypeFamily.TEMPO_BRIDGE -> move.echoBeats.coerceIn(.75f, 1f)
@@ -1021,7 +1022,8 @@ object RecipeInterpreter {
                     else if (curves?.arrivalContinuity == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
                 filterStartHz = when (technique) {
                     DjTechnique.HOOK_INTERPOLATION_TEASE -> 450f
-                    DjTechnique.DOUBLE_DROP -> 900f
+                    DjTechnique.DOUBLE_DROP ->
+                        if (plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0) 350f else 900f
                     else -> 700f
                 },
                 filterEndHz = 18000f, filterStartFrame = frame(inHoldSec),

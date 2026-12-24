@@ -89,6 +89,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     val dropSwap = technique == DjTechnique.DROP_SWAP
     val dropArrival = tensionDrop || dropSwap
     private val doubleDrop = technique == DjTechnique.DOUBLE_DROP
+    /** Planner-stamped true double drop: verified stored drops on both decks (see ForbiddenFxGuard). */
+    private val trueDD = doubleDrop && plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
     /** Planner found B singing through a loop roll: keep B closed until the slam (ClubEnginePlanner). */
     val rollIncomingClosed = technique == DjTechnique.LOOP_ROLL_DROP_SLAM &&
         plan.recipeParams["rollIncomingClosed"] == 1.0
@@ -244,6 +246,22 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     /** Modulation carries through the strike and retires over the landing; gates release before the drop. */
     fun creativeFxLanes(): List<EnvelopeLane> {
         if (craft != null) return emptyList()
+        if (trueDD) {
+            // The scheduled two-bar chop (owner-approved, stamped plans only): 8ths in bar -3
+            // deepening .45->.78, 16ths in bar -2 deepening .78->.95 (native sweep 2->4 at the
+            // lane midpoint), then open air. Independent of the energy dial, unlike the swell.
+            val barSec = 4 * beat
+            val w0 = strike - 3 * barSec
+            val mid = strike - 2 * barSec
+            val w1 = strike - barSec
+            if (w0 <= approach || w1 <= w0) return emptyList()
+            val eps = minOf(.001, barSec / 100)
+            val points = (listOf(0.0 to 0f, (w0 - eps) to 0f) + ramp(w0, mid, .45f, .78f) +
+                ramp(mid, w1, .78f, .95f) + listOf((w1 + eps) to 0f))
+                .toMap().toList().sortedBy { it.first }
+            return listOf(EnvelopeLane(DeckTarget.OUT, EnvelopeKind.GATE_DEPTH,
+                points.map { it.first }, points.map { it.second }))
+        }
         val end = strike - minOf(.040, beat / 8)
         val retireEnd = minOf(release, strike + 4 * beat)
         if (end <= approach || energy <= 0f) return emptyList()
@@ -378,6 +396,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     *exchange(start, end, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
                     release to if (out) 0f else 1f)
             }
+            if (trueDD) {
+                // Bass only from the incoming song, from the shared drop itself.
+                val from = if (out) 1f else 0f
+                return band(low, 0.0 to from, strike to from,
+                    *exchange(strike, minOf(release, strike + beat / 2), from, 1f - from).toTypedArray(),
+                    release to 1f - from)
+            }
             if (audibleStart >= strike) {
                 if (!out) return band(low, 0.0 to 1f)
                 return band(low, 0.0 to 1f, arrivalImpact to 1f,
@@ -482,6 +507,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             val start = audibleStart.coerceAtMost(strike)
             val runway = (strike - start).coerceAtLeast(0.0)
             anchors = when {
+                trueDD -> listOf(0.0 to 350f, start to 350f,
+                    (strike - 16 * beat) to 1100f, (strike - 4 * beat) to 4500f,
+                    (strike - 2 * beat) to 7000f, strike to 20000f, handover to 20000f)
                 runway >= 4 * beat -> {
                     val teaseStart = maxOf(start, strike - 16 * beat)
                     val teaseMid = teaseStart + (strike - teaseStart) * .5
@@ -545,7 +573,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         } else if (out && doubleDrop) {
             kind = EnvelopeKind.HIGH_PASS_HZ
             val hpfStart = maxOf(approach, strike - beat * .5)
-            anchors = if (hpfStart < strike - .02) {
+            anchors = if (trueDD) listOf(0.0 to 20f, (strike - beat * .5) to 20f, strike to 190f,
+                (strike + 16 * beat) to 350f, release to 700f)
+            else if (hpfStart < strike - .02) {
                 listOf(0.0 to 20f, hpfStart to 20f, strike to 320f, release to 700f)
             } else {
                 listOf(0.0 to 20f, strike to 20f, minOf(release, strike + beat * .5) to 320f, release to 700f)
@@ -729,7 +759,27 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         return buildList {
             add(low(deck))
             if (arrivalContinuity) {
-                if (doubleDrop) {
+                if (doubleDrop && trueDD) {
+                    // Mid lead trade: A leads bars 0-4, B leads bars 4-8, A thins to its exit.
+                    val barSec = 4 * beat
+                    val at4 = strike + 4 * barSec
+                    val at8 = strike + 8 * barSec
+                    if (out) {
+                        fun lead(kind: Vc109LaneKind, settle: Float, end: Float) =
+                            band(kind, 0.0 to 1f, strike to 1f, at4 to 1f,
+                                *ramp(at4, at8, 1f, settle).toTypedArray(), release to end)
+                        add(lead(Vc109LaneKind.LR4_LOW_MID_GAIN, .55f, .30f))
+                        add(lead(Vc109LaneKind.LR4_HIGH_MID_GAIN, .55f, .30f))
+                        add(lead(Vc109LaneKind.LR4_AIR_GAIN, .70f, .45f))
+                    } else {
+                        fun tucked(kind: Vc109LaneKind, held: Float, settle: Float) =
+                            band(kind, 0.0 to 1f, strike to held, at4 to held,
+                                *ramp(at4, at8, held, settle).toTypedArray(), release to settle)
+                        add(tucked(Vc109LaneKind.LR4_LOW_MID_GAIN, .45f, 1f))
+                        add(tucked(Vc109LaneKind.LR4_HIGH_MID_GAIN, .45f, 1f))
+                        add(tucked(Vc109LaneKind.LR4_AIR_GAIN, .65f, 1f))
+                    }
+                } else if (doubleDrop) {
                     val preStart = audibleStart.coerceAtMost(strike)
                     val runway = (strike - preStart).coerceAtLeast(0.0)
                     val teaseStart = maxOf(preStart, strike - 16 * beat)
@@ -980,6 +1030,22 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 .toMap().toList().sortedBy { it.first }
             return EnvelopeLane(DeckTarget.OUT, kind, points.map { it.first }, points.map { it.second })
         }
+        if (trueDD) {
+            // Echo tail into the air gap: A (ungated in its last bar) throws half-beat repeats
+            // that are cut with the air; the rack delay/feedback shape the taps. No hall here.
+            if (kind != EnvelopeKind.ECHO_SEND) {
+                return EnvelopeLane(DeckTarget.OUT, kind, listOf(0.0, release.coerceAtLeast(.001)), listOf(0f, 0f))
+            }
+            val start = strike - 1.5 * beat
+            if (strike - .55 * beat <= start) {
+                return EnvelopeLane(DeckTarget.OUT, kind, listOf(0.0, release.coerceAtLeast(.001)), listOf(0f, 0f))
+            }
+            val points = (listOf(0.0 to 0f, start to 0f) +
+                ramp(start, strike - .6 * beat, 0f, 1f) +
+                ramp(strike - .6 * beat, strike - .55 * beat, 1f, 0f) +
+                listOf(release to 0f)).toMap().toList().sortedBy { it.first }
+            return EnvelopeLane(DeckTarget.OUT, kind, points.map { it.first }, points.map { it.second })
+        }
         if (doubleDrop) {
             val start = maxOf(strike, release - 2 * beat)
             if (release - start < .08) return EnvelopeLane(DeckTarget.OUT, kind, listOf(0.0, release), listOf(0f, 0f))
@@ -1130,6 +1196,33 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     val u = index / 16.0
                     val gain = if (out) SWAP_LEVEL * cos(u * PI / 2) else SWAP_LEVEL + (1.0 - SWAP_LEVEL) * ease(u)
                     add(strike + (release - strike) * u, gain.toFloat())
+                }
+            }
+            trueDD -> {
+                // Reference shape: B enters muffled at -8 bars and opens gradually to the
+                // shared drop; half a beat of air (both decks silent) right before it; A
+                // carries full level through bar 4, then yields to gone by the release.
+                val barSec = 4 * beat
+                val start = audibleStart.coerceAtMost(strike)
+                val airOpen = strike - .6 * beat
+                val airShut = strike - .5 * beat
+                val airEnd = strike - .02 * beat
+                if (out) {
+                    add(airOpen, 1f)
+                    add(airShut, 0f)
+                    add(airEnd, 0f)
+                    add(strike, 1f)
+                    add(strike + 4 * barSec, 1f)
+                    points += ramp(strike + 4 * barSec, strike + 8 * barSec, 1f, .70f)
+                    points += ramp(strike + 8 * barSec, release, .70f, 0f)
+                } else {
+                    if (start > 0.0) add(start, 0f)
+                    points += ramp(start, strike - 4 * barSec, 0f, .398f)
+                    points += ramp(strike - 4 * barSec, strike - barSec, .398f, .562f)
+                    points += ramp(strike - barSec, airOpen, .562f, .708f)
+                    add(airShut, 0f)
+                    add(airEnd, 0f)
+                    add(strike, 1f)
                 }
             }
             doubleDrop -> {
