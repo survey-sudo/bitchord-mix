@@ -162,7 +162,7 @@ object ScriptExecutionGuard {
                 // there, so letting go mid-cycle (dip-cut loops resume 77ms before the cycle
                 // boundary) is masked by the cut. Mid-overlap releases must stay aligned.
                 val strikeSec = (plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0
-                val atLanding = until >= strikeSec - 1.0 / sr
+                val atLanding = until >= strikeSec - 0.005
                 if (!atLanding && (cycles < 1 || abs(releaseAt - d.loopStartFrame - cycles * loopFrames) > 2.0)) {
                     return "loop_release_not_cycle_aligned"
                 }
