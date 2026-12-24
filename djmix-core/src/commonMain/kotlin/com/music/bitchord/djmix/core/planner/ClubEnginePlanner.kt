@@ -2024,7 +2024,10 @@ internal object ClubEnginePlanner {
             } + context.outgoingArrivals else buildEnds
             val outBeatMs = 60_000.0 / out.bpm.takeIf { it > 1 }.orDefault(120.0)
             val preferredStarts = preferredArrivals.distinct().map {
-                snapToBeatGrid(out, (TrackSignalOps.musicalArrivalAt(out, it) - sourceBeforeStrike).roundToLong(), outBeatMs)
+                // A true double drop starts from the stored payoff time itself: resolving it
+                // through musicalArrivalAt can shift the strike a whole beat off A's drop.
+                val arrival = if (trueDD) it else TrackSignalOps.musicalArrivalAt(out, it)
+                snapToBeatGrid(out, (arrival - sourceBeforeStrike).roundToLong(), outBeatMs)
             }
             fun startsAt(anchors: List<Long>) = anchors.map {
                 val raw = (it - if (move.nativeDrop) sourceBeforeStrike else lead).roundToLong()
@@ -2049,7 +2052,6 @@ internal object ClubEnginePlanner {
             var chosenEnergetic = true
             var chosenRunwayEnd = outEnd
 
-            if (trueDD) println("DDDEBUG starts=$allStarts minimum=$minimum energetic=$energeticCues calm=$calmCues verifiedOut=${verifiedOutDrops.map { it.timeMs }} verifiedIn=${verifiedInDrops.map { it.timeMs }} beforeStrike=$beforeStrike strikeInAdvance=$strikeInAdvance")
             val exit = allStarts.firstOrNull { start ->
                 if (checksInBar >= perBarCap || checksInMode >= modeCap || budget.remaining() <= 0) {
                     return@firstOrNull false
@@ -2301,11 +2303,9 @@ internal object ClubEnginePlanner {
                 if (safe) eventPlan.copy(recipeParams = eventPlan.recipeParams + ("beatRollSafe" to 1.0) +
                     if (closeIncoming) mapOf("rollIncomingClosed" to 1.0) else emptyMap()) else eventPlan
             } else eventPlan
-            val placed0 = harmonicAndBass(request, safePlan, localMove, swap, planRelease)
+            val placed = harmonicAndBass(request, safePlan, localMove, swap, planRelease)
                 ?.let { arrangeMuffle(it, context) }
-                ?.let { stampAudibleExposure(it, request, baseInFloor, incomingBar) }
-            if (trueDD) println("DDDEBUG2 placedNull=${placed0 == null} landing=${ForbiddenFxGuard.planLandingMs(request, placed0 ?: safePlan)} verified=${placed0?.let { ForbiddenFxGuard.hasVerifiedDoubleDrop(incoming, ForbiddenFxGuard.planLandingMs(request, it), outgoingSide = false) }} cue=$cue exit=$exit bed=$bed")
-            val placed = placed0 ?: continue
+                ?.let { stampAudibleExposure(it, request, baseInFloor, incomingBar) } ?: continue
             // A long native hold may span a real outgoing breakdown or fade.
             // Try the next shorter phrase here, rather than spending every
             // placement attempt on eight bars that cannot carry their energy.
