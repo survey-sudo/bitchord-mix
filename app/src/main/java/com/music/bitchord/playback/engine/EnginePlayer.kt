@@ -525,6 +525,9 @@ internal class EnginePlayer(
      * holds the session's foreground state, so a refusal leaves playback where it was. */
     fun acquireFocus(): Boolean = focus.acquire()
 
+    /** True when a paused pre-warmed deck is ready at its target and no in-place seek is still running. */
+    internal val prewarmSettled: Boolean get() = state == Player.STATE_READY && active != null && !inPlaceSeeking
+
     /** The platform audio session of every AudioTrack the engine opens: what a system equalizer or an
      * OEM sound-effect app attaches to. Reported as [Player.getAudioSessionId], which the service
      * advertises while the engine plays. */

@@ -29,16 +29,16 @@ internal data class EngineEntryState(
     /**
      * Where ExoPlayer is, in ms, when it is audibly playing the item right now; null when it is paused,
      * buffering or idle. Entry stops ExoPlayer and then needs the tape decoded (first audio comes
-     * ~1.4 s after entry on an uncached track), so entering over audible playback cuts the music and
-     * leaves silence. Only an item nobody is hearing yet can be taken over without an audible event.
+     * ~1.4 s after entry on an uncached track), so direct entry stops before grace; past it a
+     * pre-warmed engine switches over the audible item without stopping ExoPlayer first.
      */
     val itemAudibleMs: Long? = null,
     val needsExoSource: Boolean = false,
 )
 
-/** [reason] is null when entry is allowed. A [transient] refusal may clear within moments (a legacy
- * phase winding down, a version swap finishing), so the service retries it for a short window; any
- * other refusal is final for this boundary. */
+/** [reason] is null when entry is allowed. A [transient] refusal can clear within the same item (an
+ * open source upgrade, a legacy phase winding down, a version swap finishing); the entry coordinator
+ * re-asks when an event clears it. Non-transient refusals are not retried for this item. */
 internal data class EngineEntryVerdict(val reason: String?, val transient: Boolean) {
     companion object {
         val ALLOWED = EngineEntryVerdict(null, false)
@@ -91,10 +91,10 @@ internal fun engineEntryVerdict(s: EngineEntryState): EngineEntryVerdict {
         s.breakerOpen -> no("engine_faulted")
         s.engineActive -> no("engine_active")
         s.currentMediaId != s.targetMediaId -> no("item_changed(now=${s.currentMediaId})")
-        // Final for this boundary: ExoPlayer does not stop being audible within moments, and a retry
-        // would only find it further into the track. The next boundary the listener starts asks again.
+        // Non-transient so direct entry is not retried for this item; mid-song prewarm entry
+        // handles an item ExoPlayer is already audibly playing.
         s.itemAudibleMs != null -> no("exo_audible(positionMs=${s.itemAudibleMs})")
-        s.needsExoSource -> no("source_upgrade")
+        s.needsExoSource -> no("source_upgrade", transient = true)
         !s.controllerReady -> no("no_crossfade_controller", transient = true)
         s.legacyPhase != null -> no("legacy_transition(${s.legacyPhase})", transient = true)
         s.versionSwapActive -> no("version_swap", transient = true)
