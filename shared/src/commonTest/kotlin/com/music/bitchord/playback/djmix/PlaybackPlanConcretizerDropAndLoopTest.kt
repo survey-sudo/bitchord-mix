@@ -604,11 +604,13 @@ class PlaybackPlanConcretizerDropAndLoopTest {
     }
 
     private fun dropSectionTrack(id: String, bpm: Double, lateDrop: Boolean = id == "out",
-        durationMs: Long = 240_000L): TrackAnalysisV3 {
+        durationMs: Long = 240_000L, lateOutDrop: Boolean = false): TrackAnalysisV3 {
         val barMs = (240_000.0 / bpm).roundToLong().coerceAtLeast(1000L)
         val beatMs = barMs / 4L
         val totalBars = (durationMs / barMs).toInt()
-        val dropBar = if (id == "out") 32 else 24
+        // lateOutDrop: the outgoing drop sits past the planner's absolute exit floor, as a
+        // true double drop's anchored exit requires.
+        val dropBar = if (lateOutDrop && id == "out") 88 else if (id == "out") 32 else 24
         fun sec(startBar: Int, endBar: Int, type: SectionType, energy: Float) = StructureSectionV3(
             startMs = startBar * barMs, endMs = endBar * barMs,
             startBar = startBar, endBar = endBar, type = type, energy = energy,
@@ -640,7 +642,12 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             keyCamelot = "8A", keyConfidence = 0.85f, craft = craft,
             vocalPresence50fps = List((durationMs / 20L).toInt()) { 0.05f },
             structure = SongStructureV3(
-                sections = listOf(
+                sections = if (lateOutDrop && id == "out") listOf(
+                    sec(0, 16, SectionType.INTRO, 0.5f),
+                    sec(16, dropBar, SectionType.CHORUS, 0.8f),
+                    sec(dropBar, dropBar + 11, SectionType.DROP, 0.9f),
+                    sec(dropBar + 11, totalBars, SectionType.OUTRO, 0.5f),
+                ) else listOf(
                     sec(0, 16, SectionType.INTRO, 0.5f),
                     sec(16, dropBar, SectionType.CHORUS, 0.8f),
                     sec(dropBar, 40, SectionType.DROP, 0.9f),
@@ -777,7 +784,7 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             Triple("F11", TransitionGeometry.STRAIGHT, CoreDjLevel.CLUB),
         )
         for ((outBpm, inBpm) in listOf(124.0 to 124.0, 126.0 to 124.0)) {
-            val outV3 = dropSectionTrack("out", outBpm)
+            val outV3 = dropSectionTrack("out", outBpm, lateOutDrop = true)
             val inV3 = dropSectionTrack("in", inBpm)
             val outLegacy = legacyTrack("out", outBpm)
             val inLegacy = legacyTrack("in", inBpm)

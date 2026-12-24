@@ -1642,14 +1642,15 @@ internal object ClubEnginePlanner {
             else emptyList()
         val verifiedInDrops = if (trueDD) ForbiddenFxGuard.verifiedDoubleDrops(context.incoming, outgoingSide = false)
             else emptyList()
-        // The double drop lands each song's strongest verified drop first (biggest sub-bass
-        // rise); weaker verified drops stay as later placement attempts.
+        // The double drop lands each song's strongest verified drop (biggest sub-bass rise):
+        // the two biggest drops collide. Weaker verified drops belong to the other arrival
+        // moves; a second pairing of the same technique would only compete on score noise.
         val verifiedOutByRise = if (trueDD) verifiedOutDrops.sortedByDescending {
             ForbiddenFxGuard.doubleDropSubRiseDb(context.out, it) ?: 0f
-        } else emptyList()
+        }.take(1) else emptyList()
         val verifiedInByRise = if (trueDD) verifiedInDrops.sortedByDescending {
             ForbiddenFxGuard.doubleDropSubRiseDb(context.incoming, it) ?: 0f
-        } else emptyList()
+        }.take(1) else emptyList()
         val shared = originalMove.tempoGlide
         val endRate = shared?.let { it.outgoingRate / it.incomingRate } ?: 1.0
         val startRate = if (endRate > 0.0) 1.0 / endRate else 1.0
