@@ -608,6 +608,41 @@ class CraftCurvesTest {
     }
 
     @Test
+    fun oneBeatRepeatSeamSurvivesFrameRoundingDown() {
+        // 127 BPM at 48 kHz: beatFrames = 22677.17, so a one-beat repeat rounds
+        // DOWN to 22677 frames (prevBeats 0.99999). The seam must still be the
+        // half-beat ring, not the sub-beat collapse.
+        val recipe = assertNotNull(RecipeRegistry.builtIn("S2"))
+        val fixture = CanonicalFixture(release = 16.0, outLoop = true)
+        val g = fixture.geometry
+        val beatSec = 60.0 / 127.0
+        val beatFrames = beatSec * fixture.sr
+        val base = fixture.plan(recipe, DjLevel.FESTIVAL)
+        val loopStartSec = g.out.regionStartSec + g.out.loopStartFrame / fixture.sr.toDouble()
+        val loopEndSec = g.out.regionStartSec + g.out.loopEndFrame / fixture.sr.toDouble()
+        val p = base.copy(mixEnergy = 50,
+            swapDownbeatMs = base.frozenExitMs + 16_000,
+            recipeParams = base.recipeParams + mapOf("clubEngine" to 1.0),
+            choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, bassSwap = true, beatMatched = true,
+                craft = CraftBlend(CraftMove.HOOK_BUILD_DROP, 8, 0),
+                outgoingLoopStartSec = loopStartSec, outgoingLoopEndSec = loopEndSec,
+                outgoingLoopStartMixSec = 0.0, outgoingLoopReleaseMixSec = 16.0,
+                loopRepeatLensSec = listOf(4 * beatSec, beatSec, beatSec)))
+        val geometry = RecipeInterpreter.freezeVc108DeckRates(p, g, fixture.sr)
+        val compiled = RecipeInterpreter.compileFrozen(recipe, p, geometry,
+            fixture.region(DeckTarget.OUT, geometry), fixture.region(DeckTarget.IN, geometry),
+            useNoStemVariant = true)
+        val script = assertIs<MixOutcome.Ok<TransitionScriptV1>>(compiled, "$compiled").value
+        val rack = assertNotNull(script.vc108Rack)
+        assertEquals(
+            listOf((4 * beatFrames).roundToLong(), beatFrames.roundToLong(), beatFrames.roundToLong()),
+            rack.outgoing.loopScheduleEnds)
+        assertEquals(
+            listOf(0L, (0.75 * beatFrames).roundToLong(), (0.5 * beatFrames).roundToLong()),
+            rack.outgoing.loopScheduleSeams)
+    }
+
+    @Test
     fun outgoingLowMidRetiresWithBassAcrossMasksWhileIncomingKeepsBody() {
         for (move in listOf(CraftMove.MARRIED, CraftMove.CROSSING_FILTERS)) for (mask in masks) {
             val p = plan(4, 4, 120.0, CraftBlend(move, 4, 4, mask))
