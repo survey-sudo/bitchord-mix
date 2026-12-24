@@ -4,6 +4,7 @@ import com.music.bitchord.djmix.core.contracts.PayoffKind
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -78,6 +79,68 @@ class CraftFeatureExtractorTest {
         assertEquals(computed, assertNotNull(extract(pcm, frames = stored)))
     }
 
+    /** Third-difference groove envelope, replicated bit-for-bit from the extractor. */
+    private fun grooveEnvOf(pcm: FloatArray): FloatArray {
+        val block = CraftFeatureExtractor.grooveBlockSize(rate)
+        val count = pcm.size / block
+        val env = FloatArray(count)
+        var x1 = 0f; var x2 = 0f; var x3 = 0f
+        for (b in 0 until count) {
+            var acc = 0f
+            for (i in b * block until (b + 1) * block) {
+                val x = pcm[i]
+                val y = x - 3f * x1 + 3f * x2 - x3
+                acc += y * y
+                x3 = x2; x2 = x1; x1 = x
+            }
+            env[b] = sqrt(acc / block)
+        }
+        return env
+    }
+
+    @Test
+    fun storedRefreshEqualsFreshExtraction() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = if (bar >= 16) .6 else .1, hats = .2) }
+        val pcm = render(song)
+        val beatsMs = (0 until pcm.size / (rate / 2)).map { it * 500L }
+        val downs = (0 until pcm.size / barSamples).map { it * 2000L }
+        val computed = CraftFeatureExtractor.computeBandFrames(pcm, rate)
+        val frames = CraftFeatureExtractor.BandFrames(
+            computed.size, computed.ms, computed.ssq, computed.flux, grooveEnv = grooveEnvOf(pcm),
+        )
+        val chroma = PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs).map { it.toList() }
+        val fresh = assertNotNull(extract(pcm))
+        val stored = assertNotNull(
+            CraftFeatureExtractor.extractStored(
+                pcm.size * 1000L / rate, rate, beatsMs, downs, 4, chroma, FloatArray(0), emptyList(), frames,
+            )
+        )
+        assertEquals(fresh, stored)
+        // Missing stored chroma refuses (caller falls back to full re-analysis).
+        assertNull(
+            CraftFeatureExtractor.extractStored(
+                pcm.size * 1000L / rate, rate, beatsMs, downs, 4, emptyList(), FloatArray(0), emptyList(), frames,
+            )
+        )
+    }
+
+    @Test
+    fun storedRefreshWithoutGrooveEnvStillFindsLoops() {
+        val song = List(32) { bar -> Bar(chord = bar / 4, kick = if (bar >= 16) .6 else .1, hats = .2) }
+        val pcm = render(song)
+        val beatsMs = (0 until pcm.size / (rate / 2)).map { it * 500L }
+        val downs = (0 until pcm.size / barSamples).map { it * 2000L }
+        val computed = CraftFeatureExtractor.computeBandFrames(pcm, rate)
+        val chroma = PerBeatFeatures.perBeatChroma(pcm, rate, beatsMs).map { it.toList() }
+        val fresh = assertNotNull(extract(pcm))
+        val stored = assertNotNull(
+            CraftFeatureExtractor.extractStored(
+                pcm.size * 1000L / rate, rate, beatsMs, downs, 4, chroma, FloatArray(0), emptyList(), computed,
+            )
+        )
+        assertEquals(fresh.loops, stored.loops)
+    }
+
     @Test
     fun malformedStoredFramesRejected() {
         val bad = com.music.bitchord.djmix.core.contracts.CraftBandFramesV3(
@@ -117,6 +180,26 @@ class CraftFeatureExtractorTest {
         val drop = craft.payoffs.single { it.kind == PayoffKind.DROP }
         assertEquals(18, drop.bar)
         assertEquals(36_000L, drop.timeMs)
+    }
+
+    /** Bass out for one bar, then the slam: a landing for two songs together, never proof of a real build. */
+    @Test
+    fun aOneBarBassBreakBeforeTheHeardDropStaysADropWithoutARise() {
+        val drop = 17
+        fun song(broken: Boolean) = List(36) { bar ->
+            val gap = broken && bar == drop - 1
+            Bar(chord = bar / 4, kick = if (gap) .002 else .6, hats = if (gap) .02 else .2, pad = if (gap) .3 else 1.0)
+        }
+        fun drops(broken: Boolean, heard: Boolean) = assertNotNull(extract(render(song(broken)),
+            marks = if (heard) listOf(CraftFeatureExtractor.Mark(drop * 2_000L, CraftFeatureExtractor.Hint.DROP)) else emptyList()))
+            .payoffs.filter { it.kind == PayoffKind.DROP }
+
+        val found = drops(broken = true, heard = true).single()
+        assertEquals(drop, found.bar)
+        assertTrue(found.subRiseDb < 5.6f, "the level only returns to where it was: ${found.subRiseDb} dB")
+        // Without the break nothing slams back, and without the section model's drop a gap is just a gap.
+        assertEquals(emptyList(), drops(broken = false, heard = true))
+        assertEquals(emptyList(), drops(broken = true, heard = false))
     }
 
     @Test

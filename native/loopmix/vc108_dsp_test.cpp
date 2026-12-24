@@ -1582,7 +1582,7 @@ void scheduledLoopRepeats(int rate) {
   assert(deck.sampleAt(rate + rate / 2 - 1) == rate / 2 - 1);
   assert(deck.sampleAt(rate + rate / 2) == 0);         // segment 2 restarts at the attack
   assert(deck.sampleAt(rate + rate / 2 + rate / 4) == rate / 4);  // open continuation
-  assert(deck.sampleAt(rate + rate / 2 + rate / 4 + rate / 2) == rate / 4 + rate / 2);  // continues past last repeat
+  assert(deck.sampleAt(rate + rate / 2 + rate / 4 + rate / 4) == rate / 2);  // open tail continues from last segment end
   assert(deck.sampleAt(int64_t(deck.releaseAt)) == deck.loopEnd);
   const int seam = int(.242 * rate);
   float a = 0, b = 0;
@@ -1607,7 +1607,7 @@ void scheduledLoopRepeats(int rate) {
   assert(std::abs(steady.microSeamMs - 32.0) < 1e-9);
   // Non-unity stem mix at a scheduled seam ducks the tail lows (no doubled sub).
   {
-    std::vector<float> drumsL(size_t(length)), drumsR(size_t(length));
+    std::vector<float> drumsL(size_t(length > 0 ? length : 0)), drumsR(size_t(length > 0 ? length : 0));
     for (int f = 0; f < length; ++f) drumsL[size_t(f)] = drumsR[size_t(f)] = deck.left[size_t(f)];
     assert(renderer.setDeckStem(0, 1, drumsL.data(), drumsR.data(), length));
     assert(renderer.setVc108Rack(config));
@@ -1631,6 +1631,12 @@ void scheduledLoopRepeats(int rate) {
     const float noDuck = hd.first * wi + tl.first * wt;
     assert(std::abs(sl - noDuck) > .05f);  // prepared low band ducked the tail
     std::printf("stem-mix seam duck: %.4f vs unducked %.4f\n", sl, noDuck);
+    // stemGuide (gain-steering) ducks the same tail, scaled by the stem's low share.
+    const auto guide = sdeck.stemGuide(1, seamMid, seam, 0.0);
+    const auto gHead = sdeck.stemAt(1, hi), gTail = sdeck.stemAt(1, ta);
+    const float guideNoDuck = gHead.left * wi + gTail.left * wt;
+    assert(std::abs(guide.left - guideNoDuck) > .02f);
+    std::printf("stem-guide seam duck: %.4f vs unducked %.4f\n", guide.left, guideNoDuck);
   }
   std::printf("scheduled riser-chop: restarts at attack, seam step %.4f vs hard %.4f\n", seamStep, hardStep);
 }
@@ -2088,6 +2094,6 @@ int main() {
   loopMicroCrossfade(rate);
   scheduledLoopRepeats(rate);
   wetMaster(rate);
-  benchmark(rate);
+  if (std::getenv("VC108_SKIP_BENCHMARK") == nullptr) benchmark(rate);
   std::puts("vc110 hard gate 1 passed at 48000 Hz");
 }

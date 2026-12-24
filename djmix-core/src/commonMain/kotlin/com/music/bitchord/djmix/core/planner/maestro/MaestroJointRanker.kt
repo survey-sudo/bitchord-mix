@@ -298,7 +298,8 @@ internal object MaestroJointRanker {
             }.ifEmpty { distinct }
             return avoidRecentRecipes(afterTricks, recentRecipes, request.mixEnergy)
         }
-        val finalRanking = afterVariety(craftOrder(request, executable, ClubEnginePlanner.naturalFade(request.outTrack)?.startMs, trace))
+        val fadeStartMs = ClubEnginePlanner.naturalFade(request.outTrack)?.startMs
+        val finalRanking = afterVariety(craftOrder(request, executable, fadeStartMs, trace))
         // Diagnostic only: a hook the variety filter then removes is named as such, not as a craft-order drop.
         if (trace != null && executable.any { it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP } &&
             finalRanking.none { it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP }) {
@@ -307,7 +308,11 @@ internal object MaestroJointRanker {
         if (finalRanking.isEmpty()) return null
         val neutralWinnerId = finalRanking.first().first.planId
         val weights = request.tasteShape
-        val adjustedRanking = if (TasteShape.isNeutral(weights)) finalRanking else finalRanking.map { (plan, score) ->
+        // Taste is applied to the whole executable pool, before the craft order and the variety filter, so a personal
+        // ranking takes exactly the neutral path. Re-ranking the already filtered list instead threw the craft
+        // promotions away (they are positions, not points) and hid the plain blend they replace: any non-zero
+        // weight, however small, then dropped the married blend or the hook for whatever trick scored next.
+        val personal = if (TasteShape.isNeutral(weights)) executable else executable.map { (plan, score) ->
             if (plan.isFloor) plan to score else {
                 val delta = TasteShape.adjustment(weights, TasteShape.features(plan))
                 val total = score.total * (1.0 + delta)
@@ -315,15 +320,16 @@ internal object MaestroJointRanker {
                     "musical" to score.total, "taste" to (total - score.total)))
             }
         }
-        val applied = adjustedRanking.zip(finalRanking).any { (adjusted, neutral) -> adjusted.second.total != neutral.second.total }
+        val applied = personal.zip(executable).any { (adjusted, neutral) -> adjusted.second.total != neutral.second.total }
         // Taste settles which of the comparable mixes plays. It never lifts one over a fade-out or a sweep that policy
         // puts first, so the order between tiers is the one the neutral ranking gave.
-        val fadeStartMs = ClubEnginePlanner.naturalFade(request.outTrack)?.startMs
-        val tierList = sweepTiers(request, finalRanking, fadeStartMs)
-        val tiers = finalRanking.mapIndexed { index, (plan, _) -> plan.planId to tierList[index] }.toMap()
-        val ranking = if (applied) craftOrder(request, adjustedRanking.sortedWith(
-            compareByDescending<Pair<TransitionPlanV1, CandidateScore>> { tiers[it.first.planId] }
-                .thenByDescending { it.second.total }), fadeStartMs, trace) else finalRanking
+        val ranking = if (applied) {
+            val tiers = sweepTiers(request, executable, fadeStartMs)
+            afterVariety(craftOrder(request, personal.withIndex().sortedWith(
+                compareByDescending<IndexedValue<Pair<TransitionPlanV1, CandidateScore>>> { tiers[it.index] }
+                    .thenByDescending { it.value.second.total }
+                    .thenByDescending { it.value.first.overlapDurationMs }).map { it.value }, fadeStartMs, trace))
+        } else finalRanking
         val kept = ranking.take(limit)
         if (kept.isEmpty()) return null
         fun summarise(entries: List<Pair<TransitionPlanV1, CandidateScore>>, ready: (TransitionPlanV1) -> Boolean?) = entries
@@ -359,6 +365,10 @@ internal object MaestroJointRanker {
     ): List<Pair<TransitionPlanV1, CandidateScore>> {
         val tolerance = SessionPacer.policyForEnergy(mixEnergy).scoreTolerance * energyFraction(mixEnergy)
         if (recentRecipes.isEmpty() || tolerance <= 0.0) return entries
+        // A craft move that earned the lead over the married blend repeats nothing just because it shares a recipe id
+        // with every ordinary blend. Loop moves are recorded, and paced, under their own name (CraftPlanner.spaced).
+        val leadingCraft = entries.firstOrNull()?.first?.choreography?.craft?.move?.takeUnless { it == CraftMove.MARRIED }
+        if (leadingCraft != null && leadingCraft.name !in recentRecipes) return entries
         val (fresh, freshScore) = entries.firstOrNull { (plan, _) -> plan.recipeId !in recentRecipes } ?: return entries
         // The first fresh candidate could become the winner: require at least
         // a real bar on both sides, not a weak B cue or an emergency floor mix.
