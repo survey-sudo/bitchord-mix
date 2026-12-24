@@ -2049,6 +2049,7 @@ internal object ClubEnginePlanner {
             var chosenEnergetic = true
             var chosenRunwayEnd = outEnd
 
+            if (trueDD) println("DDDEBUG starts=$allStarts minimum=$minimum energetic=$energeticCues calm=$calmCues verifiedOut=${verifiedOutDrops.map { it.timeMs }} verifiedIn=${verifiedInDrops.map { it.timeMs }} beforeStrike=$beforeStrike strikeInAdvance=$strikeInAdvance")
             val exit = allStarts.firstOrNull { start ->
                 if (checksInBar >= perBarCap || checksInMode >= modeCap || budget.remaining() <= 0) {
                     return@firstOrNull false
