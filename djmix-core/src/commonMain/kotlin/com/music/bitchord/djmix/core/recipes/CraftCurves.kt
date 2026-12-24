@@ -53,7 +53,7 @@ internal object CraftCurves {
     private const val PHRASE_LOOP_HPF_START = 40.0
     private const val PHRASE_LOOP_HPF_STRIKE = 240.0
     private const val PHRASE_LOOP_HPF_END = 900.0
-    private const val HOOK_HPF_END = 350.0
+    private const val HOOK_HPF_END = 420.0
     // Hook opening, in bars from the loop start: B enters muffled well before the loop
     // (300 Hz at entry, 650 Hz as the loop starts), keeps its bass out until the loop, then
     // opens smoothly to full over the first five loop bars -- no step at the landing.
@@ -71,12 +71,14 @@ internal object CraftCurves {
     private const val HOOK_IN_GAIN_P_REROLL_DB = -7.0
     private const val HOOK_IN_GAIN_LOOP_DB = -5.0
     private const val HOOK_OUT_GAIN_BOOST_DB = 2.0
-    private const val HOOK_OUT_GAIN_END_DB = -4.0
+    private const val HOOK_OUT_GAIN_MID_DB = 1.0
+    private const val HOOK_OUT_GAIN_END_DB = -3.0
     private const val HOOK_OUT_CUT_FADE_SEC = .020
     private const val HOOK_UPPER_MID_DB = 1.5
     private const val HOOK_FLANGER_WET = .55f
-    private const val HOOK_FLANGER_FEEDBACK_START = .45f
-    private const val HOOK_FLANGER_FEEDBACK_END = .72f
+    // Reference tunnel is a single delayed tap with no feedback regeneration.
+    private const val HOOK_FLANGER_FEEDBACK_START = 0f
+    private const val HOOK_FLANGER_FEEDBACK_END = 0f
 
     fun effectiveMove(craft: CraftBlend): CraftMove = craft.move
 
@@ -218,6 +220,9 @@ internal object CraftCurves {
         if (craft.move == CraftMove.HOOK_BUILD_DROP) {
             val l = t.loopStart
             val swapEnd = l + HOOK_BASS_SWAP_BARS * t.bar
+            // Outgoing keeps its full band complement under the loop (the HPF lane does the
+            // thinning, as in the reference build); only the incoming bass swaps in.
+            if (deck == DeckTarget.OUT) return clean(listOf(0.0 to 1f, exchange to 1f, t.release to 1f), t.release)
             return clean(curveTimes(t.release, 0.0, l, swapEnd, exchange, t.release).map { time ->
                 time to bassShare(deck, time, t, craft, exchange).toFloat()
             }, t.release)
@@ -414,7 +419,8 @@ internal object CraftCurves {
                 // Deck A's carry low-pass concentrates energy near 150-400 Hz, so retire its low-mid
                 // with its bass at landing. Deck B keeps its low-mid body during tease; LR4Isolator's
                 // low-cut sub-kill removes the <150 Hz crossover skirt without hollowing 350-650 Hz.
-                val share = if (deck == DeckTarget.OUT && kind == Vc109LaneKind.LR4_LOW_MID_GAIN)
+                val share = if (deck == DeckTarget.OUT && kind == Vc109LaneKind.LR4_LOW_MID_GAIN &&
+                    craft.move != CraftMove.HOOK_BUILD_DROP)
                     bassShare(deck, time, t, craft) else 1.0
                 time to (value * share).toFloat()
             }, t.release)
@@ -701,7 +707,7 @@ internal object CraftCurves {
                 points += 0.0 to 1f
                 points += l to 1f
                 points += (l + 3 * t.bar) to 10.0.pow(HOOK_OUT_GAIN_BOOST_DB / 20.0).toFloat()
-                points += (l + 5.5 * t.bar) to 1f
+                points += (l + 5.5 * t.bar) to 10.0.pow(HOOK_OUT_GAIN_MID_DB / 20.0).toFloat()
                 points += cutIn to endGain.toFloat()
                 points += strike to 0f
                 points += release to 0f
@@ -715,7 +721,7 @@ internal object CraftCurves {
         val anchors = listOf(
             0.0 to 0.0,
             0.020 to 10.0.pow(HOOK_IN_GAIN_ENTRY_DB / 20.0),
-            (l - t.bar).coerceAtLeast(0.0) to 10.0.pow(HOOK_IN_GAIN_P_REROLL_DB / 20.0),
+            (l - 3 * t.bar).coerceAtLeast(0.0) to 10.0.pow(HOOK_IN_GAIN_P_REROLL_DB / 20.0),
             l to 10.0.pow(HOOK_IN_GAIN_LOOP_DB / 20.0),
             minOf(strike, l + 4 * t.bar) to 1.0,
             release to 1.0,
