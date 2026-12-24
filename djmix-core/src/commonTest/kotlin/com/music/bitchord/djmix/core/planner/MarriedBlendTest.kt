@@ -101,14 +101,15 @@ class MarriedBlendTest {
 
     /**
      * Wide-tier second pass geometry (164.04 -> 130.03 BPM): grids on one steady line with
-     * isolated stray beats (+55 ms on ~2% of non-downbeat beats). Strict evidence yields no
+     * isolated stray beats (+55 ms on ~2% of beats, spaced so every 16-bar window holds one).
+     * Strict evidence yields no
      * MARRIED candidate at all (peak stray veto), so a sub-two-bar unearned winner may be
      * stood in for by a relaxed-evidence MARRIED — and only then.
      */
     @Test fun relaxedStandInFiresOnlyForUnearnedShortWideSwap() {
         fun strayed(id: String, bpm: Double): TrackAnalysisV3 {
             val t = track(id, bpm)
-            val beats = t.beatsMs.mapIndexed { i, ms -> if (i % 41 == 3 && i % 4 != 0) ms + 55 else ms }
+            val beats = t.beatsMs.mapIndexed { i, ms -> if (i % 41 == 3) ms + 55 else ms }
             return t.copy(beatsMs = beats)
         }
         val request = PlannerRequest(1, strayed("a", 164.04), strayed("b", 130.03),
