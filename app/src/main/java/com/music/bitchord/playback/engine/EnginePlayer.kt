@@ -274,6 +274,9 @@ internal class EnginePlayer(
     @Volatile private var analysisChanged = false
     private var preparing = false
     private var armed = false
+    /** Set when [stage] last returned because the sleep timer was on; cleared on the next stage. */
+    @Volatile internal var stageBlockedBySleepTimer = false
+        private set
         set(value) {
             field = value
             // Single place where the engine lets go of an armed mix (seek, move, track change,
@@ -1004,6 +1007,7 @@ internal class EnginePlayer(
 
     private fun stage(reuse: EngineSeekAssets? = null) {
         if (active == null || closed || sounding()) return
+        stageBlockedBySleepTimer = false
         seekAssets = null
         val token = epoch
         staging?.cancel()
@@ -1024,7 +1028,10 @@ internal class EnginePlayer(
         val out = output ?: return
         staging = scope.launch {
             withContext(serial) { NativeEngine.withdraw(out.handle, old, clearNext = !keepStandby) }
-            if (gen != generation || next == null || stopAfterTrack()) return@launch
+            if (gen != generation || next == null || stopAfterTrack()) {
+                if (stopAfterTrack()) stageBlockedBySleepTimer = true
+                return@launch
+            }
             if (needsExoSource(next.item)) {
                 attempt = EngineStep.EXO_BOUNDARY
                 log("EXO_BOUNDARY", "source_upgrade")

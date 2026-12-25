@@ -266,7 +266,9 @@ internal class EngineMidSongSwitch(
             // which must re-stage the next song the blocked stage() never prepared.
             if (stopAfterTrackPending()) {
                 runCatching { next.onStopAfterTrackChanged(true) }
-            } else if (stopAfterAtStart) {
+            } else if (stopAfterAtStart || next.stageBlockedBySleepTimer) {
+                // Covers off->on->off during the takeover too: stage() was blocked by the
+                // timer while it was on, so the next song was never prepared.
                 runCatching { next.onStopAfterTrackChanged(false) }
             }
             return null

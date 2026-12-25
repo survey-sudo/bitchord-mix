@@ -996,6 +996,8 @@ class EngineEntryCoordinatorTest {
             rig.pumpFineUntil(30_000) { fired || rig.activeEngine != null }
             assertTrue("ramp phase was never reached", fired)
             rig.pumpUntil("engine takeover", maxTicks = 1_500) { rig.activeEngine != null }
+            assertTrue("stage() must have recorded the block, or staging already proceeded",
+                rig.stageBlockedAtCommit || rig.upcomingAtCommit)
             rig.pumpUntil("next song staged after commit replay", maxTicks = 1_500) {
                 rig.activeEngine!!.upcomingMix != null
             }
@@ -2156,6 +2158,8 @@ class EngineEntryCoordinatorTest {
         var exoPauseCallsBeforeCommit = -1
         var commitPosDiffMs = Long.MAX_VALUE
         var pushedSinceFlushAtCommit = 0L
+        var stageBlockedAtCommit = false
+        var upcomingAtCommit = false
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         val notes = CopyOnWriteArrayList<String>()
         val statuses = CopyOnWriteArrayList<String>()
@@ -2370,6 +2374,8 @@ class EngineEntryCoordinatorTest {
                                 savedExoVolumeAtCommit = savedVolume
                                 heardFrameIndexAtCommit = heardPcm.size
                                 pushedSinceFlushAtCommit = Speaker.pushedSinceFlush()
+                                stageBlockedAtCommit = next.stageBlockedBySleepTimer
+                                upcomingAtCommit = next.upcomingMix != null
                                 fakeExoState.tornDown = true
                                 next.volume = savedVolume
                                 activeEngine = next
