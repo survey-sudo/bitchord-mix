@@ -1042,15 +1042,18 @@ object RecipeInterpreter {
                     EnvelopeKind.HIGH_PASS_HZ -> Vc108FilterMode.HPF
                     EnvelopeKind.LOW_PASS_HZ -> Vc108FilterMode.LPF24
                     else -> Vc108FilterMode.BYPASS
-                } else if (curves?.longSweep == true || curves?.grooveDry == true || curves?.harmonicRiser == true) Vc108FilterMode.HPF
+                } else if (curves?.longSweep == true || curves?.grooveDry == true || curves?.harmonicRiser == true ||
+                    plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM] == 1.0) Vc108FilterMode.HPF
                     else if (curves?.arrivalContinuity == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
                 filterStartHz = when (technique) {
                     DjTechnique.HOOK_INTERPOLATION_TEASE -> 450f
                     DjTechnique.DOUBLE_DROP ->
-                        if (plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0) 350f else 900f
+                        if (plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM] == 1.0) 4200f
+                        else if (plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0) 350f else 900f
                     else -> 700f
                 },
-                filterEndHz = 18000f, filterStartFrame = frame(inHoldSec),
+                filterEndHz = if (plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM] == 1.0) 20f else 18000f,
+                filterStartFrame = frame(inHoldSec),
                 filterEndFrame = frame(inOpenEndSec), filterResonance = .707f,
                 muffleWarmth = if (craft != null) 0f else if (muffle) 1f else 0f,
                 lowCutSkirt = craft != null || plan.recipeParams["bassSkirtIn"] == 1.0,
