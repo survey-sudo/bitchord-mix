@@ -1257,11 +1257,12 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     }
                 } else {
                     if (clashDD) {
-                        // Hats-only tease: buried at entry, opens to the headroom level by bar -4.
+                        // Hats-only tease: buried at entry (-24 dB rel headroom), opens through
+                        // bar -4 to headroom level and on to +3 dB over it by the air (spec CL).
                         if (start > 0.0) add(start, 0f)
                         points += ramp(start, strike - 7 * barSec, .045f, .447f)
                         points += ramp(strike - 7 * barSec, strike - 4 * barSec, .447f, .708f)
-                        add(airOpen, .708f)
+                        points += ramp(strike - 4 * barSec, airOpen, .708f, 1.0f)
                     } else {
                         if (start > 0.0) add(start, 0f)
                         points += ramp(start, strike - 4 * barSec, 0f, .342f)

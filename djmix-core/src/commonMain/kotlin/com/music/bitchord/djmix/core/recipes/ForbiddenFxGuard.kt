@@ -608,16 +608,17 @@ object ForbiddenFxGuard {
 
     /**
      * Clashing-keys variant eligibility (owner-approved python CL branch): the same verified
-     * drops and tempo fit as [doubleDropPairVerified], but the keys genuinely clash
-     * (circular distance > 1) — the shape keeps B hats-only before the drop and A top-only
-     * after it, so the keys never sound together. Fitting keys take the aligned shape.
+     * drops and tempo fit as [doubleDropPairVerified], but the keys do not fit — they clash
+     * (circular distance > 1) or either key cannot be read. The shape keeps B hats-only
+     * before the drop and A top-only after it, so the keys never sound together. Fitting
+     * keys take the aligned shape; the aligned shape never runs on clashing keys.
      */
     fun doubleDropClashVerified(out: TrackAnalysisV3, incoming: TrackAnalysisV3): Boolean {
         if (minOf(out.gridConfidence, incoming.gridConfidence) < .65f) return false
         if (foldedTempoGap(out.bpm, incoming.bpm) > DOUBLE_DROP_MAX_TEMPO_GAP) return false
-        val outKey = CamelotKey.parse(out.keyCamelot) ?: return false
-        val inKey = CamelotKey.parse(incoming.keyCamelot) ?: return false
-        if (outKey.circularDistance(inKey) <= 1) return false
+        val outKey = CamelotKey.parse(out.keyCamelot)
+        val inKey = CamelotKey.parse(incoming.keyCamelot)
+        if (outKey != null && inKey != null && outKey.circularDistance(inKey) <= 1) return false
         return verifiedDoubleDrops(out, outgoingSide = true).isNotEmpty() &&
             verifiedDoubleDrops(incoming, outgoingSide = false).isNotEmpty()
     }

@@ -84,6 +84,35 @@ class TrueDoubleDropPlannerTest {
         assertEquals(null, plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM])
     }
 
+    @Test fun clashingKeysNeverTakeTheAlignedShape() {
+        // The full (aligned) shape must never run on clashing keys: the clash stamp is
+        // what steers the curves, and a clashing pair always carries it.
+        val request = request(
+            out = track("a", 120.0, payoffBar = 90, key = "8A"),
+            incoming = track("b", 126.0, payoffBar = 20, key = "2A"),
+        )
+        val plan = assertNotNull(doubleDrop(request))
+        assertEquals(1.0, plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM])
+    }
+
+    @Test fun unreadableKeyTakesTheClashShape() {
+        val request = request(
+            out = track("a", 120.0, payoffBar = 90, key = "8A"),
+            incoming = track("b", 126.0, payoffBar = 20, key = ""),
+        )
+        val plan = assertNotNull(doubleDrop(request), "unreadable key folds the clash-shaped double drop")
+        assertEquals(1.0, plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM])
+        assertEquals(null, ForbiddenFxGuard.doubleDropRefusal(request, plan))
+    }
+
+    @Test fun fakeDropClashPairGetsNoDoubleDrop() {
+        val request = request(
+            out = track("a", 120.0, payoffBar = 90, key = "8A"),
+            incoming = track("b", 126.0, payoffBar = 20, key = "11A", breakdown = false),
+        )
+        assertNull(doubleDrop(request), "no bass breakdown before the drop: no clash double drop either")
+    }
+
     @Test fun verifiedPairProducesTheSharedDropShape() {
         val request = request()
         val outPayoff = 180_000L

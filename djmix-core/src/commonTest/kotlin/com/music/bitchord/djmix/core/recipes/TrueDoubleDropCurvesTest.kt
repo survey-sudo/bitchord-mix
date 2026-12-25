@@ -88,6 +88,7 @@ class TrueDoubleDropCurvesTest {
         val inFader = curves.fader(DeckTarget.IN)
         assertTrue(at(inFader, curves.strike - 7 * bar) in .39f.. .50f,
             "hats open by bar -7: ${at(inFader, curves.strike - 7 * bar)}")
+        assertEquals(1.0f, at(inFader, curves.strike - .6 * curves.beat), 1e-3f)
         assertEquals(1.259f, at(curves.fader(DeckTarget.OUT), curves.strike), 1e-3f)
         // B mid boost over the drop, easing down by bar 4.5.
         val lowMid = curves.rackLanes(DeckTarget.IN)
