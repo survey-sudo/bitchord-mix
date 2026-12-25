@@ -806,7 +806,11 @@ internal object MaestroJointRanker {
         val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
         val outStrike = plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS] ?: plan.outgoingRhythmAt(strike).toDouble()
         val inStrike = plan.incomingStrikeMs()
-        val landsOnDrop = incomingArrivals.any { abs(it - inStrike) <= 40 }
+        // A stamped double drop lands on the stored payoff by construction; the musical
+        // arrival resolver can shift that by a bar (s02: 44094 stored, 45192 resolved),
+        // which must not cost it the drop credit. The guard re-verifies the landing.
+        val landsOnDrop = incomingArrivals.any { abs(it - inStrike) <= 40 } ||
+            plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
         // Stamped true double drop: both landings are verified stored drops by construction
         // (guard re-verifies), so its cue is payoff-derived, not a deep-skip opening gamble.
         val trueDD = plan.choreography?.technique?.signatureMove == DjTechnique.DOUBLE_DROP &&
@@ -1023,7 +1027,16 @@ internal object MaestroJointRanker {
                  (sustainedBlendCredit > 0.0 && incomingLandingFit >= BAR_ALIGNED_LANDING_FIT && harmony >= .5)) -> .04
             else -> 0.0
         }
-        val acoustic = plan.acousticVerification?.qualityScore ?: .5
+        // Stamped double drops: the envelope simulation reads the designed fade
+        // (chop, air, ride) as an energy hole and its quality score cliffs to
+        // 0/.5. That designed shape must not count against the plan in ranking;
+        // any other hard defect still applies in full.
+        val stampedEnvelopeHoleOnly = trueDD && plan.acousticVerification?.let { r ->
+            r.source == AcousticProbeSource.ENVELOPE_SIMULATION &&
+                r.hardDefects.all { it == AcousticHardDefect.ENERGY_HOLE }
+        } == true
+        val acoustic = maxOf(plan.acousticVerification?.qualityScore ?: .5,
+            if (stampedEnvelopeHoleOnly) .5 else 0.0)
         val compactPenalty = .10 * (1.0 - ((plan.overlapDurationMs - plan.approachMs) / (4 * outBar)).coerceIn(0.0, 1.0))
         val laterVocalEntry = (inVocalObserved ?: 0f) > .55f && !landsOnDrop &&
             plan.frozenEntryMs > maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs)
