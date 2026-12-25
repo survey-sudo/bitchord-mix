@@ -6,7 +6,7 @@ This is the AE3 (Part B10) upstream-sync playbook. The historical bootstrap
 playbook is archived at
 [archive/docs/UPSTREAM_SYNC_PLAYBOOK.md](../../archive/docs/UPSTREAM_SYNC_PLAYBOOK.md);
 do not rerun its first-sync sections. Goal: keeping the fork current with upstream
-`kushagrasinghx/BitChord` releases must stay cheap — a sync is minutes of machine time plus at most an
+`TeamBitChord/BitChord` releases must stay cheap — a sync is minutes of machine time plus at most an
 hour of agent/porting effort plus the soak test.
 
 ## Principles (unchanged)
@@ -40,7 +40,7 @@ hour of agent/porting effort plus the soak test.
   `version|build.gradle.kts|1`, `djmix-modules|settings.gradle.kts|1`, `mix-inspector|…|1`, …).
 - `tools/upstream-sync/hooks-check.sh` verifies every declared hook is still present after a merge
   (grep-counts `FORK-HOOK(<id>)` per file), warns if the update checker may point at upstream releases
-  (`kushagrasinghx/BitChord/releases`), and fails on leftover conflict markers. **CI runs it green
+  (`TeamBitChord/BitChord/releases`), and fails on leftover conflict markers. **CI runs it green
   before every merge** — this is an M10 exit gate.
 - A hook loss after a sync is the signal that upstream refactored the hotspot; re-add the hook, don't
   inline fork code upstream.

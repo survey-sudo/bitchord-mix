@@ -153,17 +153,23 @@ object AutomixModels : StemModelCoordinator {
     val STEMS = Model(
         "stems_scnet_q8.onnx", 26_844_182L,
         "2b7ea1b451dc18a4c51d25ffbd4e4b3d4570bd9a1798425ba421f05b29abede5",
-        source = "https://github.com/kushagrasinghx/BitChord/releases/download/v1.11.1/model_stems_scnet_q8.onnx",
+        source = "https://github.com/TeamBitChord/BitChord/releases/download/v1.11.1/model_stems_scnet_q8.onnx",
     )
     private val ANALYSIS_BUNDLED = listOf(NIROVI, SYVENU)
     private val BUNDLED = listOf(NIROVI, SYVENU, SECTIONS)
     private val ALL = listOf(BEAT, VOCALS, SCNET)
-    private val KARAOKE = listOf(STEMS)
-    private val EVERY = ALL + KARAOKE
+    private val EVERY = ALL + STEMS
 
-    /** The models this phone has a use for: Karaoke's only once it is on in Settings, and only where it may run. */
+    private val stemsEngine: Boolean
+        get() = com.music.bitchord.playback.karaoke.KaraokeDevice.engine.value ==
+            com.music.bitchord.playback.karaoke.KaraokeDevice.Engine.Stems
+
+    /** What Karaoke runs on here: the stem model, or (vocals only) Automix's vocal model. */
+    private fun karaoke(): List<Model> = listOf(if (stemsEngine) STEMS else VOCALS)
+
+    /** The models this phone has a use for: the stems only once Karaoke is on in Settings, and only where they run. */
     private fun wanted(): List<Model> =
-        if (AppSettings.karaokeFeature.value && com.music.bitchord.playback.karaoke.KaraokeDevice.mayRun) EVERY else ALL
+        if (AppSettings.karaokeFeature.value && stemsEngine) EVERY else ALL
 
     /** The wanted downloadable models together (45,093,299 B for AutoMix's models-v1 pack alone). */
     val totalBytes: Long get() = wanted().sumOf { it.bytes }
@@ -253,7 +259,7 @@ object AutomixModels : StemModelCoordinator {
         synchronized(lock) { trustedLocked(model)?.let { return it.absolutePath } }
         when (model) {
             in BUNDLED -> ensureBundledAsync()
-            in KARAOKE -> request(force = false, models = KARAOKE)
+            STEMS -> request(force = false, models = listOf(STEMS))
             else -> request(force = false)
         }
         throw FileNotFoundException("${model.fileName} is not verified yet (Preparing models)")
@@ -288,16 +294,20 @@ object AutomixModels : StemModelCoordinator {
         request(force = true, allowMetered = allowMetered)
     }
 
-    /** Karaoke switched on: its model now, whatever a recent failure says. Metered data still needs consent. */
-    fun downloadKaraoke() = request(force = true, models = KARAOKE)
+    /** Karaoke switched on: the model it runs on here, now, whatever a recent failure says. Metered data still needs consent. */
+    fun downloadKaraoke() = request(force = true, models = karaoke())
+
+    /** Whether [model] is verified on disk, without asking for it as [path] does. */
+    fun isReady(model: Model): Boolean = verifiedPathOrNull(model) != null
 
     /**
-     * Karaoke's model only, once this phone has turned out too slow for it: the space goes
-     * back and nothing fetches it again. Left alone while a download is running.
+     * The stem model only, once this phone has turned out too slow for it: the space goes
+     * back and nothing fetches it again (Karaoke goes on with the vocals alone). Left alone
+     * while a download is running.
      */
-    fun deleteKaraoke() {
+    fun deleteStems() {
         synchronized(lock) { if (working) return }
-        deleteModels(KARAOKE, settle = true)
+        deleteModels(listOf(STEMS), settle = true)
     }
 
     /** Deletes every downloadable model and its partials; bundled analysis assets stay ready. */

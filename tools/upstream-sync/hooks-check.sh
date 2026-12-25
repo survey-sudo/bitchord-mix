@@ -9,7 +9,7 @@ while IFS='|' read -r id file min; do
   n=$(grep -c "FORK-HOOK($id)" "$file" 2>/dev/null || true)
   if [ "${n:-0}" -ge "$min" ]; then echo "ok   $id ($file: $n)"; else echo "LOST $id ($file: ${n:-0} < $min)"; FAIL=1; fi
 done < tools/upstream-sync/hooks.txt
-if grep -rqs "kushagrasinghx/BitChord/releases" app/src/main/java/com/music/bitchord/data 2>/dev/null; then
+if grep -rqsE "(kushagrasinghx|TeamBitChord)/BitChord/releases" app/src/main/java/com/music/bitchord/data 2>/dev/null; then
   echo "WARN updater may point at upstream releases (grep kushagrasinghx/BitChord/releases): check the fork's update checker"
 fi
 # git grep omits untracked files and only checked two marker families. Scan the

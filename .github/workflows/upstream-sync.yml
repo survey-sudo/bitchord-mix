@@ -1,6 +1,6 @@
 name: Upstream sync
 
-# Watches kushagrasinghx/BitChord releases. When a new one appears:
+# Watches TeamBitChord/BitChord releases. When a new one appears:
 #  - clean merge  -> pushes sync/upstream-<tag> and opens a PR (android-ci runs on it)
 #  - conflicts    -> opens an issue with CONFLICTS + PORT_LIST for the devbox agent
 # Needs repo secret SYNC_TOKEN: a fine-grained PAT on THIS repo with Contents, Pull requests,
@@ -44,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag }}"
-          [ -n "$TAG" ] || TAG=$(gh api repos/kushagrasinghx/BitChord/releases/latest --jq .tag_name)
+          [ -n "$TAG" ] || TAG=$(gh api repos/TeamBitChord/BitChord/releases/latest --jq .tag_name)
           BASE=$(cat .upstream-base)
           echo "tag=$TAG"   >> "$GITHUB_OUTPUT"
           echo "base=$BASE" >> "$GITHUB_OUTPUT"

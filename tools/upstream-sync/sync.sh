@@ -11,7 +11,7 @@ cd "$(git rev-parse --show-toplevel)"
 KIT=tools/upstream-sync
 readlist() { grep -vE '^\s*(#|$)' "$1" || true; }
 
-git remote get-url upstream >/dev/null 2>&1 || git remote add upstream https://github.com/kushagrasinghx/BitChord.git
+git remote get-url upstream >/dev/null 2>&1 || git remote add upstream https://github.com/TeamBitChord/BitChord.git
 git fetch upstream --tags --force --prune --no-recurse-submodules
 git rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null || { echo "upstream tag $TAG not found"; exit 1; }
 BASE=$(cat .upstream-base 2>/dev/null || true)

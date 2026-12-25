@@ -1,4 +1,18 @@
-# Port list: upstream v1.10..v1.10.1 inside fork-owned paths
+# Port list: upstream v1.11.1..v1.12 inside fork-owned paths
+
+Upstream release `115cde8e5`. Fork baseline: `0dac2e5bc` (Build C). Method: the automix commits were
+reverted on a throwaway copy of upstream, that copy was merged, and the result recorded as a normal
+merge of the real v1.12 so the next merge base stays correct.
+
+| Commit | Disposition |
+| --- | --- |
+| `edca27c48`, `77e650daf` (automix rewrite) | **Not taken.** The fork keeps its own planner, loop mix, engine and Signalsmith sources. |
+| `9ee1c08a1` ("refrence") | **Not taken.** Search-and-replace of "octave" with "reference" in comments and names. |
+| `cbe7555da`, `109ba5b0d` (karaoke) | **Ported.** `AutomixModels`: karaoke uses the stem model or, on slower phones, the vocal model; `deleteStems`; `isReady(model)`. Verified-download and metered-consent rules are the fork's. |
+| Smart Track Buffering (`7747acfc8`..`24b5141c4`) | **Merged**, off by default as upstream. Two fork hooks: it stays idle while the fork engine plays, and never delays the next track's download while AutoMix is on. |
+| `7b2f5393a` (repo links) | **Merged**, except the update check, README download links and models address, which stay on the fork. |
+
+## Previous sync (v1.10 to v1.10.1)
 
 Upstream release: `f4170ce2e101b8550592bd301bc367dc74984a9a`. Fork baseline: `a1cde961`.
 Unlisted paths merge normally. The previous ledger is retained below for audit history.
