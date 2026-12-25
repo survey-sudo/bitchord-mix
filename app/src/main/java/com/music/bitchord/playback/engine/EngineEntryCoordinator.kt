@@ -146,9 +146,11 @@ internal class EngineMidSongSwitch(
 
             // Let the output latency converge over a continuous-play stretch (the engine is
             // silent at this stage; ExoPlayer keeps sounding). Head-minus-heard opens up to
-            // the true latency as the head runs past the post-flush backlog, so wait until
-            // the estimate stops moving (or the stretch is long enough to cover Bluetooth).
-            // Proceeding on timeout is fine either way: the estimate is then the HAL fallback.
+            // the true latency as the head runs past the post-flush backlog. 'Stable' only
+            // counts for timestamp-based estimates: the fallback estimate is constant by
+            // construction and would always look stable while timestamps are still coming.
+            // Otherwise wait for 500 ms of output (Media3's timestamp patience), then proceed
+            // on the reported/HAL fallback either way.
             var lastEstMs = -1L
             var stableSinceMs = System.currentTimeMillis()
             val stretchDeadline = System.currentTimeMillis() + maxOf(primeTimeoutMs * 2, 10_000L)
@@ -158,7 +160,8 @@ internal class EngineMidSongSwitch(
                 val estNow = next.outputLatencyMs
                 if (estNow != lastEstMs) { lastEstMs = estNow; stableSinceMs = nowMs }
                 if (next.outputStretchFrames >= OutputBuffering.LATENCY_STRETCH_FRAMES) break
-                if (next.outputStretchFrames >= OutputBuffering.LATENCY_SAMPLE_FRAMES &&
+                if (next.outputLatencyFromTimestamp &&
+                    next.outputStretchFrames >= OutputBuffering.LATENCY_SAMPLE_FRAMES &&
                     nowMs - stableSinceMs >= 100L) break
                 waitForSignal(25L, next, exo) {
                     next.outputLatencyMs != lastEstMs || prewarmFailed || !next.isPlaying ||

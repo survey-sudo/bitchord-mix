@@ -546,6 +546,9 @@ internal class EnginePlayer(
      */
     internal val outputLatencyMs: Long get() = (output?.latencyEstimateFrames ?: 0L) / 48
 
+    /** Whether [outputLatencyMs] currently comes from a real AudioTrack timestamp. */
+    internal val outputLatencyFromTimestamp: Boolean get() = output?.latencyFromTimestamp ?: false
+
     /** Device frames played continuously since the output's last flush/start (latency convergence stretch). */
     internal val outputStretchFrames: Long
         get() {

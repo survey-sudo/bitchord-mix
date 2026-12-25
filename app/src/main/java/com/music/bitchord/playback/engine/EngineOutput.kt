@@ -242,6 +242,9 @@ internal class EngineOutput(
     /** Converged output latency (head minus heard over a continuous stretch), else the HAL estimate. */
     @Volatile var latencyEstimateFrames: Long = OutputBuffering.DEFAULT_HAL_FRAMES.toLong()
         private set
+    /** Whether the current [latencyEstimateFrames] sample came from a real timestamp (not the fallback). */
+    @Volatile var latencyFromTimestamp: Boolean = false
+        private set
     /** Underruns of the engine's AudioTrack, counted once however many writer threads have come and gone. */
     val underruns: Int get() = ledger.total
     /** What the writer saw the last time it found a new underrun: ms since its previous pass, and ms of audio the
@@ -370,6 +373,12 @@ internal class EngineOutput(
         return start
     }
 
+    /** Device-reported latency minus the buffer (Media3's fallback when timestamps never arrive), or null. */
+    private fun reportedLatencyFrames(track: AudioTrack): Long? = runCatching {
+        val ms = AudioTrack::class.java.getMethod("getLatency").invoke(track) as? Int ?: return null
+        (ms.toLong() * 48L - track.bufferSizeInFrames.toLong()).coerceAtLeast(0L)
+    }.getOrNull()
+
     private fun queryHalFrames(): Int {
         val ctx = context ?: return OutputBuffering.DEFAULT_HAL_FRAMES
         return runCatching {
@@ -385,6 +394,7 @@ internal class EngineOutput(
         val halFrames = queryHalFrames()
         latencyFallbackFrames = halFrames.toLong()
         latencyEstimateFrames = halFrames.toLong()
+        latencyFromTimestamp = false
         val profile = OutputBuffering.trackProfileFor(
             routeKind,
             AudioTrack.getMinBufferSize(48000, mask, format),
@@ -401,6 +411,10 @@ internal class EngineOutput(
                 ledger.newDevice()
                 preferred?.let { device -> it.setPreferredDevice(device) }
                 val bufferFrames = it.bufferSizeInFrames
+                reportedLatencyFrames(it)?.let { reported ->
+                    latencyFallbackFrames = reported
+                    if (!latencyFromTimestamp) latencyEstimateFrames = reported
+                }
                 val limit = OutputBuffering.startThresholdFrames(ringFrames, bufferFrames).takeIf { frames -> frames > 0 }
                 val threshold = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     // Set the threshold explicitly even when the platform default is 0 (no threshold) or
@@ -484,19 +498,25 @@ internal class EngineOutput(
             // AudioTrack timestamp when it reports a sane reading, else the raw head minus
             // the output latency. Published before the presentation commit point below.
             val tsOk = runCatching { device.getTimestamp(timestampProbe) }.getOrDefault(false)
-            heardPlayed = if (tsOk && timestampProbe.nanoTime > 0L) {
-                (played - (low - timestampProbe.framePosition)).coerceIn(trackStartFrames, played)
+            val nowNs = System.nanoTime()
+            val fromTimestamp = tsOk && timestampProbe.nanoTime > 0L
+            heardPlayed = if (fromTimestamp) {
+                // The timestamp was valid at nanoTime, up to a mixer step ago: age it forward
+                // (Media3's AudioTimestampPoller does the same) or the latency reads too large.
+                val agedFrames = ((nowNs - timestampProbe.nanoTime).coerceAtLeast(0L) * 48L / 1_000_000L)
+                (played - (low - (timestampProbe.framePosition + agedFrames))).coerceIn(trackStartFrames, played)
             } else {
-                // No sane timestamp: estimate heard as the raw head minus one HAL buffer of
-                // pipeline latency (Media3 measures an equivalent latency reflectively).
+                // No sane timestamp: estimate heard as the raw head minus the output latency
+                // (reported latency minus buffer, else one HAL buffer; as Media3 falls back).
                 (played - latencyFallbackFrames).coerceAtLeast(trackStartFrames)
             }
             // Converged latency only reads true once the head has run past the backlog since
             // the flush; before that the delta is still opening up toward the true latency.
             // Sample from 100 ms of stretch on: the estimate then follows the delta up to
-            // convergence (callers wait for it to stop moving).
+            // convergence (callers wait for it to stop moving — only trusted from timestamps).
             if (played - trackStartFrames >= OutputBuffering.LATENCY_SAMPLE_FRAMES) {
                 latencyEstimateFrames = played - heardPlayed
+                latencyFromTimestamp = fromTimestamp
             }
             // Together: a reader must not pair the next song's frame with a head still before the boundary.
             source = own

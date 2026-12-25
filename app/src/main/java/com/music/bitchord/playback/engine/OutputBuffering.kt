@@ -60,8 +60,9 @@ internal object OutputBuffering {
     /** Typical HAL burst for 48 kHz stereo output; two bursts are 80 ms at 1_920 frames. */
     const val DEFAULT_HAL_FRAMES = 1_920 // 40.0 ms @ 48 kHz
 
-    /** Continuous-play frames after a flush before head-minus-heard reads as the true output latency. */
-    const val LATENCY_STRETCH_FRAMES = 14_400L // 300 ms @ 48 kHz
+    /** Continuous-play frames after a flush before head-minus-heard reads as the true output latency
+     *  (500 ms of output: covers latencies up to the 400 ms aim cap, and Media3's timestamp patience). */
+    const val LATENCY_STRETCH_FRAMES = 24_000L // 500 ms @ 48 kHz
 
     /** Stretch from which the head-minus-heard delta is sampled as the latency estimate (it then follows the delta up to convergence). */
     const val LATENCY_SAMPLE_FRAMES = 4_800L // 100 ms @ 48 kHz
