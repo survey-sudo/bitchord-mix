@@ -702,7 +702,9 @@ class EngineEntryCoordinatorTest {
             // Exo's position when that frame was delivered.
             val deliveredSinceFlush = maxOf(0L, rig.pushedSinceFlushAtCommit - Speaker.latencyFrames)
             val segmentStartIndex = rig.heardFrameIndexAtCommit - (2 * deliveredSinceFlush).toInt()
-            val expectedMs = exoPos - deliveredSinceFlush / 48.0
+            // Exo's would-be position when that first segment frame is delivered: it advances
+            // (latency - pushedSinceFlush) further frames between commit and that delivery.
+            val expectedMs = exoPos + (Speaker.latencyFrames - rig.pushedSinceFlushAtCommit) / 48.0
             val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), segmentStartIndex, (expectedMs * 48L).toLong(), 9_600)
             val pcmJumpMs = bestFrame / 48.0 - expectedMs
             assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms (repeat)".format(pcmJumpMs), abs(pcmJumpMs) <= 15.0)
@@ -727,7 +729,9 @@ class EngineEntryCoordinatorTest {
             val exoPos = rig.exoPosAtCommitMs!!
             val deliveredSinceFlush = maxOf(0L, rig.pushedSinceFlushAtCommit - Speaker.latencyFrames)
             val segmentStartIndex = rig.heardFrameIndexAtCommit - (2 * deliveredSinceFlush).toInt()
-            val expectedMs = exoPos - deliveredSinceFlush / 48.0
+            // Exo's would-be position when that first segment frame is delivered: it advances
+            // (latency - pushedSinceFlush) further frames between commit and that delivery.
+            val expectedMs = exoPos + (Speaker.latencyFrames - rig.pushedSinceFlushAtCommit) / 48.0
             val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), segmentStartIndex, (expectedMs * 48L).toLong(), 9_600)
             val pcmJumpMs = bestFrame / 48.0 - expectedMs
             assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms (repeat)".format(pcmJumpMs), abs(pcmJumpMs) <= 15.0)
