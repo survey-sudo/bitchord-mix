@@ -221,7 +221,8 @@ class WholeTrackPipeline(
             minSafeExitMs = structure?.minSafeExitMs ?: 0L,
             recommendedCueInMs = structure?.recommendedCueInMs ?: 0L,
             breathPocketsMs = breathPockets,
-            craft = craft,
+            craft = CraftMeasure.withMapDrops(craft, perceptionPcm.size, rate, refined, meter,
+                presence ?: FloatArray(0), heard, structure, map),
             craftBandFrames = refined.craftFrames.takeIf { craft != null },
         )
         val vocalSource = measured?.execution?.modelTag ?: "syvenu-fallback"

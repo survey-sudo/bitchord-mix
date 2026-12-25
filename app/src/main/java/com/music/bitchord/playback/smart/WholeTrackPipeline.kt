@@ -1143,6 +1143,7 @@ internal class WholeTrackPipeline(
         verifierSpectrogram = null
         val perceptionInput = perceptionPcm ?: featureSamples
             ?: return WholeTrack(empty(trackId, effectiveDuration, copy.provenance))
+        val perceptionSize = perceptionInput.size
         val perception = runCatching {
             measurePerceptionInternal(
                 trackId, perceptionInput,
@@ -1272,7 +1273,10 @@ internal class WholeTrackPipeline(
             recommendedCueInMs = perception?.structure?.recommendedCueInMs ?: 0L,
             lyricSpans = perception?.lyricSpans.orEmpty(),
             breathPocketsMs = perception?.breathPockets.orEmpty(),
-            craft = perception?.craft,
+            craft = perception?.let {
+                CraftMeasure.withMapDrops(it.craft, perceptionSize, perceptionRate, it.features,
+                    leading?.beatsPerBar ?: 4, vocalPresence50fps.toFloatArray(), it.heard, it.structure, structureMap)
+            },
             // Frames stay in memory only on the phone (consumed by CraftMeasure above); never persisted.
         )
         if (structureMap != null) {
