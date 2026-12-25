@@ -311,7 +311,15 @@ class EngineStemAttemptTransportTest {
                 r.await("a sounding mix to finish") {
                     r.player.currentMediaItem?.mediaId != sounding || r.player.mixTimeline?.running != true
                 }
-                if (r.player.currentPosition < 55_000) r.player.seekTo(55_000)
+                if (r.player.currentPosition < 55_000) {
+                    // A skip, queue edit or replan from act() may still be waiting for the engine's
+                    // next render to arm the new pair and issue its stem target. Fast-forwarding past
+                    // the cutoff first issues that target at 55 s and it legitimately misses; let the
+                    // pair arm and its stems finish at the current position before the jump.
+                    r.play("the current pair's script") { r.logged("SCRIPT_ARMED", r.player.generationNow()) > 0 }
+                    r.settle()
+                    r.player.seekTo(55_000)
+                }
             }
         }
         val from = r.player.currentMediaItem!!.mediaId
