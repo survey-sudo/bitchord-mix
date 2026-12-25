@@ -1760,9 +1760,21 @@ internal object ClubEnginePlanner {
         // The double drop lands each song's strongest verified drop (biggest sub-bass rise):
         // the two biggest drops collide. Weaker verified drops belong to the other arrival
         // moves; a second pairing of the same technique would only compete on score noise.
-        val verifiedOutByRise = if (trueDD) verifiedOutDrops.sortedByDescending {
-            ForbiddenFxGuard.doubleDropSubRiseDb(context.out, it) ?: 0f
-        }.take(1) else emptyList()
+        // P3: filter the outgoing drops to those still playable (exit at/after the trueDD
+        // floor, 12-bar tail inside the song) BEFORE take(1), so a strong-but-passed drop
+        // does not veto a usable later one after a seek or late re-plan.
+        val verifiedOutByRise = if (trueDD) {
+            val outBarMs = 240_000.0 / context.out.bpm
+            val ddFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS,
+                request.minExitMs ?: 0, previousHandoffExitFloorMs(request), absoluteExitFloor(context.out),
+                request.outDecodeRangeMs?.startMs ?: 0)
+            verifiedOutDrops.filter { payoff ->
+                payoff.timeMs - 8 * outBarMs >= ddFloor.toDouble() &&
+                    payoff.timeMs + 12 * outBarMs <= context.outEnd.toDouble()
+            }.sortedByDescending {
+                ForbiddenFxGuard.doubleDropSubRiseDb(context.out, it) ?: 0f
+            }.take(1)
+        } else emptyList()
         val verifiedInByRise = if (trueDD) verifiedInDrops.sortedByDescending {
             ForbiddenFxGuard.doubleDropSubRiseDb(context.incoming, it) ?: 0f
         }.take(1) else emptyList()
