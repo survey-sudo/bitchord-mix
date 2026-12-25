@@ -927,6 +927,9 @@ object AcousticMixVerifier {
         }
     }
 
+    /** Loop bounds are whole ms, so the last scheduled repeat may end a few ms after the beat it ends on. */
+    private const val SCHEDULE_END_SLACK_MS = 5.0
+
     internal fun gridKickLags(request: PlannerRequest, plan: TransitionPlanV1): List<Double> {
         val move = plan.choreography ?: return emptyList()
         val incomingBeat = 60_000.0 / (request.inTrack.bpm * move.incomingRate)
@@ -967,7 +970,7 @@ object AcousticMixVerifier {
         } else null
         return observations.takeWhile { time ->
             time <= bound && (loopReleaseMs == null || time < loopReleaseMs) &&
-                (scheduledEndMs == null || time < scheduledEndMs)
+                (scheduledEndMs == null || time < scheduledEndMs - SCHEDULE_END_SLACK_MS)
         }.mapNotNull { time ->
             val a = plan.outgoingRhythmAt(time)
             val b = plan.incomingAt(time)
@@ -975,8 +978,31 @@ object AcousticMixVerifier {
             val beatB = MusicalEventAlignment.detectedBeatAt(inn, b.toDouble(), request.inTrack.bpm) ?: return@mapNotNull null
             val inRate = tempoClock?.rate(DeckTarget.IN, time / 1000) ?: move.incomingRate
             val outRate = tempoClock?.rate(DeckTarget.OUT, time / 1000) ?: move.outgoingRate
-            (beatB - b) / inRate - (beatA - a) / outRate
+            // The kick about to sound may be the attack of the next scheduled repeat, not the source
+            // beat after this one: a beat observed just before a restart belongs to that restart.
+            val lagA = beatA - a.toDouble()
+            val restart = untilNextRepeatMs(plan, time)
+            val restartBeat = move.outgoingLoopStartSec?.times(1000)?.let { start ->
+                restart?.let { MusicalEventAlignment.detectedBeatAt(out, start, request.outTrack.bpm)?.let { b0 -> it + b0 - start } }
+            }
+            val nearestA = if (restartBeat != null && abs(restartBeat) < abs(lagA)) restartBeat else lagA
+            (beatB - b) / inRate - nearestA / outRate
         }.toList()
+    }
+
+    /** Source ms the outgoing deck still plays before its next scheduled repeat restarts; null when none follows. */
+    private fun untilNextRepeatMs(plan: TransitionPlanV1, mixMs: Double): Double? {
+        val move = plan.choreography ?: return null
+        val lens = move.loopRepeatLensSec?.takeIf { it.isNotEmpty() } ?: return null
+        val start = move.outgoingLoopStartSec?.times(1000) ?: return null
+        val clock = BlendTempoClock.from(plan) ?: return null
+        var left = plan.frozenExitMs + clock.advance(DeckTarget.OUT, mixMs / 1000) * 1000 - start
+        if (left < 0) return null
+        for ((index, len) in lens.withIndex()) {
+            if (left < len * 1000) return if (index < lens.lastIndex) len * 1000 - left else null
+            left -= len * 1000
+        }
+        return null
     }
 
     private fun Double?.orDefault(fallback: Double): Double = this ?: fallback
