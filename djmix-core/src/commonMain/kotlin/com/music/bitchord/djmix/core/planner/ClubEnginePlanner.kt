@@ -1665,6 +1665,49 @@ internal object ClubEnginePlanner {
         return keys?.qualify(guarded) ?: guarded
     }
 
+    /**
+     * Local tempo around a verified drop: robust line fit of beatsMs over the 48 beats
+     * after the drop, beats numbered by rounding to the median interval so a missing
+     * beat does no harm. Used only when it differs from the stored whole-song bpm by
+     * more than the .05% deadband and less than 1%, with a regular grid; otherwise the
+     * stored bpm stands (steady songs move by nothing).
+     */
+    private fun localTempoBpm(track: TrackAnalysisV3, dropMs: Long): Double {
+        val stored = track.bpm
+        if (stored <= 1.0 || dropMs < 0) return stored
+        val windowMs = 48 * 60_000.0 / stored
+        val beats = track.beatsMs.filter { it.toDouble() in dropMs.toDouble()..(dropMs + windowMs) }
+        if (beats.size < 24) return stored
+        val intervals = beats.zipWithNext { a, b -> (b - a).toDouble() }.filter { it > 0.0 }.sorted()
+        if (intervals.size < 12) return stored
+        val median = intervals[intervals.size / 2]
+        if (median <= 0.0) return stored
+        val xs = beats.map { (it - beats.first()).toDouble() / median }
+        val n = beats.size.toDouble()
+        val meanX = xs.average()
+        val meanY = beats.map { it.toDouble() }.average()
+        var sxy = 0.0
+        var sxx = 0.0
+        for (i in beats.indices) {
+            val dx = xs[i].roundToLong().toDouble() - meanX
+            sxy += dx * (beats[i] - meanY)
+            sxx += dx * dx
+        }
+        if (sxx <= 0.0) return stored
+        val slope = sxy / sxx
+        if (slope <= 0.0) return stored
+        // Regularity: every beat within a quarter interval of the fit.
+        var maxResidual = 0.0
+        for (i in beats.indices) {
+            val predicted = meanY + slope * (xs[i].roundToLong() - meanX)
+            maxResidual = maxOf(maxResidual, abs(beats[i] - predicted))
+        }
+        if (maxResidual > median * .25) return stored
+        val local = 60_000.0 / slope
+        val relDiff = abs(local - stored) / stored
+        return if (relDiff > .0005 && relDiff < .01) local else stored
+    }
+
     private fun place(
         request: PlannerRequest,
         recipe: RecipeCatalogEntry,
@@ -1749,8 +1792,15 @@ internal object ClubEnginePlanner {
                 establishedMove.splitTimelineLoopCarry || established?.recipeParams?.get("beatRollSafe") == 1.0)) return established
         val move = if (trueDD) {
             val fold = TempoBridgePlanner.octaveFold(context.out.bpm, context.incoming.bpm)
-            val sharedBpm = context.out.bpm
-            val inRate = sharedBpm / (context.incoming.bpm * fold)
+            // Match B to A's tempo AT the drop, not its whole-song average: a song whose
+            // local tempo differs by ~0.25% otherwise drifts 30-50ms over the 12-bar carry.
+            // Playback tracking pulls B back to the overlapBpm grid, so both numbers move.
+            val outLocalBpm = verifiedOutByRise.firstOrNull()?.let { localTempoBpm(context.out, it.timeMs) }
+                ?: context.out.bpm
+            val inLocalBpm = verifiedInByRise.firstOrNull()?.let { localTempoBpm(context.incoming, it.timeMs) }
+                ?: context.incoming.bpm
+            val sharedBpm = outLocalBpm
+            val inRate = sharedBpm / (inLocalBpm * fold)
             Vc108Choreography(DjTechnique.DOUBLE_DROP, outgoingRate = 1.0, incomingRate = inRate,
                 approachSeconds = 0.0,
                 tempoGlide = SharedTempoGlide(sharedBpm, outgoingRate = 1.0, incomingRate = inRate,
@@ -1766,7 +1816,7 @@ internal object ClubEnginePlanner {
         val out = context.out
         val incoming = context.incoming
         val fading = context.fading
-        val beat = if (duringBlend) 60_000 / move.tempoGlide!!.overlapBpm else
+        val beat = if (trueDD) 60_000 / move.tempoGlide!!.overlapBpm else if (duringBlend) 60_000 / move.tempoGlide!!.overlapBpm else
             60_000 / out.bpm.takeIf { it > 1 }.orDefault(120.0) / move.outgoingRate
         val incomingBeat = 60_000 / incoming.bpm.takeIf { it > 1 }.orDefault(120.0) / move.incomingRate
         val incomingNativeBeat = incomingBeat * move.incomingRate

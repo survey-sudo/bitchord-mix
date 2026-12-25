@@ -68,6 +68,22 @@ class TrueDoubleDropPlannerTest {
         ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
             .firstOrNull { it.choreography?.technique == DjTechnique.DOUBLE_DROP }
 
+    @Test fun localTempoAfterTheDropDrivesTheSharedRate() {
+        // A runs 0.25% slower after its drop than its stored average: B must match the
+        // local tempo (overlapBpm and inRate), or the drums drift ~35ms over 12 bars.
+        val base = track("a", 120.0, payoffBar = 90)
+        val payoffMs = base.downbeatsMs[90]
+        val drifted = base.copy(beatsMs = base.beatsMs.map { b ->
+            if (b <= payoffMs) b else payoffMs + ((b - payoffMs) * 1.0025).roundToLong()
+        })
+        val plan = assertNotNull(doubleDrop(request(out = drifted)))
+        val glide = assertNotNull(assertNotNull(plan.choreography).tempoGlide)
+        assertTrue(abs(glide.overlapBpm - 120.0 / 1.0025) < .15,
+            "shared tempo follows A's local after-drop tempo: ${glide.overlapBpm}")
+        assertTrue(abs(glide.incomingRate - (120.0 / 1.0025) / 126.0) < .002,
+            "incoming rate follows the local ratio: ${glide.incomingRate}")
+    }
+
     @Test fun clashingKeysPairProducesTheClashStampedShape() {
         val request = request(
             out = track("a", 120.0, payoffBar = 90, key = "8A"),
