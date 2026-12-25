@@ -278,11 +278,25 @@ internal object MaestroJointRanker {
         val readyByPlan = if (readiness == null) emptyMap() else ranked.associate { (plan, _) ->
             plan to (!needsStems(plan) || readiness.ready(plan))
         }
-        val executable = if (readiness == null) ranked else ranked.filter { (plan, _) ->
+        val readyExecutable = if (readiness == null) ranked else ranked.filter { (plan, _) ->
             val ok = readyByPlan.getValue(plan)
             if (!ok) trace?.reject(plan, "stems-not-ready")
             ok
         }
+        // Repeat spacing for the stamped double drop: a recent DOUBLE_DROP holds a
+        // stamped plan back when a non-stamped plan fits nearly as well. Removed
+        // BEFORE craftOrder (removing it after ordering exposes the un-promoted
+        // list instead of the long blend). Soft cooldown, not a ban: it still
+        // plays when nothing else fits within tolerance.
+        val executable = if (DjTechnique.DOUBLE_DROP in recent) {
+            val bestNonStampedFit = readyExecutable
+                .filter { it.first.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] != 1.0 }
+                .maxOfOrNull { it.second.fit }
+            if (bestNonStampedFit == null) readyExecutable else readyExecutable.filter { (plan, score) ->
+                plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] != 1.0 ||
+                    score.fit - bestNonStampedFit > policy.scoreTolerance
+            }.ifEmpty { readyExecutable }
+        } else readyExecutable
         val recentRecipes = SessionPacer.recentRecipes(request)
         fun afterVariety(entries: List<Pair<TransitionPlanV1, CandidateScore>>): List<Pair<TransitionPlanV1, CandidateScore>> {
             val distinct = entries.distinctBy { (plan, _) ->
