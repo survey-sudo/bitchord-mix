@@ -52,6 +52,8 @@ internal object Speaker {
 
     /** Heard frame position (what Media3's AudioTrackPositionTracker reports): raw head minus output latency. */
     @Synchronized fun heardPosition(): Long = maxOf(0L, played - latencyFrames)
+    /** Frames pushed into the DAC delay line since the last flush (0 right after one). */
+    @Synchronized fun pushedSinceFlush(): Long = delayPushed
     @Synchronized fun write(data: FloatArray, offset: Int, floats: Int): Int {
         writer = Thread.currentThread()
         val frames = minOf(floats / 2, CAPACITY - queued)

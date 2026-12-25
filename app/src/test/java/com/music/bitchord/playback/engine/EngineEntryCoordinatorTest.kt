@@ -697,12 +697,14 @@ class EngineEntryCoordinatorTest {
             assertTrue("raw commit diff ${rig.commitPosDiffMs}ms does not lead by the 100ms output latency",
                 rig.commitPosDiffMs in 80L..120L)
             val exoPos = rig.exoPosAtCommitMs!!
-            // The tap frame at the commit index is pre-flush audio when the last seek landed
-            // within the latency window of the commit; the frame the listener actually hears
-            // at the commit instant is latencyFrames later in the tap.
-            val heardIndexAtCommit = rig.heardFrameIndexAtCommit + (2 * Speaker.latencyFrames).toInt()
-            val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), heardIndexAtCommit, (exoPos * 48L).toLong(), 9_600)
-            val pcmJumpMs = bestFrame / 48.0 - exoPos
+            // First frame of the final segment in the tap (commit index minus what this
+            // segment already delivered before the commit instant). Its source must match
+            // Exo's position when that frame was delivered.
+            val deliveredSinceFlush = maxOf(0L, rig.pushedSinceFlushAtCommit - Speaker.latencyFrames)
+            val segmentStartIndex = rig.heardFrameIndexAtCommit - (2 * deliveredSinceFlush).toInt()
+            val expectedMs = exoPos - deliveredSinceFlush / 48.0
+            val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), segmentStartIndex, (expectedMs * 48L).toLong(), 9_600)
+            val pcmJumpMs = bestFrame / 48.0 - expectedMs
             assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms (repeat)".format(pcmJumpMs), abs(pcmJumpMs) <= 15.0)
         } finally {
             rig.close()
@@ -723,9 +725,11 @@ class EngineEntryCoordinatorTest {
             assertTrue("raw commit diff ${rig.commitPosDiffMs}ms does not lead by the ~40ms HAL fallback latency",
                 rig.commitPosDiffMs in 25L..55L)
             val exoPos = rig.exoPosAtCommitMs!!
-            val heardIndexAtCommit = rig.heardFrameIndexAtCommit + (2 * Speaker.latencyFrames).toInt()
-            val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), heardIndexAtCommit, (exoPos * 48L).toLong(), 9_600)
-            val pcmJumpMs = bestFrame / 48.0 - exoPos
+            val deliveredSinceFlush = maxOf(0L, rig.pushedSinceFlushAtCommit - Speaker.latencyFrames)
+            val segmentStartIndex = rig.heardFrameIndexAtCommit - (2 * deliveredSinceFlush).toInt()
+            val expectedMs = exoPos - deliveredSinceFlush / 48.0
+            val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), segmentStartIndex, (expectedMs * 48L).toLong(), 9_600)
+            val pcmJumpMs = bestFrame / 48.0 - expectedMs
             assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms (repeat)".format(pcmJumpMs), abs(pcmJumpMs) <= 15.0)
         } finally {
             rig.close()
@@ -1828,6 +1832,7 @@ class EngineEntryCoordinatorTest {
         val builtEngines = CopyOnWriteArrayList<EnginePlayer>()
         var exoPauseCallsBeforeCommit = -1
         var commitPosDiffMs = Long.MAX_VALUE
+        var pushedSinceFlushAtCommit = 0L
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         val notes = CopyOnWriteArrayList<String>()
         val statuses = CopyOnWriteArrayList<String>()
@@ -2040,6 +2045,7 @@ class EngineEntryCoordinatorTest {
                                 exoPosAtCommitMs = exoPlayer.currentPosition.toDouble()
                                 savedExoVolumeAtCommit = savedVolume
                                 heardFrameIndexAtCommit = heardPcm.size
+                                pushedSinceFlushAtCommit = Speaker.pushedSinceFlush()
                                 fakeExoState.tornDown = true
                                 next.volume = savedVolume
                                 activeEngine = next
