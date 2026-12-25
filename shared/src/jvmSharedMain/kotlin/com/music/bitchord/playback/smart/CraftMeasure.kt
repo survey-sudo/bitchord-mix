@@ -11,6 +11,7 @@ import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.playback.smart.structure.SectionMap
 import com.music.bitchord.playback.smart.structure.TrackStructureResult
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 /** Feeds the perception stage's own grid, chroma, voice curve and section evidence to [CraftFeatureExtractor]. */
 object CraftMeasure {
@@ -18,17 +19,22 @@ object CraftMeasure {
     /**
      * Cache-invalidation tag: raise it when stored bar-level craft features must be recomputed.
      * vc173-craft2: riser-chop schedule + reserved slot + attack/drop detector changes
-     * since vc168-craft1. Rows stamped older are refreshed from their stored
+     * since vc168-craft1. craft3: landings also scored with the song map's own drops. Rows stamped older are refreshed from their stored
      * perception output ([refresh]) instead of re-analysed wholesale.
      */
-    const val VERSION: String = "vc173-craft2"
+    const val VERSION: String = "vc173-craft3"
 
     /** Null when the song has no whole-file 4/4 grid; a failure here must never fail the analysis. */
     fun measure(
         pcm: FloatArray, rate: Int, grid: NativeTrackDsp.Perception, beatsPerBar: Int, vocal: FloatArray,
         heard: SectionMap?, structure: TrackStructureResult?,
     ): CraftFeaturesV1? = runCatching {
-        val marks = heard?.spans.orEmpty().map { span ->
+        val marks = liveMarks(heard, structure)
+        CraftFeatureExtractor.extract(pcm, rate, grid.beatsMs, grid.downbeatsMs, beatsPerBar, grid.chroma, vocal, marks, grid.craftFrames)
+    }.getOrNull()
+
+    private fun liveMarks(heard: SectionMap?, structure: TrackStructureResult?): List<Mark> =
+        heard?.spans.orEmpty().map { span ->
             Mark(span.startMs, when (span.kind) {
                 SectionKind.CHORUS -> Hint.CHORUS
                 SectionKind.DROP -> Hint.DROP
@@ -42,8 +48,32 @@ object CraftMeasure {
                 else -> null
             }, span.confidence * .5f)
         }
-        CraftFeatureExtractor.extract(pcm, rate, grid.beatsMs, grid.downbeatsMs, beatsPerBar, grid.chroma, vocal, marks, grid.craftFrames)
-    }.getOrNull()
+
+    /**
+     * Scores the landings again once the song map exists. [measure] runs before the map and so never sees
+     * the drops the map finds by the bass itself; a stored row re-crafted offline does see them, which made
+     * the same song a verified drop on the desktop and none on the phone. Only the payoffs change: phrases,
+     * loops and levels stay as measured. Needs no PCM, only the band frames still held by [grid]; without
+     * them, or without map drops, [craft] comes back untouched.
+     */
+    fun withMapDrops(
+        craft: CraftFeaturesV1?, pcmSize: Int, rate: Int, grid: NativeTrackDsp.Perception, beatsPerBar: Int,
+        vocal: FloatArray, heard: SectionMap?, structure: TrackStructureResult?, map: SongMap?,
+    ): CraftFeaturesV1? {
+        if (craft == null || map == null || rate <= 0) return craft
+        val frames = grid.craftFrames ?: return craft
+        val mapDrops = (map.drops.toList() + map.structure?.let { v2 -> v2.drops.map { v2.barTime(it.bar) } }.orEmpty())
+            .filter { it.isFinite() && it >= 0.0 }.map { (it * 1000.0).roundToLong() }.distinct()
+        if (mapDrops.isEmpty()) return craft
+        return runCatching {
+            CraftFeatureExtractor.extractStored(
+                pcmSize * 1000L / rate, rate, grid.beatsMs, grid.downbeatsMs, beatsPerBar, grid.chroma, vocal,
+                // Last, so a drop the map proves wins over a softer label on the same bar.
+                liveMarks(heard, structure) + mapDrops.map { Mark(it, Hint.DROP) }, frames,
+            )?.takeIf { it.barStartMs == craft.barStartMs }
+                ?.let { craft.copy(payoff = it.payoff, payoffs = it.payoffs) }
+        }.getOrNull() ?: craft
+    }
 
     /**
      * Refreshes only the loop set of a stored row's craft block, using the new
