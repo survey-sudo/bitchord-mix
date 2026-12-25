@@ -43,15 +43,23 @@ internal object Speaker {
     @Volatile var latencyFrames: Long = 0
     /** When false, getTimestamp reports no valid timestamp and callers must use the latency fallback. */
     @Volatile var timestampValid = true
+    /** Timestamps only become valid once this many frames have played (late-reporting outputs). */
+    @Volatile var timestampValidFromPlayed: Long = 0
+    /** Reported timestamp age in ms: framePosition is the heard position that long ago. */
+    @Volatile var timestampAgeMs: Long = 0
+    /** Playback head steps: getPlaybackHeadPosition rounds down to this multiple (mixer step). */
+    @Volatile var headStepFrames: Long = 0
 
     @Synchronized fun reset() {
         queued = 0; read = 0; played = 0; playing = false; stalled = false; heard = { _, _ -> }
         writeDelayMs = 0; latencyFrames = 0; timestampValid = true
+        timestampValidFromPlayed = 0; timestampAgeMs = 0; headStepFrames = 0
         delayQueue.clear(); delayPushed = 0; delayDelivered = 0
     }
 
     /** Heard frame position (what Media3's AudioTrackPositionTracker reports): raw head minus output latency. */
     @Synchronized fun heardPosition(): Long = maxOf(0L, played - latencyFrames)
+    @Synchronized fun playedFrames(): Long = played
     /** Frames pushed into the DAC delay line since the last flush (0 right after one). */
     @Synchronized fun pushedSinceFlush(): Long = delayPushed
     @Synchronized fun write(data: FloatArray, offset: Int, floats: Int): Int {
@@ -91,7 +99,11 @@ internal object Speaker {
         queued = 0; read = 0; played = 0; writer = Thread.currentThread()
         delayQueue.clear(); delayPushed = 0; delayDelivered = 0
     }
-    @Synchronized fun head(): Int { seen = moved; return played.toInt() }
+    @Synchronized fun head(): Int {
+        seen = moved
+        val step = headStepFrames
+        return (if (step > 0) played / step * step else played).toInt()
+    }
     @Synchronized fun isPlaying() = playing
     @Synchronized fun queued() = queued
 
@@ -143,10 +155,14 @@ internal class FakeSpeakerTrack {
     @Implementation fun getPlaybackHeadPosition(): Int = Speaker.head()
     @Implementation fun getTimestamp(out: AudioTimestamp): Boolean {
         val heard = Speaker.heardPosition()
-        out.framePosition = heard
-        out.nanoTime = if (Speaker.timestampValid && heard > 0) System.nanoTime() else 0L
-        return Speaker.timestampValid && heard > 0
+        val valid = Speaker.timestampValid && heard > 0 && Speaker.playedFrames() >= Speaker.timestampValidFromPlayed
+        val ageFrames = Speaker.timestampAgeMs * 48L
+        out.framePosition = maxOf(0L, heard - ageFrames)
+        out.nanoTime = if (valid) System.nanoTime() - Speaker.timestampAgeMs * 1_000_000L else 0L
+        return valid
     }
+    /** Reported device latency incl. one buffer (48_000 frames), as Media3's reflective read sees it. */
+    @Implementation fun getLatency(): Int = (Speaker.latencyFrames / 48L + 1_000L).toInt()
     @Implementation fun getBufferSizeInFrames(): Int = 48_000
     @Implementation fun getBufferCapacityInFrames(): Int = 48_000
     @Implementation fun getStartThresholdInFrames(): Int = 480

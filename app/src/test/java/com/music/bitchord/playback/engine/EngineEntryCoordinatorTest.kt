@@ -79,7 +79,7 @@ import org.robolectric.annotation.ConscryptMode
  * planId and generation, native HANDOVER event, no safety net, no fallback).
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], application = Application::class, manifest = Config.NONE, shadows = [FakeSpeakerTrack::class])
+@Config(sdk = [34], application = Application::class, manifest = Config.NONE, shadows = [FakeSpeakerTrack::class, FakeAudioManager::class])
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class EngineEntryCoordinatorTest {
     private companion object { const val FRAMES: Long = 2_880_000L }
@@ -297,7 +297,7 @@ class EngineEntryCoordinatorTest {
                     targetMediaId = target, currentMediaId = exo.items.getOrNull(exo.index)?.mediaId,
                     controllerReady = true, legacyPhase = phase, versionSwapActive = false, speakersActive = false,
                     itemAudibleMs = if (!allowAudible && !directEntryAllowed(
-                            exo.posMs, exo.playing, exo.playWhenReady, exo.heardPastGrace,
+                            exo.posMs, exo.playing, exo.playWhenReady, exo.heardPastGraceNow(),
                         )) exo.posMs else null,
                 ))
             },
@@ -765,6 +765,291 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    /** Source jump at the splice: first final-segment tap frame vs Exo's position when it was delivered. */
+    private fun segmentSpliceJumpMs(rig: Rig): Double {
+        val exoPos = rig.exoPosAtCommitMs!!
+        val deliveredSinceFlush = maxOf(0L, rig.pushedSinceFlushAtCommit - Speaker.latencyFrames)
+        val segmentStartIndex = rig.heardFrameIndexAtCommit - (2 * deliveredSinceFlush).toInt()
+        val expectedMs = exoPos + (Speaker.latencyFrames - rig.pushedSinceFlushAtCommit) / 48.0
+        val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), segmentStartIndex, (expectedMs * 48L).toLong(), 9_600)
+        return bestFrame / 48.0 - expectedMs
+    }
+
+    @Test fun pausedHeardSongSurvivesQueueEditRemoval() {
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("eb"), rig.item("ea")), startIndex = 1, startPos = 30_000L)
+            rig.fakeExoState.advanceFrames(48_000) // sounding past the grace in this load
+            rig.fakeExoState.pause()
+            rig.fakeExoState.removeAt(0) // earlier song removed while paused: index 1 -> 0
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(40)
+            assertNull("really-heard paused song must not direct-enter after a queue edit", rig.activeEngine)
+            assertEquals(0, rig.directCalls)
+
+            rig.fakeExoState.playing = true
+            rig.fakeExoState.playWhenReady = true
+            c.wake()
+            rig.pumpUntil("mid-song takeover once played", maxTicks = 1_200) { rig.activeEngine != null }
+            assertTrue(rig.fakeExoState.tornDown)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun lateTimestampLatencyConvergesAt180ms() {
+        val rig = Rig()
+        try {
+            rig.trackHeardPcm = true
+            Speaker.latencyFrames = 8_640 // 180 ms
+            Speaker.timestampValidFromPlayed = 14_400 // timestamps only after 300 ms of output
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over", maxTicks = 1_500) { rig.activeEngine != null }
+            rig.pumpUntil("post-commit PCM heard", maxTicks = 300) { rig.heardFramesAfterCommit() >= 24_000L }
+            assertTrue("raw commit diff ${rig.commitPosDiffMs}ms does not lead by the 180ms latency",
+                rig.commitPosDiffMs in 160L..200L)
+            val jump = segmentSpliceJumpMs(rig)
+            assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms (repeat)".format(jump), abs(jump) <= 15.0)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun neverTimestampUsesReportedLatencyAt250ms() {
+        val rig = Rig()
+        try {
+            rig.trackHeardPcm = true
+            Speaker.timestampValid = false
+            Speaker.latencyFrames = 12_000 // 250 ms true latency; getLatency shadow reports it + buffer
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over", maxTicks = 1_500) { rig.activeEngine != null }
+            rig.pumpUntil("post-commit PCM heard", maxTicks = 300) { rig.heardFramesAfterCommit() >= 24_000L }
+            assertTrue("raw commit diff ${rig.commitPosDiffMs}ms does not lead by the reported 250ms latency",
+                rig.commitPosDiffMs in 230L..270L)
+            val jump = segmentSpliceJumpMs(rig)
+            assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms (repeat)".format(jump), abs(jump) <= 15.0)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun agedTimestampDoesNotInflateLatency() {
+        val rig = Rig()
+        try {
+            rig.trackHeardPcm = true
+            Speaker.latencyFrames = 2_880 // 60 ms
+            Speaker.timestampAgeMs = 20 // reported position is 20 ms old
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over", maxTicks = 1_500) { rig.activeEngine != null }
+            rig.pumpUntil("post-commit PCM heard", maxTicks = 300) { rig.heardFramesAfterCommit() >= 24_000L }
+            assertTrue("raw commit diff ${rig.commitPosDiffMs}ms inflated by timestamp age (true latency 60ms)",
+                rig.commitPosDiffMs in 45L..75L)
+            val jump = segmentSpliceJumpMs(rig)
+            assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms".format(jump), abs(jump) <= 15.0)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun rampVolumesSumToOne() {
+        val rig = Rig()
+        try {
+            val sums = CopyOnWriteArrayList<Float>()
+            rig.fakeExoState.onVolumeChanged = { exoV ->
+                if (!rig.fakeExoState.tornDown) sums += exoV + (rig.lastSwitchEngine?.volume ?: 0f)
+            }
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over", maxTicks = 1_500) { rig.activeEngine != null }
+            assertTrue("ramp never sampled: $sums", sums.isNotEmpty())
+            val maxSum = sums.maxOrNull()!!
+            assertTrue("same-song ramp gains sum to $maxSum (level rise)", maxSum <= 1.02f)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun focusLossKeepsEngineRequestForResumeOnGain() {
+        FakeAudioManager.reset()
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            rig.rampHook = { FakeAudioManager.deliverTransientLoss() }
+            c.start("ea", 0)
+            rig.pumpFineUntil(30_000) { rig.midSongInFlight == 0 && rig.lastSwitchEngine != null }
+            rig.pumpTicks(20)
+            assertNull(rig.activeEngine)
+            assertFalse("Exo must be silent after the missed loss", rig.fakeExoState.playing)
+            assertTrue("engine focus request must stay registered for resume, stack=${FakeAudioManager.stack.size}",
+                FakeAudioManager.stack.isNotEmpty())
+            FakeAudioManager.deliverGain()
+            rig.pumpTicks(5)
+            assertTrue("Exo resumes on the real gain", rig.fakeExoState.playWhenReady)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun joinSurvivesSecondWakeDuringRampSeekToStart() {
+        val rig = Rig()
+        try {
+            val gate = newDecodeGate()
+            rig.decodeGate = gate
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            rig.fakeExoState.advanceFrames(48_000) // heard past grace (restart protection applies)
+            val c = rig.coordinator()
+            rig.rampHook = {
+                // Previous-as-restart inside the ramp: discontinuity + state + isPlaying wakes.
+                rig.fakeExoState.userSeekTo(0L)
+                c.cancelForTransition()
+                c.wake()
+                c.wake()
+                c.wake()
+            }
+            c.start("ea", 0)
+            rig.pumpTicks(15)
+            gate.countDown()
+            rig.decodeGate = null
+            rig.pumpUntil("takeover after restart seek", maxTicks = 2_000) { rig.activeEngine != null }
+            assertEquals("restart during ramp must not direct-enter", 0, rig.directCalls)
+            assertTrue("every build after the first must happen only after prior releases: ${rig.buildReleaseSnapshots}",
+                rig.buildReleaseSnapshots.size >= 2 && rig.buildReleaseSnapshots.drop(1).all { snap -> snap.all { it } })
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun betterCopyArrivingDuringTapeCheckBlocksDirectEntry() {
+        val rig = Rig()
+        try {
+            rig.canMidSongRenditionFlag = true
+            rig.preflightHook = {
+                rig.canMidSongRenditionFlag = false // a better copy lands while checkTape runs
+                null
+            }
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 100L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(40)
+            assertNull("late better copy must block the direct entry", rig.activeEngine)
+            assertEquals(0, rig.directCalls)
+            assertTrue(rig.notes.any { it.contains("source_rendition") })
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun sleepTimerOnOffDuringWarmupRestagesNextSong() {
+        val rig = Rig()
+        try {
+            rig.sleepAfterTrack = false
+            val gate = newDecodeGate()
+            rig.decodeGate = gate
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            var fired = false
+            rig.rampHook = {
+                fired = true
+                rig.sleepAfterTrack = false // turned off again before commit
+            }
+            c.start("ea", 0)
+            rig.pumpTicks(15) // switch built, decode still gated: timer capture already done (off)
+            rig.sleepAfterTrack = true // on during warm-up: stage() must block (and remember)
+            gate.countDown()
+            rig.decodeGate = null
+            rig.pumpFineUntil(30_000) { fired || rig.activeEngine != null }
+            assertTrue("ramp phase was never reached", fired)
+            rig.pumpUntil("engine takeover", maxTicks = 1_500) { rig.activeEngine != null }
+            rig.pumpUntil("next song staged after commit replay", maxTicks = 1_500) {
+                rig.activeEngine!!.upcomingMix != null
+            }
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun skipBackToFailedSongGetsFreshFaultBudget() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val exo = FakeExoState().also { it.setQueue(listOf(item("ea"), item("eb")), 0, 2_000L) }
+        var midCalls = 0
+        val c = EngineEntryCoordinator(
+            scope = scope, exoProvider = { exo.proxy() }, canConsiderEntry = { true },
+            verdictFor = { _, allowAudible ->
+                if (allowAudible) EngineEntryVerdict.ALLOWED else EngineEntryVerdict("exo_audible(2000)", false)
+            },
+            preflight = { _, _ -> null }, streamAllowed = { true }, canMidSongRendition = { true },
+            directEnter = { null },
+            midSongEnter = { _, _ -> midCalls++; "position_not_aligned" },
+            note = { _, _, _, _ -> }, onStatus = {}, qualityChanges = MutableSharedFlow(),
+        )
+        try {
+            c.start("ea", 0)
+            // Drive the first visit to the cap of 3 (in-job retries + wakes).
+            var guard = 0
+            while (midCalls < 3 && guard < 600) {
+                c.wake()
+                looper.idleFor(Duration.ofMillis(20))
+                Thread.sleep(2)
+                guard++
+            }
+            assertEquals(3, midCalls)
+            // Leave by a skip/discontinuity, then come back the same way.
+            exo.setQueue(listOf(item("eb"), item("ea")), 0, 2_000L)
+            exo.userSeekTo(1_000L)
+            c.wake()
+            exo.setQueue(listOf(item("ea"), item("eb")), 0, 2_000L)
+            exo.userSeekTo(1_000L)
+            c.wake()
+            guard = 0
+            while (midCalls < 4 && guard < 600) {
+                looper.idleFor(Duration.ofMillis(20))
+                Thread.sleep(2)
+                guard++
+            }
+            assertEquals("returning by skip must get a fresh fault budget", 4, midCalls)
+        } finally {
+            c.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test fun liveStartGateHeld20sStillTakeover() {
+        val rig = Rig()
+        try {
+            val gate = newDecodeGate()
+            rig.decodeGate = gate
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpTicks(15)
+            assertNotNull(rig.lastSwitchEngine)
+            repeat(20) {
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+                rig.pumpTicks(1)
+            }
+            gate.countDown()
+            rig.decodeGate = null
+            rig.pumpUntil("takeover after long gated decode", maxTicks = 2_000) { rig.activeEngine != null }
+            assertTrue(rig.fakeExoState.tornDown)
+            assertSingleAudibleOwner(rig)
+        } finally {
+            rig.close()
+        }
+    }
+
     // ---- Q3: order near planned mix / end of song ----
 
     @Test fun nearSongEndNeverStartsMidSongTakeoverAndLeavesExoBoundaryIntact() {
@@ -1130,7 +1415,7 @@ class EngineEntryCoordinatorTest {
         val rig = Rig()
         try {
             rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 30_000L)
-            rig.fakeExoState.heardPastGrace = true // really heard in this load, then paused
+            rig.fakeExoState.markHeardPastGraceNow() // really heard in this load, then paused
             rig.fakeExoState.pause()
             val c = rig.coordinator()
             c.start("ea", 0)
@@ -1156,7 +1441,7 @@ class EngineEntryCoordinatorTest {
             val gate = newDecodeGate()
             rig.decodeGate = gate
             rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 2_000L)
-            rig.fakeExoState.heardPastGrace = true // Exo is sounding this song past the grace
+            rig.fakeExoState.markHeardPastGraceNow() // Exo is sounding this song past the grace
             val c = rig.coordinator()
             c.start("ea", 0)
             rig.pumpTicks(15)
@@ -1853,6 +2138,7 @@ class EngineEntryCoordinatorTest {
 
         init {
             Speaker.reset()
+            FakeAudioManager.reset()
             fakeExoState.onVolumeChanged = { v ->
                 if (v < 0.999f && v > 0f && !fakeExoState.tornDown) {
                     val h = rampHook
@@ -1975,7 +2261,7 @@ class EngineEntryCoordinatorTest {
                 exoProvider = { exo },
                 canConsiderEntry = { activeEngine == null && automixOn && routeOk },
                 canDirectEnter = {
-                    directEntryAllowed(it.currentPosition, it.isPlaying, it.playWhenReady, fakeExoState.heardPastGrace)
+                    directEntryAllowed(it.currentPosition, it.isPlaying, it.playWhenReady, fakeExoState.heardPastGraceNow())
                 },
                 verdictFor = { target, allowAudible ->
                     val cur = fakeExoState.items.getOrNull(fakeExoState.index)
@@ -1986,7 +2272,7 @@ class EngineEntryCoordinatorTest {
                         legacyPhase = legacyPhase, versionSwapActive = versionSwap, speakersActive = false,
                         itemAudibleMs = if (!allowAudible && !directEntryAllowed(
                                 fakeExoState.posMs, fakeExoState.playing, fakeExoState.playWhenReady,
-                                fakeExoState.heardPastGrace,
+                                fakeExoState.heardPastGraceNow(),
                             )) fakeExoState.posMs else null,
                         needsExoSource = cur?.mediaId in needsSourceIds,
                     ))
@@ -2118,6 +2404,7 @@ class EngineEntryCoordinatorTest {
         }
 
         private fun subStepAudio(frames: Int, dtMs: Int) {
+            fakeExoState.tickBuffering()
             val looper = shadowOf(Looper.getMainLooper())
             // Consume like a real AudioTrack: frames track elapsed wall time, never faster than the tick.
             val nowNs = System.nanoTime()
@@ -2184,7 +2471,12 @@ class EngineEntryCoordinatorTest {
             get() = posFrames * 1000L / 48_000L
             set(value) { posFrames = value * 48L }
         var durationMs = 60_000L
-        var playing = true
+        private var playingInternal = true
+        /** Media3: isPlaying is false while BUFFERING after a seek, though play intent stands. */
+        var bufferingTicks = 0
+        var playing: Boolean
+            get() = playingInternal && bufferingTicks <= 0
+            set(value) { playingInternal = value }
         var playWhenReady = true
         var volume = 1f
         var repeatMode = Player.REPEAT_MODE_OFF
@@ -2197,12 +2489,22 @@ class EngineEntryCoordinatorTest {
         var prevNextCalls = 0
         var seekEpoch = 0L
 
-        /** True once this load has actually been heard past the direct-entry grace. */
-        var heardPastGrace = false
+        /** Heard mark, keyed like production (mediaId@index until the SND-5 fix switches it to mediaId only). */
+        private var heardKey: String? = null
+
+        fun heardKeyOfCurrent(): String? = items.getOrNull(index)?.mediaId?.let { "$it@$index" }
+
+        fun heardPastGraceNow(): Boolean = heardKey != null && heardKey == heardKeyOfCurrent()
+
+        fun markHeardPastGraceNow() { heardKey = heardKeyOfCurrent() }
+
+        fun tickBuffering() {
+            if (bufferingTicks > 0 && --bufferingTicks == 0) emit()
+        }
 
         fun advanceFrames(frames: Long) {
             posFrames += frames
-            if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) heardPastGrace = true
+            if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) markHeardPastGraceNow()
         }
         val volumeLog = CopyOnWriteArrayList<Float>()
         var onVolumeChanged: ((Float) -> Unit)? = null
@@ -2219,7 +2521,8 @@ class EngineEntryCoordinatorTest {
             posMs = startPos
             playing = true
             playWhenReady = true
-            heardPastGrace = false
+            bufferingTicks = 0
+            heardKey = null
             focusLossPaused = false
             focusHeldByOther = false
         }
@@ -2239,7 +2542,7 @@ class EngineEntryCoordinatorTest {
             pauseCalls++
             // Mirrors the service's pause-transition marking: sounding past the grace counts
             // as heard in this load even if the periodic tick has not fired yet.
-            if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) heardPastGrace = true
+            if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) markHeardPastGraceNow()
             playing = false
             playWhenReady = false
             // Switch cleanup pauses Exo after a missed loss; the service resumes it on gain.
@@ -2249,7 +2552,7 @@ class EngineEntryCoordinatorTest {
 
         fun focusLossPause() {
             if (handlesFocus) {
-                if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) heardPastGrace = true
+                if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) markHeardPastGraceNow()
                 playing = false
                 playWhenReady = false
             }
@@ -2291,6 +2594,8 @@ class EngineEntryCoordinatorTest {
             userSeekCalls++
             seekEpoch++
             posMs = targetMs
+            // Media3 masks READY to BUFFERING inside seekTo: isPlaying false until refilled.
+            bufferingTicks = 3
             emit()
         }
 
@@ -2299,6 +2604,7 @@ class EngineEntryCoordinatorTest {
             if (index + 1 < items.size) {
                 index++
                 posMs = 0L
+                bufferingTicks = 3
             }
             prevNextCalls++
             emit()
@@ -2328,7 +2634,7 @@ class EngineEntryCoordinatorTest {
                         emit()
                         null
                     }
-                    "getPlaybackState" -> if (items.isEmpty()) Player.STATE_IDLE else Player.STATE_READY
+                    "getPlaybackState" -> when { items.isEmpty() -> Player.STATE_IDLE; bufferingTicks > 0 -> Player.STATE_BUFFERING; else -> Player.STATE_READY }
                     "getVolume" -> volume
                     "setVolume" -> {
                         volume = a[0] as Float
