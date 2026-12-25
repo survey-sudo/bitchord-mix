@@ -1036,9 +1036,11 @@ class EngineEntryCoordinatorTest {
             // Leave by a skip/discontinuity, then come back the same way.
             exo.setQueue(listOf(item("eb"), item("ea")), 0, 2_000L)
             exo.userSeekTo(1_000L)
+            repeat(3) { exo.tickBuffering() } // seek refill completes
             c.wake()
             exo.setQueue(listOf(item("ea"), item("eb")), 0, 2_000L)
             exo.userSeekTo(1_000L)
+            repeat(3) { exo.tickBuffering() }
             c.wake()
             guard = 0
             while (midCalls < 4 && guard < 600) {
@@ -2415,7 +2417,7 @@ class EngineEntryCoordinatorTest {
                 downloadChanges = qualityFlow,
                 awaitUpgradeLookup = { upgradeJob?.takeIf { it.isActive }?.join() },
                 minMidSongRemainingMs = { 20_000L },
-            )
+            ).also { c -> fakeExoState.onBufferingCleared = { c.wake() } }
         }
 
         fun pumpTicks(n: Int) = repeat(n) { pumpOnce() }
@@ -2540,8 +2542,14 @@ class EngineEntryCoordinatorTest {
 
         fun markHeardPastGraceNow() { heardKey = heardKeyOfCurrent() }
 
+        /** Service-equivalent wake when a seek's refill completes (READY again). */
+        var onBufferingCleared: (() -> Unit)? = null
+
         fun tickBuffering() {
-            if (bufferingTicks > 0 && --bufferingTicks == 0) emit()
+            if (bufferingTicks > 0 && --bufferingTicks == 0) {
+                emit()
+                onBufferingCleared?.invoke()
+            }
         }
 
         fun advanceFrames(frames: Long) {
