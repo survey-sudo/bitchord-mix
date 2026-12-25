@@ -2048,7 +2048,9 @@ internal object ClubEnginePlanner {
                         else -> entryCueCeiling
                     }
                     if (cue in baseInFloor..cueCeiling && !quietPreroll && cue + incomingAdvance < inEnd &&
-                        safeVocalCue(if (move.nativeDrop) drop else cue) &&
+                        // Stamped plans: B is inaudible at the cue (fader 0, then muffled/hats
+                        // only), so the sung-line cue rule cannot apply to the pre-roll entry.
+                        (trueDD || safeVocalCue(if (move.nativeDrop) drop else cue)) &&
                         entryPermitted(cue, true)
                     ) cue else null
                 }
