@@ -12,6 +12,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
@@ -399,6 +401,8 @@ internal class EngineEntryCoordinator(
     private var targetIndex: Int = 0
     private var attempts: Int = 0
     private var attemptJob: Job? = null
+    /** Serialises passes: a replacement attempt cannot build until the cancelled one's cleanup lands. */
+    private val passLock = Mutex()
     private var wakeAgain: Boolean = false
     private var lastNoteKey: String? = null
     private var lastStatus: String? = null
@@ -432,12 +436,11 @@ internal class EngineEntryCoordinator(
         attempts = 0
         wakeAgain = false
         lastNoteKey = null
-        // Join the cancelled attempt before building anything new: its cleanup (engine
-        // release, Exo volume/focus restore, tape-file close) must land first, or the new
-        // attempt races it (shared tape file, ramped volume read).
-        val previous = attemptJob
-        previous?.cancel()
-        attemptJob = scope.launch { previous?.join(); runPasses() }
+        // The pass lock serialises attempts: cleanup (engine release, Exo volume/focus
+        // restore) of a cancelled attempt lands before the next pass builds anything,
+        // however many wakes arrive in between (a join chain loses the wait there).
+        attemptJob?.cancel()
+        attemptJob = scope.launch { passLock.withLock { runPasses() } }
     }
 
     fun wake() {
@@ -463,8 +466,8 @@ internal class EngineEntryCoordinator(
             }
             previous.cancel()
         }
-        // Join the cancelled attempt first (see start()): no overlapping engines/decoders.
-        attemptJob = scope.launch { previous?.join(); runPasses() }
+        // The pass lock serialises attempts (see start()): no overlapping engines/decoders.
+        attemptJob = scope.launch { passLock.withLock { runPasses() } }
     }
 
     fun cancelForTransition() {

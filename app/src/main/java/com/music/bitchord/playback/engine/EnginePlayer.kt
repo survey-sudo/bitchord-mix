@@ -193,7 +193,8 @@ internal class EnginePlayer(
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private val serial = Executors.newSingleThreadExecutor { Thread(it, "AutoMix-control") }.asCoroutineDispatcher()
     private val store = TapeStore(context.cacheDir, analyzer)
-    private val decode = Dispatchers.IO.limitedParallelism(1)
+    /** One process-wide decode lane: a cancelled attempt's decoder can never overlap its replacement's on the tape file. */
+    private val decode = sharedDecodeLane
     @Volatile private var epoch = 0L
     @Volatile private var generation = 0L
     private var afterDryArm: (() -> Unit)? = null
@@ -2256,6 +2257,7 @@ internal class EnginePlayer(
         return done()
     }
     private companion object {
+        val sharedDecodeLane = Dispatchers.IO.limitedParallelism(1)
         const val LATENCY = 144L // 3 ms at the fixed engine rate
         const val HOLD_MS = 120L
         /** Frames written past a seek target before it plays: TapeStore's publish threshold (kPrebufferFrames). */
