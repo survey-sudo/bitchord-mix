@@ -1238,8 +1238,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     // and the shared drop steps up cleanly. Both decks land at the headroom
                     // level (x0.708) on the beat; the air hides the restore. Depth is the
                     // smallest ride that reaches the +4.5..5.5 dB master step (measured).
-                    points += ramp(strike - 8 * barSec, strike - 4 * barSec, 1f, .447f)
-                    add(airOpen, .447f)
+                    points += ramp(strike - 8 * barSec, strike - 4 * barSec, 1f, .35f)
+                    add(airOpen, .35f)
                     add(airShut, 0f)
                     add(airEnd, 0f)
                     if (clashDD) {
@@ -1264,9 +1264,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                         add(airOpen, .708f)
                     } else {
                         if (start > 0.0) add(start, 0f)
-                        points += ramp(start, strike - 4 * barSec, 0f, .398f)
-                        points += ramp(strike - 4 * barSec, strike - barSec, .398f, .562f)
-                        points += ramp(strike - barSec, airOpen, .562f, .708f)
+                        points += ramp(start, strike - 4 * barSec, 0f, .342f)
+                        points += ramp(strike - 4 * barSec, strike - barSec, .342f, .483f)
+                        points += ramp(strike - barSec, airOpen, .483f, .609f)
                     }
                     add(airShut, 0f)
                     add(airEnd, 0f)

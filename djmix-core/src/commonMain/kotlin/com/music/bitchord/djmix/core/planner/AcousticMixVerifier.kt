@@ -860,7 +860,9 @@ object AcousticMixVerifier {
         val trueDD = plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
         val trim = if (trueDD) move.deckBAutoTrimDb
             else report.recommendedDeckBAutoTrimDb?.takeIf { abs(it - move.deckBAutoTrimDb) >= .25f } ?: move.deckBAutoTrimDb
-        val gains = report.energyCorrection.ifEmpty { move.energyGain }
+        // Stamped true double drops keep the planner's gain shape: repair gains would
+        // refill the designed ride/air energy profile the envelope was built around.
+        val gains = if (trueDD) move.energyGain else report.energyCorrection.ifEmpty { move.energyGain }
         val tuned = move.copy(deckBAutoTrimDb = trim, energyGain = gains,
             bassBreathFloor = report.recommendedBassBreathFloor ?: move.bassBreathFloor)
         val changed = tuned != move
@@ -893,7 +895,7 @@ object AcousticMixVerifier {
         var best = calibrated
         var measured: AcousticVerificationReport = final
         var passes = 1
-        while (passes < MAX_REPAIR_PASSES && measured.hardDefects.any { it in ENERGY_DEFECTS }) {
+        while (passes < MAX_REPAIR_PASSES && !trueDD && measured.hardDefects.any { it in ENERGY_DEFECTS }) {
             val current = best.choreography ?: break
             val next = best.copy(choreography = current.copy(
                 energyGain = composedGain(current.energyGain, measured.energyCorrection),
