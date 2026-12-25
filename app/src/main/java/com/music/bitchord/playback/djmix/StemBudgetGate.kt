@@ -51,6 +51,22 @@ internal object StemBudgetGate {
     const val SCNET_CPU_PEAK_INCREMENT_BYTES = 1_343_808L * 1024L
 
     /**
+     * The memory part of [deferReason] alone, for lanes that own their thermal,
+     * battery and lead rules separately (the optional boundary-vocal step): the
+     * same constants and the same certified-accelerator exception, checked
+     * first exactly as [deferReason] checks it. Null when memory admits.
+     */
+    fun memoryRefusal(
+        peakIncrementBytes: Long = SCNET_CPU_PEAK_INCREMENT_BYTES,
+        acceleratorCertified: Boolean = false,
+    ): String? =
+        if (!acceleratorCertified && peakIncrementBytes > MAX_FRESH_STEM_PEAK_INCREMENT_BYTES) {
+            STEM_MEMORY_BUDGET_REASON
+        } else {
+            null
+        }
+
+    /**
      * Null when fresh windowed-stem work is admitted; otherwise the exact deferring resource.
      * [peakIncrementBytes] is the measured peak native increment of the fresh model this
      * lane would open (CPU SCNet by default). [acceleratorCertified] skips the memory
@@ -66,7 +82,7 @@ internal object StemBudgetGate {
         peakIncrementBytes: Long = SCNET_CPU_PEAK_INCREMENT_BYTES,
         acceleratorCertified: Boolean = false,
     ): String? = when {
-        !acceleratorCertified && peakIncrementBytes > MAX_FRESH_STEM_PEAK_INCREMENT_BYTES ->
+        memoryRefusal(peakIncrementBytes, acceleratorCertified) != null ->
             STEM_MEMORY_BUDGET_REASON
         thermalStatus != NOMINAL_THERMAL_STATUS -> "thermal"
         batteryPercent == null || batteryPercent <= MIN_BATTERY_PERCENT_EXCLUSIVE -> "battery"
