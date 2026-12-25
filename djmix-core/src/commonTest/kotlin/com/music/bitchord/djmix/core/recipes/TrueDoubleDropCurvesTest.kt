@@ -100,7 +100,7 @@ class TrueDoubleDropCurvesTest {
         assertEquals(1f, rackAt(lowMid, curves.release), 1e-3f)
         val outHighMid = curves.rackLanes(DeckTarget.OUT)
             .single { it.kind == Vc109LaneKind.LR4_HIGH_MID_GAIN }
-        assertEquals(2.25f, rackAt(outHighMid, curves.strike), 1e-3f)
+        assertEquals(1.95f, rackAt(outHighMid, curves.strike), 1e-3f)
         assertEquals(1f, rackAt(outHighMid, curves.release), 1e-3f)
     }
 

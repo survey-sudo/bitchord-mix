@@ -799,7 +799,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                             // A's low-mid is killed by the HPF lane; its top carries the lead
                             // over B's drop in the approved balance (2.5 -> 1 by the release).
                             add(band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, release to 1f))
-                            add(boosted(Vc109LaneKind.LR4_HIGH_MID_GAIN, 2.25f, 1.98f, 1.71f))
+                            add(boosted(Vc109LaneKind.LR4_HIGH_MID_GAIN, 1.95f, 1.72f, 1.48f))
                             add(boosted(Vc109LaneKind.LR4_AIR_GAIN, 2.25f, 1.98f, 1.71f))
                         } else {
                             add(held(Vc109LaneKind.LR4_LOW_MID_GAIN, 1.585f))
@@ -810,7 +810,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                         if (clashDD) {
                             add(boosted(Vc109LaneKind.LR4_LOW_MID_GAIN, 1.77f, 1.70f, 1.53f))
                             add(boosted(Vc109LaneKind.LR4_HIGH_MID_GAIN, 1.77f, 1.70f, 1.53f))
-                            add(boosted(Vc109LaneKind.LR4_AIR_GAIN, 1.77f, 1.70f, 1.53f))
+                            add(boosted(Vc109LaneKind.LR4_AIR_GAIN, 2.30f, 2.21f, 1.99f))
                         } else {
                             add(held(Vc109LaneKind.LR4_LOW_MID_GAIN, 1.26f))
                             add(held(Vc109LaneKind.LR4_HIGH_MID_GAIN, .84f))
