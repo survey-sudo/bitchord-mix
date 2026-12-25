@@ -992,11 +992,10 @@ class PlaybackService : MediaLibraryService() {
 
     private var engineEntrySeekEpoch: Long = 0L
 
-    /** "mediaId@index" of the load ExoPlayer has actually sounded past the direct-entry grace. */
+    /** mediaId of the load ExoPlayer has actually sounded past the direct-entry grace (cleared on item change). */
     private var heardPastGraceKey: String? = null
 
-    private fun heardKeyOf(exo: ExoPlayer): String? =
-        exo.currentMediaItem?.mediaId?.let { "$it@${exo.currentMediaItemIndex}" }
+    private fun heardKeyOf(exo: ExoPlayer): String? = exo.currentMediaItem?.mediaId
 
     private fun isHeardPastGrace(exo: ExoPlayer): Boolean =
         heardPastGraceKey != null && heardPastGraceKey == heardKeyOf(exo)
@@ -2166,6 +2165,8 @@ class PlaybackService : MediaLibraryService() {
                 swappingMediaId = null
                 return
             }
+            // A real item change: the new load has not been heard yet, whatever its index.
+            heardPastGraceKey = null
 
             // A skip someone asked for: a headset button, the notification or
             // the watch (an in-app press has already buzzed, and the gate in

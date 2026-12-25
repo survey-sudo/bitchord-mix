@@ -47,9 +47,10 @@ internal fun directEntryAllowedAt(positionMs: Long): Boolean = positionMs < ENGI
 
 /**
  * The one direct-entry rule, used by the production verdict, the coordinator gate and the tests:
- * - before the grace: direct entry is allowed unless Exo is sounding a song it already heard
- *   past the grace in this load (a previous/restart seek back to the start must use the
- *   prepared switch, not a cold start);
+ * - before the grace: direct entry is allowed unless play intent stands on a song already
+ *   heard past the grace in this load (a previous/restart seek back to the start must use the
+ *   prepared switch, not a cold start). Play intent, not isPlaying: Media3 reports BUFFERING
+ *   (not playing) inside seekTo while intent stands;
  * - past the grace: direct entry only for a song Exo has not sounded since it was loaded and
  *   that is paused (restored/loaded paused, then entered before first sound) — really-heard
  *   songs stand down and retry via the mid-song switch when playing resumes.
@@ -60,7 +61,7 @@ internal fun directEntryAllowed(
     playWhenReady: Boolean,
     heardPastGrace: Boolean,
 ): Boolean =
-    if (positionMs < ENGINE_ENTRY_DIRECT_GRACE_MS) !(isPlaying && heardPastGrace)
+    if (positionMs < ENGINE_ENTRY_DIRECT_GRACE_MS) !(playWhenReady && heardPastGrace)
     else !heardPastGrace && !isPlaying && !playWhenReady
 
 /** [reason] is null when entry is allowed. A [transient] refusal can clear within the same item (an

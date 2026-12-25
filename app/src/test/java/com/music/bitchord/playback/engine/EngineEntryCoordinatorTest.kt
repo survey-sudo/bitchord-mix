@@ -2489,10 +2489,10 @@ class EngineEntryCoordinatorTest {
         var prevNextCalls = 0
         var seekEpoch = 0L
 
-        /** Heard mark, keyed like production (mediaId@index until the SND-5 fix switches it to mediaId only). */
+        /** Heard mark, keyed on mediaId like production (cleared on a real item transition). */
         private var heardKey: String? = null
 
-        fun heardKeyOfCurrent(): String? = items.getOrNull(index)?.mediaId?.let { "$it@$index" }
+        fun heardKeyOfCurrent(): String? = items.getOrNull(index)?.mediaId
 
         fun heardPastGraceNow(): Boolean = heardKey != null && heardKey == heardKeyOfCurrent()
 
