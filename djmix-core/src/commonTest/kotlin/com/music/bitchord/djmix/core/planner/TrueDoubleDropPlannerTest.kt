@@ -1,6 +1,7 @@
 package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.*
+import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -207,5 +208,54 @@ class TrueDoubleDropPlannerTest {
             (MusicalEventAlignment.IN_SOURCE_MS to 13_000.0))
         assertEquals("double-drop-downbeat-landing",
             MusicalEventAlignment.nonGlideDoubleDropRefusal(request, offBeat, requireTransient = true))
+    }
+
+    @Test fun chorusPayoffArrivalShiftedOneBarStillWinsAtE100() {
+        // P6-1: the musical-arrival resolution can sit a bar after the stored chorus
+        // payoff; the stamped drop must still be credited (and win) at e100.
+        val incomingBase = track("b", 126.0, payoffBar = 20, payoffKind = PayoffKind.CHORUS_PAYOFF)
+        val barMs = (4 * 60_000.0 / 126.0).roundToLong()
+        val shifted = incomingBase.copy(structure = incomingBase.structure!!.copy(
+            drops = listOf(DropEventV3(incomingBase.downbeatsMs[20] + barMs, barIndex = 21, strength = .9f)),
+            sections = listOf(
+                StructureSectionV3(0, incomingBase.downbeatsMs[20] + barMs, type = SectionType.BUILD, energy = .7f, loopable = true),
+                StructureSectionV3(incomingBase.downbeatsMs[20] + barMs, incomingBase.durationMs, type = SectionType.DROP, energy = .9f),
+            ),
+        ))
+        val req = request(incoming = shifted)
+        val candidates = ClubEnginePlanner.generateCandidates(req, BuiltInRecipeCatalog.entries).candidates
+        assertNotNull(candidates.firstOrNull { it.choreography?.technique == DjTechnique.DOUBLE_DROP },
+            "stamped candidate exists for the shifted chorus payoff")
+        val winner: TransitionPlanV1? = MaestroJointRanker.rankWithEvidence(
+            req.copy(mixEnergy = 100, transitionsSinceLastAbrupt = 99), candidates, 1
+        )?.plans?.singleOrNull()
+        assertEquals(DjTechnique.DOUBLE_DROP, winner?.choreography?.technique,
+            "stamped drop wins at e100 despite the one-bar arrival shift")
+    }
+
+    @Test fun recentDoubleDropYieldsToTheLongBlend() {
+        // P6-2/P4: with a DOUBLE_DROP just played, the stamped plan is held back
+        // before craftOrder and the long blend takes the slot (not a short blend).
+        val req = request()
+        val candidates = ClubEnginePlanner.generateCandidates(req, BuiltInRecipeCatalog.entries).candidates
+        assertNotNull(candidates.firstOrNull { it.choreography?.technique == DjTechnique.DOUBLE_DROP })
+        val spaced = req.copy(mixEnergy = 70, transitionsSinceLastAbrupt = 99,
+            recentTechniques = listOf(DjTechnique.DOUBLE_DROP))
+        val winner: TransitionPlanV1? = MaestroJointRanker.rankWithEvidence(spaced, candidates, 1)?.plans?.singleOrNull()
+        assertNotNull(winner)
+        assertTrue(winner.choreography?.technique != DjTechnique.DOUBLE_DROP,
+            "recent double drop is spaced out, got ${winner.choreography?.technique}")
+        assertTrue(winner.overlapDurationMs >= 24_000L,
+            "the long blend takes the slot (>=12 bars overlap), got ${winner.overlapDurationMs} ms")
+    }
+
+    @Test fun verifiedIncomingDropWithLateCueIsAdmittedAtFestival() {
+        // P6-3: an incoming verified drop whose cue lands in the 36-64s band (the
+        // s08>tiwycf 47441ms shape) is admitted at Festival under the stamped shape.
+        val req = request(incoming = track("b", 126.0, payoffBar = 33))
+        val plan = assertNotNull(doubleDrop(req), "late-cue verified drop folds a stamped double drop")
+        assertTrue(plan.frozenEntryMs in 36_000L..64_000L,
+            "cue in the admitted band: ${plan.frozenEntryMs}")
+        assertEquals(1.0, plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM])
     }
 }
