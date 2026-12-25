@@ -1781,7 +1781,7 @@ internal object ClubEnginePlanner {
             val inDrop = verifiedInByRise.firstOrNull()
             val la = outDrop?.let { dropLufs(out, it.timeMs) }
             val lb = inDrop?.let { dropLufs(incoming, it.timeMs) }
-            if (la != null && lb != null && (la - lb).isFinite()) (la - lb).coerceIn(-12f, 12f)
+            if (la != null && lb != null && (la - lb).isFinite()) (la - lb).coerceIn(-9f, 9f)
             else (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
                 .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
         } else (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
