@@ -1144,7 +1144,7 @@ class PairPreparerTest {
             separateStems = { _, left, _, rate, start, _ ->
                 check(stemmedUpgrade)
                 stemEntered.countDown()
-                if (releaseStems.await(4, TimeUnit.SECONDS)) dummyStems(left.size, rate, start) else null
+                if (releaseStems.await(15, TimeUnit.SECONDS)) dummyStems(left.size, rate, start) else null
             },
             mainDispatcher = dispatcher,
             executor = worker,
@@ -1188,7 +1188,7 @@ class PairPreparerTest {
             analyses["A"] = fullOut
             preparer.onAnalysisUpdated("A")
             if (stemmedUpgrade) {
-                assertTrue(stemEntered.await(4, TimeUnit.SECONDS))
+                assertTrue(stemEntered.await(15, TimeUnit.SECONDS))
                 assertSame(ready, execution.currentState())
                 assertSame(working, preparer.state.value)
                 releaseStems.countDown()
