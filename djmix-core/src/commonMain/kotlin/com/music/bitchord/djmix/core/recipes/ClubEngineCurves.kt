@@ -406,10 +406,14 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     release to if (out) 0f else 1f)
             }
             if (trueDD) {
-                // Bass only from the incoming song, from the shared drop itself.
+                // Bass only from the incoming song. The exchange finishes inside the
+                // silent half beat (both faders 0 there), so B's bass is fully open
+                // on the first kick instead of arriving a quarter beat late.
                 val from = if (out) 1f else 0f
-                return band(low, 0.0 to from, strike to from,
-                    *exchange(strike, minOf(release, strike + beat / 2), from, 1f - from).toTypedArray(),
+                val exFrom = strike - beat / 2
+                val exTo = strike - .02 * beat
+                return band(low, 0.0 to from, exFrom to from,
+                    *exchange(exFrom, exTo, from, 1f - from).toTypedArray(),
                     release to 1f - from)
             }
             if (audibleStart >= strike) {
