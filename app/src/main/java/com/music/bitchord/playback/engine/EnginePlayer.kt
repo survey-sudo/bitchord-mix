@@ -274,15 +274,15 @@ internal class EnginePlayer(
     @Volatile private var analysisChanged = false
     private var preparing = false
     private var armed = false
-    /** Set when [stage] last returned because the sleep timer was on; cleared on the next stage. */
-    @Volatile internal var stageBlockedBySleepTimer = false
-        private set
         set(value) {
             field = value
             // Single place where the engine lets go of an armed mix (seek, move, track change,
             // stop, stage, return to Exo, handover): an uncompleted armed loop never played.
             if (!value) controller.enginePreparer()?.clearEngineArmedCraftMove()
         }
+    /** Set when [stage] last returned because the sleep timer was on; cleared on the next stage. */
+    @Volatile internal var stageBlockedBySleepTimer = false
+        private set
 
     /**
      * The mix the engine has prepared for the coming boundary, for the Automix line and its flag: the
@@ -886,16 +886,21 @@ internal class EnginePlayer(
             // Stall-based, not total: a slow stream decodes from 0:00 and may need far longer
             // than the window in total; only a full window without written progress gives up.
             var lastWritten = -1L
-            val publishedBox = loop@ while (true) {
+            var publishedBox: List<Tape?>? = null
+            var windowDone = false
+            while (!windowDone) {
                 val box = withTimeoutOrNull(LIVE_START_TIMEOUT_MS) {
                     val p = decoding.playable.await()
                     if (p != null) decoding.written.first { it >= requested + LIVE_PREBUFFER_FRAMES }
                     listOf(p)
                 }
-                if (box != null) break@loop box
-                val w = decoding.written.value
-                if (w == lastWritten) break@loop null
-                lastWritten = w
+                if (box != null) {
+                    publishedBox = box
+                    windowDone = true
+                } else {
+                    val w = decoding.written.value
+                    if (w == lastWritten) windowDone = true else lastWritten = w
+                }
             }
             if (epoch != token) return@launch
             if (publishedBox == null) {
