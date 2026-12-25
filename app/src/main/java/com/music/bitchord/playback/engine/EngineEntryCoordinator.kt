@@ -147,7 +147,7 @@ internal class EngineMidSongSwitch(
             // Proceeding on timeout is fine either way: the estimate is then the HAL fallback.
             var lastEstMs = -1L
             var stableSinceMs = System.currentTimeMillis()
-            val stretchDeadline = System.currentTimeMillis() + primeTimeoutMs * 2
+            val stretchDeadline = System.currentTimeMillis() + maxOf(primeTimeoutMs * 2, 10_000L)
             while (System.currentTimeMillis() < stretchDeadline) {
                 if (prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)) break
                 val nowMs = System.currentTimeMillis()
