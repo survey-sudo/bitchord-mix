@@ -393,6 +393,20 @@ class Vc168CraftUpgradeAndSmartShuffleTest {
     }
 
     @Test
+    fun legacyRowWithoutCraftStampStillLoadsFresh() {
+        // No declared craft version: not craft-stale, loads as before so the
+        // bridge's witness-only path stays reachable with the real store.
+        val row = fullV3Row(
+            "legacy-witness", "hash-legacy-witness",
+            currentModels - "craft", craft = null,
+        )
+        assertTrue(store.putAnalysis(row, createdAtMs = 1_700_000_000_000L))
+        val fresh = store.getAnalysis("legacy-witness", "hash-legacy-witness", currentModels)
+            as AnalysisLookupResult.Fresh
+        assertNull(fresh.analysis.craft)
+    }
+
+    @Test
     fun boundedHeadTailRowSkipsCraftRefresh() {
         val row = fullV3Row(
             "craft-bounded", "hash-craft-bounded",

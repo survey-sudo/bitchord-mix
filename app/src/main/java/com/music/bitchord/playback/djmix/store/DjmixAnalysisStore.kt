@@ -109,9 +109,12 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
         if (analysis.trackId != trackId) {
             return AnalysisLookupResult.Stale(reason = "track mismatch")
         }
-        if (storedModels["craft"] != CraftMeasure.VERSION &&
+        // Only rows that declare a craft version can be craft-stale: legacy
+        // stamp-less rows (incl. source-bound witnesses the bridge handles)
+        // load exactly as before. Bounded head+tail rows legitimately carry
+        // no whole-track craft.
+        if (storedModels.containsKey("craft") && storedModels["craft"] != CraftMeasure.VERSION &&
             analysis.analysisLevel != AnalysisLevel.HEAD_TAIL) {
-            // Bounded head+tail rows legitimately carry no whole-track craft.
             val refreshed = when {
                 analysis.beatsPerBar != 4 -> analysis.copy(
                     modelVersions = analysis.modelVersions + ("craft" to CraftMeasure.VERSION))
