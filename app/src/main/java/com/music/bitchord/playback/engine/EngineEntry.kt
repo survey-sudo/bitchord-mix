@@ -45,6 +45,10 @@ internal const val ENGINE_ENTRY_DIRECT_GRACE_MS = 250L
 
 internal fun directEntryAllowedAt(positionMs: Long): Boolean = positionMs < ENGINE_ENTRY_DIRECT_GRACE_MS
 
+/** Ids saved since [previous]: only newly completed copies earn a fresh fault budget. */
+internal fun newDownloadedIds(previous: Set<String>, current: Map<String, String>): List<String> =
+    current.keys.filter { it !in previous }
+
 /**
  * The one direct-entry rule, used by the production verdict, the coordinator gate and the tests:
  * - before the grace: direct entry is allowed unless play intent stands on a song already

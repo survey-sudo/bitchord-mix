@@ -95,6 +95,7 @@ import com.music.bitchord.playback.engine.engineSettingsRefusal
 import com.music.bitchord.playback.engine.engineSettingsYield
 import com.music.bitchord.playback.engine.directEntryAllowed
 import com.music.bitchord.playback.engine.directEntryAllowedAt
+import com.music.bitchord.playback.engine.newDownloadedIds
 import com.music.bitchord.playback.engine.ENGINE_ENTRY_DIRECT_GRACE_MS
 import com.music.bitchord.playback.engine.tapeRefusal
 import com.music.bitchord.playback.djmix.DevOverrides
@@ -226,8 +227,10 @@ import com.music.bitchord.playback.karaoke.KaraokeMasks
 import com.music.bitchord.playback.karaoke.TrackMasks
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.scan
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -984,7 +987,13 @@ class PlaybackService : MediaLibraryService() {
             crossfade?.refreshAutomixStatus()
         },
         qualityChanges = QualityUpgrade.changes,
-        downloadChanges = Downloads.saved.map { it.keys.joinToString(",") },
+        downloadChanges = Downloads.saved
+            .scan(emptySet<String>() to emptyList<String>()) { (prevKeys, _), cur ->
+                cur.keys to newDownloadedIds(prevKeys, cur)
+            }
+            .map { it.second }
+            .filter { it.isNotEmpty() }
+            .map { it.joinToString(",") },
         awaitUpgradeLookup = { mediaId ->
             upgradeJob?.takeIf { it.isActive && upgradeFor == mediaId }?.join()
         },

@@ -1051,6 +1051,13 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    @Test fun newDownloadedIdsOnlyNewSincePrevious() {
+        assertEquals(listOf("ea"), newDownloadedIds(emptySet(), mapOf("ea" to "u1")))
+        assertEquals(emptyList<String>(), newDownloadedIds(setOf("ea"), mapOf("ea" to "u1")))
+        assertEquals(listOf("eb"), newDownloadedIds(setOf("ea"), mapOf("ea" to "u1", "eb" to "u2")))
+        assertEquals(emptyList<String>(), newDownloadedIds(setOf("ea", "eb"), mapOf("ea" to "u1")))
+    }
+
     @Test fun liveStartGateHeld20sStillTakeover() {
         val rig = Rig()
         try {

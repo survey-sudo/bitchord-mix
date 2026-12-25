@@ -453,6 +453,9 @@ internal class EngineEntryCoordinator(
         val exo = exoProvider() ?: return
         val id = exo.currentMediaItem?.mediaId ?: return
         if (targetMediaId != id) {
+            // Returning to a song by skip/seek gets a fresh budget: wake() may already have
+            // moved the target before start() could compare, so reset here on the change.
+            midSongFailures.remove(id)
             targetMediaId = id
             attempts = 0
             lastNoteKey = null
