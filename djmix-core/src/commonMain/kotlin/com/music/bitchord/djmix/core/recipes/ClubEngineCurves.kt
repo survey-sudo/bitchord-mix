@@ -1252,8 +1252,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     // and the shared drop steps up cleanly. Both decks land at the headroom
                     // level (x0.708) on the beat; the air hides the restore. Depth is the
                     // smallest ride that reaches the +4.5..5.5 dB master step (measured).
-                    points += ramp(strike - 8 * barSec, strike - 4 * barSec, 1f, .35f)
-                    add(airOpen, .35f)
+                    val rideDepth = (plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_RIDE_PARAM]
+                        ?.toFloat() ?: .35f).coerceIn(.05f, 1f)
+                    points += ramp(strike - 8 * barSec, strike - 4 * barSec, 1f, rideDepth)
+                    add(airOpen, rideDepth)
                     add(airShut, 0f)
                     add(airEnd, 0f)
                     if (clashDD) {

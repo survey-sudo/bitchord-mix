@@ -40,6 +40,7 @@ import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import com.music.bitchord.djmix.core.recipes.MuffleWindow
 import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.ln
@@ -1848,6 +1849,25 @@ internal object ClubEnginePlanner {
                 .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
         } else (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
             .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        // M4 ride depth from stored loudness: A's level in the 4 bars before its drop
+        // minus B's 4 bars after its drop (less 6.5), clamped 0..9.1 dB. Fallback .35.
+        val rideGain: Float = if (trueDD) {
+            val outDrop = verifiedOutByRise.firstOrNull()
+            val inDrop = verifiedInByRise.firstOrNull()
+            fun beforeLufs(track: TrackAnalysisV3, atMs: Long): Float? {
+                val values = (1..16).mapNotNull { track.shortTermLufsAt(atMs - it * 500L) }
+                return if (values.isEmpty()) null else values.average().toFloat()
+            }
+            val before = outDrop?.let { beforeLufs(out, it.timeMs) }
+            val after = inDrop?.let { d ->
+                (1..16).mapNotNull { incoming.shortTermLufsAt(d.timeMs + it * 500L) }
+                    .takeIf { it.isNotEmpty() }?.average()?.toFloat()
+            }
+            if (before != null && after != null && before.isFinite() && after.isFinite()) {
+                val rideDb = (before - (after - 6.5f)).coerceIn(0f, 9.1f)
+                10f.pow(-rideDb / 20f)
+            } else .35f
+        } else .35f
         val settleRunwayMs = maxOf((move.tempoGlide?.settleSeconds ?: 0.0) * 1_030,
             if (compact) incomingNativeBeat else maxOf(8 * incomingNativeBeat,
                 move.copy(deckBAutoTrimDb = autoTrim).trimRecoverySeconds(incomingNativeBeat / 1000.0) * 1000))
@@ -2421,7 +2441,8 @@ internal object ClubEnginePlanner {
                 recipeParams = mapOf("overlapBars" to bars.toDouble(), "incomingHoldSec" to planHold / 1000.0,
                     "clubEngine" to 1.0, "incomingBeatSec" to incomingNativeBeat / 1000.0) +
                     (if (trueDD) mapOf(ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM to 1.0,
-                        ForbiddenFxGuard.DROP_PAYOFF_VERIFIED_PARAM to 1.0) +
+                        ForbiddenFxGuard.DROP_PAYOFF_VERIFIED_PARAM to 1.0,
+                        ForbiddenFxGuard.TRUE_DOUBLE_DROP_RIDE_PARAM to rideGain.toDouble()) +
                         (if (clashDD) mapOf(ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM to 1.0)
                         else emptyMap()) else emptyMap()),
                 incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = (exit + planSourceBeforeStrike).roundToLong(),

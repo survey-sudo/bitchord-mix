@@ -95,6 +95,9 @@ object ForbiddenFxGuard {
     /** Planner stamp: this DOUBLE_DROP lands both already-verified stored drops (see below). */
     const val TRUE_DOUBLE_DROP_PARAM: String = "trueDoubleDrop"
 
+    /** Measured outgoing ride depth (linear gain) for a stamped plan; curves fall back to .35. */
+    const val TRUE_DOUBLE_DROP_RIDE_PARAM: String = "trueDDRideGain"
+
     /** Folded tempo gap a true double drop must beat-match inside (about 6%, octave-folded). */
     const val DOUBLE_DROP_MAX_TEMPO_GAP: Double = 0.06
 
