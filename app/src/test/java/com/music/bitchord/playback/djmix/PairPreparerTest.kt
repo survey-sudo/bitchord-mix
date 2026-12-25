@@ -970,6 +970,11 @@ class PairPreparerTest {
     }
 
     @Test
+    fun lowMemoryRefusesShadowUpgradeAndKeepsTheReadyMix() {
+        assertReadyUpgrade("low_memory")
+    }
+
+    @Test
     fun lateCacheStemsUpgradeOnlyTheExactFrozenWindowsAndKeepTheSafeSessionUntilAccepted() {
         val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -1015,6 +1020,7 @@ class PairPreparerTest {
             } },
             mainDispatcher = dispatcher,
             executor = worker,
+            memorySufficientForShadowUpgrade = { true },
             fullStructureWaitMs = 0L,
             telemetryEvent = { name, fields -> if (name == "mix.upgrade.result") upgradeResults += fields },
         )
@@ -1066,7 +1072,10 @@ class PairPreparerTest {
             preparer.onStemCacheUpdated("B")
             worker.submit {}.get(4, TimeUnit.SECONDS)
 
-            assertEquals("hero_stems_staged", upgradeResults.last()["reason"])
+            assertEquals(
+                "stems upgrade refused; ${shadowHeadroomReport()}",
+                "hero_stems_staged", upgradeResults.last()["reason"],
+            )
             val pending = execution.currentState() as MixState.Ready
             assertEquals(plan, pending.plan)
             assertTrue(pending.heroUpgradeOpen)
@@ -1100,6 +1109,19 @@ class PairPreparerTest {
         }
     }
 
+    /**
+     * Measured shadow-upgrade memory gate state for failure messages: the default
+     * check compares maxMemory against total-free (uncollected garbage counts as
+     * used) and requires 64 MiB of headroom (MIN_SHADOW_JAVA_HEAP_HEADROOM_BYTES).
+     */
+    private fun shadowHeadroomReport(): String {
+        val runtime = Runtime.getRuntime()
+        val used = (runtime.totalMemory() - runtime.freeMemory()).coerceAtLeast(0L)
+        return "max=${runtime.maxMemory()} total=${runtime.totalMemory()} free=${runtime.freeMemory()} " +
+            "used=$used headroom=${runtime.maxMemory() - used} required=67108864 " +
+            "sufficient=${PairPreparer.defaultShadowMemorySufficient()}"
+    }
+
     private fun assertReadyUpgrade(scenario: String) {
         val dispatcher = StandardTestDispatcher(TestCoroutineScheduler())
         val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -1116,7 +1138,8 @@ class PairPreparerTest {
         var oldSession: LoopMixSession? = null
         var shadowSession: LoopMixSession? = null
         var stateDuringShadowBuild: MixState? = null
-        val stemmedUpgrade = scenario == "stemmed_upgrade"
+        val lowMemory = scenario == "low_memory"
+        val stemmedUpgrade = scenario == "stemmed_upgrade" || lowMemory
         val stemEntered = CountDownLatch(1)
         val releaseStems = CountDownLatch(1)
         val positionSec = if (scenario == "near_exit") 140.0 else 10.0
@@ -1148,6 +1171,7 @@ class PairPreparerTest {
             },
             mainDispatcher = dispatcher,
             executor = worker,
+            memorySufficientForShadowUpgrade = { !lowMemory },
             fullStructureWaitMs = 0L,
             customShadowSessionBuilder = { shadow, _ ->
                 stateDuringShadowBuild = execution.currentState()
@@ -1188,16 +1212,25 @@ class PairPreparerTest {
             analyses["A"] = fullOut
             preparer.onAnalysisUpdated("A")
             if (stemmedUpgrade) {
-                assertTrue(stemEntered.await(4, TimeUnit.SECONDS))
-                assertSame(ready, execution.currentState())
-                assertSame(working, preparer.state.value)
-                releaseStems.countDown()
+                if (lowMemory) {
+                    // Memory gate refused the shadow upgrade before separation:
+                    // the separator is never entered and the ready mix is untouched.
+                    assertEquals(1L, stemEntered.count)
+                    assertSame(ready, execution.currentState())
+                    assertSame(working, preparer.state.value)
+                } else {
+                    val entered = stemEntered.await(4, TimeUnit.SECONDS)
+                    assertTrue("stem separation never entered; ${shadowHeadroomReport()}", entered)
+                    assertSame(ready, execution.currentState())
+                    assertSame(working, preparer.state.value)
+                    releaseStems.countDown()
+                }
             }
             worker.submit {}.get(4, TimeUnit.SECONDS)
 
             val snapshot = requireNotNull(preparer.state.value)
             assertEquals(PrepState.PREPARED, snapshot.state)
-            if (scenario == "upgrade" || stemmedUpgrade) {
+            if (scenario == "upgrade" || (stemmedUpgrade && !lowMemory)) {
                 assertSame(ready, stateDuringShadowBuild)
                 val updated = execution.currentState() as MixState.Ready
                 val replacement = updated.plan
@@ -1614,6 +1647,7 @@ class PairPreparerTest {
 
         val preparer = PairPreparer(
             freshStemPeakBytes = { 0L }, // fake separator: sub-budget model peak
+            memorySufficientForShadowUpgrade = { true },
             scope = scope,
             analysisFor = { analyses[it] ?: TrackAnalysis(trackId = it) },
             analysisUpdates = updates,
