@@ -568,12 +568,28 @@ object ForbiddenFxGuard {
         val craft = track.craft ?: return emptyList()
         if (track.bpm <= 1.0 || track.durationMs <= 0L) return emptyList()
         val barMs = 240_000.0 / track.bpm
-        return craft.payoffs.filter { payoff ->
+        val verified = craft.payoffs.filter { payoff ->
             (doubleDropSubRiseDb(track, payoff) ?: 0f) >= DOUBLE_DROP_MIN_SUB_RISE_DB &&
                 track.beatsMs.count { it < payoff.timeMs } >= 32 &&
                 if (outgoingSide) track.durationMs - payoff.timeMs >= DOUBLE_DROP_MIN_OUT_BARS_AFTER * barMs
                 else payoff.timeMs <= DOUBLE_DROP_MAX_IN_DEPTH * track.durationMs
-        }.sortedBy { it.timeMs }
+        }
+        if (outgoingSide || verified.isEmpty()) return verified.sortedBy { it.timeMs }
+        // Incoming side only: the landing must carry real bass (it owns the bass from
+        // the strike). A quiet first bass entry can out-rise the real drop from
+        // silence (s05: 31.5 dB rise to a level 11.7 dB under the song's own bass).
+        // Keep drops whose 4-bar sub mean sits within 8 dB of the song's 75th
+        // percentile sub level; if none remain, there is no double drop for the pair.
+        val sub = craft.subDb
+        if (sub.size < 8) return verified.sortedBy { it.timeMs }
+        val sortedSub = sub.sorted()
+        val p75 = sortedSub[((sortedSub.size - 1) * .75f).roundToInt().coerceIn(0, sortedSub.lastIndex)]
+        val carrying = verified.filter { payoff ->
+            val from = payoff.bar.coerceIn(0, sub.lastIndex)
+            val to = minOf(sub.lastIndex, from + 3)
+            sub.subList(from, to + 1).average().toFloat() >= p75 - 8f
+        }
+        return carrying.sortedBy { it.timeMs }
     }
 
     /** True when a verified drop for this side sits within tolerance of [landingMs]. */
