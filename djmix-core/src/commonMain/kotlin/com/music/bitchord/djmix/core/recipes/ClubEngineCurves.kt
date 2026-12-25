@@ -791,12 +791,14 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                             band(kind, 0.0 to 1f, strike to held, at4 to held,
                                 *ramp(at4, at8, held, settle).toTypedArray(), release to settle)
                         if (clashDD) {
-                            // Mid boost over the drop (+5 dB to bar 3.5, easing to +1 dB),
-                            // carrying the lead while A rides top-only above it.
+                            // Mid boost over the drop (+5 dB to bar 3.5, easing toward +1 dB),
+                            // carrying the lead while A rides top-only above it; back to
+                            // neutral unity by the release (handover neutrality).
                             add(band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, strike to 1.778f,
                                 (strike + 3.5 * barSec) to 1.778f,
                                 *ramp(strike + 3.5 * barSec, strike + 4.5 * barSec, 1.778f, 1.122f).toTypedArray(),
-                                release to 1.122f))
+                                *ramp(strike + 4.5 * barSec, release, 1.122f, 1f).toTypedArray(),
+                                release to 1f))
                         } else {
                             add(tucked(Vc109LaneKind.LR4_LOW_MID_GAIN, .45f, 1f))
                         }
@@ -1257,10 +1259,11 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     }
                 } else {
                     if (clashDD) {
-                        // Hats-only tease: buried at entry (-24 dB rel headroom), opens through
-                        // bar -4 to headroom level and on to +3 dB over it by the air (spec CL).
+                        // Hats-only tease: muted at the splice, buried at entry (-24 dB rel
+                        // headroom by bar -7), opens through bar -4 to headroom level and on
+                        // to +3 dB over it by the air (spec CL).
                         if (start > 0.0) add(start, 0f)
-                        points += ramp(start, strike - 7 * barSec, .045f, .447f)
+                        points += ramp(start, strike - 7 * barSec, 0f, .447f)
                         points += ramp(strike - 7 * barSec, strike - 4 * barSec, .447f, .708f)
                         points += ramp(strike - 4 * barSec, airOpen, .708f, 1.0f)
                     } else {
