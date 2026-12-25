@@ -247,10 +247,10 @@ class MoveExecutionSafetyTest {
         val outLowMid = c.rackLanes(DeckTarget.OUT).single { it.kind == Vc109LaneKind.LR4_LOW_MID_GAIN }
         val outHighMid = c.rackLanes(DeckTarget.OUT).single { it.kind == Vc109LaneKind.LR4_HIGH_MID_GAIN }
         // True double drop: A leads the mids at the shared drop, then yields over bars 4-8.
-        assertEquals(1f, at(outLowMid, c.strike), 1e-4f)
-        assertEquals(1f, at(outHighMid, c.strike), 1e-4f)
-        assertTrue(at(outLowMid, c.strike + 32 * c.beat) in .50f.. .60f,
-            "OUT low-mid should yield by bar 8: ${at(outLowMid, c.strike + 32 * c.beat)}")
+        assertEquals(1.585f, at(outLowMid, c.strike), 1e-4f)
+        assertEquals(1.585f, at(outHighMid, c.strike), 1e-4f)
+        assertTrue(at(outLowMid, c.strike + 32 * c.beat) in 1.2f..1.4f,
+            "OUT low-mid tapers toward unity by bar 8: ${at(outLowMid, c.strike + 32 * c.beat)}")
         val outGain = c.fader(DeckTarget.OUT)
         assertTrue(at(outGain, c.strike) >= .65f && at(outGain, c.strike + c.beat) >= .60f)
         val echo = c.landingSend(EnvelopeKind.ECHO_SEND)

@@ -775,35 +775,43 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             add(low(deck))
             if (arrivalContinuity) {
                 if (doubleDrop && trueDD) {
-                    // Mid lead trade: A leads bars 0-4, B leads bars 4-8, A thins to its exit.
+                    // Approved-recipe band balance (M1 rebalance): lanes hold at 1.0 until
+                    // the silent half beat and jump inside it, so nothing ramps through the
+                    // build. Both faders sit at the headroom level on the beat, where the
+                    // engine makeup is neutral; values below reproduce the approved
+                    // A/B balance in 800-3000 Hz and highs-vs-bass (measured, S1/M1).
                     val barSec = 4 * beat
                     val at4 = strike + 4 * barSec
                     val at8 = strike + 8 * barSec
+                    val airOpen = strike - .6 * beat
+                    fun boosted(kind: Vc109LaneKind, atStrike: Float, at4v: Float, at8v: Float) =
+                        band(kind, 0.0 to 1f, airOpen to 1f, strike to atStrike,
+                            at4 to at4v, at8 to at8v, release to 1f)
+                    fun held(kind: Vc109LaneKind, v: Float) =
+                        band(kind, 0.0 to 1f, airOpen to 1f, strike to v, at4 to v,
+                            *ramp(at4, release, v, 1f).toTypedArray(), release to 1f)
                     if (out) {
-                        fun lead(kind: Vc109LaneKind, settle: Float, end: Float) =
-                            band(kind, 0.0 to 1f, strike to 1f, at4 to 1f,
-                                *ramp(at4, at8, 1f, settle).toTypedArray(), release to end)
-                        add(lead(Vc109LaneKind.LR4_LOW_MID_GAIN, .55f, .30f))
-                        add(lead(Vc109LaneKind.LR4_HIGH_MID_GAIN, .55f, .30f))
-                        add(lead(Vc109LaneKind.LR4_AIR_GAIN, .70f, .45f))
-                    } else {
-                        fun tucked(kind: Vc109LaneKind, held: Float, settle: Float) =
-                            band(kind, 0.0 to 1f, strike to held, at4 to held,
-                                *ramp(at4, at8, held, settle).toTypedArray(), release to settle)
                         if (clashDD) {
-                            // Mid boost over the drop (+5 dB to bar 3.5, easing toward +1 dB),
-                            // carrying the lead while A rides top-only above it; back to
-                            // neutral unity by the release (handover neutrality).
-                            add(band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, strike to 1.778f,
-                                (strike + 3.5 * barSec) to 1.778f,
-                                *ramp(strike + 3.5 * barSec, strike + 4.5 * barSec, 1.778f, 1.122f).toTypedArray(),
-                                *ramp(strike + 4.5 * barSec, release, 1.122f, 1f).toTypedArray(),
-                                release to 1f))
+                            // A's low-mid is killed by the HPF lane; its top carries the lead
+                            // over B's drop in the approved balance (2.5 -> 1 by the release).
+                            add(band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, release to 1f))
+                            add(boosted(Vc109LaneKind.LR4_HIGH_MID_GAIN, 2.5f, 2.2f, 1.9f))
+                            add(boosted(Vc109LaneKind.LR4_AIR_GAIN, 2.5f, 2.2f, 1.9f))
                         } else {
-                            add(tucked(Vc109LaneKind.LR4_LOW_MID_GAIN, .45f, 1f))
+                            add(held(Vc109LaneKind.LR4_LOW_MID_GAIN, 1.585f))
+                            add(held(Vc109LaneKind.LR4_HIGH_MID_GAIN, 1.585f))
+                            add(held(Vc109LaneKind.LR4_AIR_GAIN, 1.585f))
                         }
-                        add(tucked(Vc109LaneKind.LR4_HIGH_MID_GAIN, .45f, 1f))
-                        add(tucked(Vc109LaneKind.LR4_AIR_GAIN, .65f, 1f))
+                    } else {
+                        if (clashDD) {
+                            add(boosted(Vc109LaneKind.LR4_LOW_MID_GAIN, 1.414f, 1.36f, 1.22f))
+                            add(boosted(Vc109LaneKind.LR4_HIGH_MID_GAIN, 1.414f, 1.36f, 1.22f))
+                            add(boosted(Vc109LaneKind.LR4_AIR_GAIN, 1.414f, 1.36f, 1.22f))
+                        } else {
+                            add(held(Vc109LaneKind.LR4_LOW_MID_GAIN, 1.26f))
+                            add(held(Vc109LaneKind.LR4_HIGH_MID_GAIN, .84f))
+                            add(held(Vc109LaneKind.LR4_AIR_GAIN, 1.414f))
+                        }
                     }
                 } else if (doubleDrop) {
                     val preStart = audibleStart.coerceAtMost(strike)

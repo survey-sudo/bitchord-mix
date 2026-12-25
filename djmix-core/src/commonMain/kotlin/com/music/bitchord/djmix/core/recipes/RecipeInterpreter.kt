@@ -1000,7 +1000,8 @@ object RecipeInterpreter {
                 filterEndFrame = if (roll && curves != null) frame(curves.gapStart) else if (wash)
                     frame((swapSec + .06).coerceAtMost(releaseSec)) else frame(releaseSec),
                 // melodySwap alone must not lend an ordinary phrase blend's high-pass the split sweep's Q.
-                filterResonance = if (craft != null) .707f
+                filterResonance = if (plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM] == 1.0) .707f
+                    else if (craft != null) .707f
                     else if (curves?.dropArrival == true) .95f + .35f * energy
                     else if (splitSweep || (split && curves?.phraseBlend != true)) .95f else .707f,
                 echoSend = if (landingTail) 1f else if (echo) .7f else 0f,

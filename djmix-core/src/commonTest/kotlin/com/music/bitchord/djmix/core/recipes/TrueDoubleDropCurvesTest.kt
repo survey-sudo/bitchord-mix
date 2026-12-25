@@ -90,12 +90,18 @@ class TrueDoubleDropCurvesTest {
             "hats open by bar -7: ${at(inFader, curves.strike - 7 * bar)}")
         assertEquals(1.0f, at(inFader, curves.strike - .6 * curves.beat), 1e-3f)
         assertEquals(1.259f, at(curves.fader(DeckTarget.OUT), curves.strike), 1e-3f)
-        // B mid boost over the drop, easing down by bar 4.5.
+        // M1 rebalance: B bands boosted over the drop (approved balance), easing to
+        // unity by the release; A top bands carry over it (2.5 at the strike).
         val lowMid = curves.rackLanes(DeckTarget.IN)
             .single { it.kind == Vc109LaneKind.LR4_LOW_MID_GAIN }
-        assertEquals(1.778f, rackAt(lowMid, curves.strike + 2 * bar), 1e-3f)
-        assertEquals(1.122f, rackAt(lowMid, curves.strike + 4.5 * bar), 1e-3f)
+        assertEquals(1.414f, rackAt(lowMid, curves.strike), 1e-3f)
+        assertEquals(1.36f, rackAt(lowMid, curves.strike + 4 * bar), 1e-3f)
+        assertEquals(1.22f, rackAt(lowMid, curves.strike + 8 * bar), 1e-3f)
         assertEquals(1f, rackAt(lowMid, curves.release), 1e-3f)
+        val outHighMid = curves.rackLanes(DeckTarget.OUT)
+            .single { it.kind == Vc109LaneKind.LR4_HIGH_MID_GAIN }
+        assertEquals(2.5f, rackAt(outHighMid, curves.strike), 1e-3f)
+        assertEquals(1f, rackAt(outHighMid, curves.release), 1e-3f)
     }
 
     @Test fun unstampedPlansKeepBuildCLanesExactly() {
@@ -152,13 +158,16 @@ class TrueDoubleDropCurvesTest {
         assertEquals(0f, rackAt(inLow, curves.strike - curves.beat), 1e-4f)
         assertEquals(0f, rackAt(outLow, curves.strike + curves.beat), 1e-4f)
         assertEquals(1f, rackAt(inLow, curves.strike + curves.beat), 1e-4f)
-        // A leads the mids for 4 bars, B leads the next 4.
+        // M1 rebalance: both decks' bands boosted over the drop (approved balance),
+        // tapering back to unity by the release.
         fun mid(deck: DeckTarget, kind: Vc109LaneKind, t: Double): Float =
             rackAt(curves.rackLanes(deck).single { it.kind == kind }, t)
-        assertEquals(1f, mid(DeckTarget.OUT, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 2 * bar), 1e-3f)
-        assertEquals(.45f, mid(DeckTarget.IN, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 2 * bar), 1e-3f)
-        assertTrue(mid(DeckTarget.OUT, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 8 * bar) in .50f.. .60f)
-        assertEquals(1f, mid(DeckTarget.IN, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 8 * bar), 1e-3f)
+        assertEquals(1.585f, mid(DeckTarget.OUT, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 2 * bar), 1e-3f)
+        assertEquals(1.26f, mid(DeckTarget.IN, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 2 * bar), 1e-3f)
+        assertTrue(mid(DeckTarget.OUT, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 8 * bar) in 1.2f..1.4f,
+            "OUT low-mid tapering by bar 8: ${mid(DeckTarget.OUT, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 8 * bar)}")
+        assertTrue(mid(DeckTarget.IN, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 8 * bar) in 1.05f..1.2f,
+            "IN low-mid tapering by bar 8: ${mid(DeckTarget.IN, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 8 * bar)}")
         // A is gone by the release (bar 12); B carries on.
         assertEquals(0f, at(outFader, curves.release), 1e-4f)
         assertEquals(1f, at(inFader, curves.release), 1e-4f)
