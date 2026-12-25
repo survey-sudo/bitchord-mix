@@ -1165,10 +1165,12 @@ class EngineEntryCoordinatorTest {
 
     @Test fun skipDuringWarmupAndRampLeavesExoOnNewSongAndReleasesEngine() {
         assertInterruptedCleanly("warmup", abortExpected = true) { rig, c, _ ->
+            rig.fakeExoState.onBufferingCleared = null // isolate the abort; refill-wake is covered by restart/join tests
             rig.fakeExoState.skipToNext()
             c.cancelForTransition() // PlaybackService.onMediaItemTransition
         }
         assertInterruptedCleanly("ramp", abortExpected = true) { rig, c, _ ->
+            rig.fakeExoState.onBufferingCleared = null
             rig.fakeExoState.skipToNext()
             c.cancelForTransition()
         }
