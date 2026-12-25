@@ -1258,7 +1258,7 @@ class PairPreparerTest {
             }
             assertEquals(listOf(old.planId), adapter.rendererRequests)
             assertEquals(0, adapter.cancellations)
-            val expectedCalls = if (scenario == "near_exit") listOf(TrackAnalysis.QUALITY_HEAD)
+            val expectedCalls = if (scenario == "near_exit" || lowMemory) listOf(TrackAnalysis.QUALITY_HEAD)
                 else listOf(TrackAnalysis.QUALITY_HEAD, TrackAnalysis.QUALITY_FULL)
             assertEquals(scenario, expectedCalls, plannedQualities)
         } finally {
