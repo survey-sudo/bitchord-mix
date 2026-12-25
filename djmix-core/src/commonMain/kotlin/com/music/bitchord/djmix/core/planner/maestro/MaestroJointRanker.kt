@@ -278,11 +278,25 @@ internal object MaestroJointRanker {
         val readyByPlan = if (readiness == null) emptyMap() else ranked.associate { (plan, _) ->
             plan to (!needsStems(plan) || readiness.ready(plan))
         }
-        val executable = if (readiness == null) ranked else ranked.filter { (plan, _) ->
+        val readyExecutable = if (readiness == null) ranked else ranked.filter { (plan, _) ->
             val ok = readyByPlan.getValue(plan)
             if (!ok) trace?.reject(plan, "stems-not-ready")
             ok
         }
+        // Repeat spacing for the stamped double drop: a recent DOUBLE_DROP holds a
+        // stamped plan back when a non-stamped plan fits nearly as well. Removed
+        // BEFORE craftOrder (removing it after ordering exposes the un-promoted
+        // list instead of the long blend). Soft cooldown, not a ban: it still
+        // plays when nothing else fits within tolerance.
+        val executable = if (DjTechnique.DOUBLE_DROP in recent) {
+            val bestNonStampedFit = readyExecutable
+                .filter { it.first.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] != 1.0 }
+                .maxOfOrNull { it.second.fit }
+            if (bestNonStampedFit == null) readyExecutable else readyExecutable.filter { (plan, score) ->
+                plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] != 1.0 ||
+                    score.fit - bestNonStampedFit > policy.scoreTolerance
+            }.ifEmpty { readyExecutable }
+        } else readyExecutable
         val recentRecipes = SessionPacer.recentRecipes(request)
         fun afterVariety(entries: List<Pair<TransitionPlanV1, CandidateScore>>): List<Pair<TransitionPlanV1, CandidateScore>> {
             val distinct = entries.distinctBy { (plan, _) ->
@@ -539,7 +553,11 @@ internal object MaestroJointRanker {
             // earlier ones pass, so the rhythm lookup keeps its short-circuit position.
             fun upgradeRejection(plan: TransitionPlanV1, score: CandidateScore): String? {
                 val kind = plan.choreography?.craft?.move
-                if (kind == null || kind == CraftMove.MARRIED) return "not-upgrade"
+                // A stamped true double drop (both landings verified by the guard) is an
+                // earned peak like a hook build: it takes the same upgrade gate below.
+                val stampedDD = plan.choreography?.technique?.signatureMove == DjTechnique.DOUBLE_DROP &&
+                    plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
+                if ((kind == null && !stampedDD) || kind == CraftMove.MARRIED) return "not-upgrade"
                 if (!(spaced || kind == CraftMove.CROSSING_FILTERS)) return "not-spaced"
                 if (!(cleanBest == null || !collapsesLongBlend(plan, cleanBest.first) ||
                         score.total >= scoreFloor - tolerance)) return "collapse-long-blend"
@@ -614,10 +632,14 @@ internal object MaestroJointRanker {
         return heardBars < 2.0 && score.total < married.second.total && !earnedShortSwap(plan, score.parts)
     }
 
-    private fun craftBonus(plan: TransitionPlanV1): Double = when (plan.choreography?.craft?.move) {
-        CraftMove.HOOK_BUILD_DROP -> .17
-        CraftMove.PHRASE_LOOP_CARRY -> .145
-        else -> .125
+    private fun craftBonus(plan: TransitionPlanV1): Double {
+        if (plan.choreography?.technique?.signatureMove == DjTechnique.DOUBLE_DROP &&
+            plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0) return .17
+        return when (plan.choreography?.craft?.move) {
+            CraftMove.HOOK_BUILD_DROP -> .17
+            CraftMove.PHRASE_LOOP_CARRY -> .145
+            else -> .125
+        }
     }
 
     /** Clean married arrangements keep their alignment order, then prefer a longer blend when scores are close. */
@@ -798,7 +820,15 @@ internal object MaestroJointRanker {
         val strike = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
         val outStrike = plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS] ?: plan.outgoingRhythmAt(strike).toDouble()
         val inStrike = plan.incomingStrikeMs()
-        val landsOnDrop = incomingArrivals.any { abs(it - inStrike) <= 40 }
+        // A stamped double drop lands on the stored payoff by construction; the musical
+        // arrival resolver can shift that by a bar (s02: 44094 stored, 45192 resolved),
+        // which must not cost it the drop credit. The guard re-verifies the landing.
+        val landsOnDrop = incomingArrivals.any { abs(it - inStrike) <= 40 } ||
+            plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
+        // Stamped true double drop: both landings are verified stored drops by construction
+        // (guard re-verifies), so its cue is payoff-derived, not a deep-skip opening gamble.
+        val trueDD = plan.choreography?.technique?.signatureMove == DjTechnique.DOUBLE_DROP &&
+            plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
         val resolvesBuild = outgoingBuildEnds.any { abs(TrackSignalOps.musicalArrivalAt(out, it) - outStrike) <= 40 }
         val strikePhrase = out.structure.phrases.any { it.confidence >= .65f && abs(it.timeMs - outStrike) <= 40 }
         val strikeBar = out.downbeatsMs.any { abs(it - outStrike) <= 40 }
@@ -865,8 +895,10 @@ internal object MaestroJointRanker {
         val longSweep = plan.choreography?.longSweep == true
         val married = plan.isMarried
         val defaultLongBlend = longSweep || married || longBlend && clashFree && landsOnBGrid && audibleBars >= 8.0 &&
+            minOf(beforeBars, afterBars) >= 3.0 && modeledBlendBars >= 15.5 ||
+            trueDD && clashFree && landsOnBGrid && audibleBars >= 8.0 &&
             minOf(beforeBars, afterBars) >= 3.0 && modeledBlendBars >= 15.5
-        val sustainedBlendCredit = if (longBlend && clashFree && landsOnBGrid && minOf(beforeBars, afterBars) >= 2.0) {
+        val sustainedBlendCredit = if ((longBlend || trueDD) && clashFree && landsOnBGrid && minOf(beforeBars, afterBars) >= 2.0) {
             if (defaultLongBlend) .15 + .03 * ((audibleBars - 8) / 8).coerceIn(0.0, 1.0)
             else .04 * (audibleBars / 8).coerceIn(0.0, 1.0)
         } else 0.0
@@ -1009,7 +1041,16 @@ internal object MaestroJointRanker {
                  (sustainedBlendCredit > 0.0 && incomingLandingFit >= BAR_ALIGNED_LANDING_FIT && harmony >= .5)) -> .04
             else -> 0.0
         }
-        val acoustic = plan.acousticVerification?.qualityScore ?: .5
+        // Stamped double drops: the envelope simulation reads the designed fade
+        // (chop, air, ride) as an energy hole and its quality score cliffs to
+        // 0/.5. That designed shape must not count against the plan in ranking;
+        // any other hard defect still applies in full.
+        val stampedEnvelopeHoleOnly = trueDD && plan.acousticVerification?.let { r ->
+            r.source == AcousticProbeSource.ENVELOPE_SIMULATION &&
+                r.hardDefects.all { it == AcousticHardDefect.ENERGY_HOLE }
+        } == true
+        val acoustic = maxOf(plan.acousticVerification?.qualityScore ?: .5,
+            if (stampedEnvelopeHoleOnly) .5 else 0.0)
         val compactPenalty = .10 * (1.0 - ((plan.overlapDurationMs - plan.approachMs) / (4 * outBar)).coerceIn(0.0, 1.0))
         val laterVocalEntry = (inVocalObserved ?: 0f) > .55f && !landsOnDrop &&
             plan.frozenEntryMs > maxOf(incoming.silentIntroEndMs, incoming.recommendedCueInMs)
@@ -1025,7 +1066,10 @@ internal object MaestroJointRanker {
         val unearnedLift = if (move in ARRIVAL_MOVES && lift != null && lift.isFinite())
             (.025 * (lift - 2.0)).coerceIn(0.0, .20) * (1.0 - .5 * energyFraction(request.mixEnergy)) else 0.0
         val report = plan.acousticVerification
-        val simulatedEnergyCost = if (report?.source == AcousticProbeSource.ENVELOPE_SIMULATION &&
+        // A stamped true double drop dips by design (scheduled chop, half-beat air,
+        // outgoing ride); the envelope simulation reads that shape as an energy hole
+        // while the native probe passes it, so the flat sim cost does not apply.
+        val simulatedEnergyCost = if (!trueDD && report?.source == AcousticProbeSource.ENVELOPE_SIMULATION &&
             (report.verdict == AcousticVerdict.FAILED || report.gates[AcousticGate.G4_ENERGY] == false)) .45 else 0.0
         val harmonyCost = if (report?.gates?.get(AcousticGate.G6_HARMONY) == false &&
             choreography?.melodySwap != true) .35 else 0.0
@@ -1037,7 +1081,8 @@ internal object MaestroJointRanker {
             (TrackSignalOps.vocalAtMs(incoming, plan.frozenEntryMs) ?: 0f) > .40f) {
             TrackSignalOps.vocalEntryPenalty(incoming, plan.frozenEntryMs)
         } else 0.0
-        val openingCost = (if (softEntry) TrackSignalOps.entryPreferencePenalty(incoming, plan.frozenEntryMs, landsOnDrop) else 0.0) +
+        val openingCost = if (trueDD) 0.0 else
+            (if (softEntry) TrackSignalOps.entryPreferencePenalty(incoming, plan.frozenEntryMs, landsOnDrop) else 0.0) +
             openingVocalRisk
         // Keep A's actual build resolution in phrase/song fit. Only the additional credit
         // for B's already-preserved landmark is redundant; a separate clean cue still counts.

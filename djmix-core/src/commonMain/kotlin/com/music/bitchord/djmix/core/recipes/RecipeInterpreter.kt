@@ -1000,12 +1000,14 @@ object RecipeInterpreter {
                 filterEndFrame = if (roll && curves != null) frame(curves.gapStart) else if (wash)
                     frame((swapSec + .06).coerceAtMost(releaseSec)) else frame(releaseSec),
                 // melodySwap alone must not lend an ordinary phrase blend's high-pass the split sweep's Q.
-                filterResonance = if (craft != null) .707f
+                filterResonance = if (plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM] == 1.0) .707f
+                    else if (craft != null) .707f
                     else if (curves?.dropArrival == true) .95f + .35f * energy
                     else if (splitSweep || (split && curves?.phraseBlend != true)) .95f else .707f,
                 echoSend = if (landingTail) 1f else if (echo) .7f else 0f,
                 echoReturn = if (landingTail || echo) echoReturn * wetGain else 0f,
                 echoBeats = when {
+                    plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0 -> .5f
                     technique == DjTechnique.STAGGERED_STEM_SHUFFLE -> .875f
                     technique == DjTechnique.ACAPELLA_RIDE -> .75f
                     landingTail && move.family != DjArchetypeFamily.TEMPO_BRIDGE -> move.echoBeats.coerceIn(.75f, 1f)
@@ -1041,14 +1043,18 @@ object RecipeInterpreter {
                     EnvelopeKind.HIGH_PASS_HZ -> Vc108FilterMode.HPF
                     EnvelopeKind.LOW_PASS_HZ -> Vc108FilterMode.LPF24
                     else -> Vc108FilterMode.BYPASS
-                } else if (curves?.longSweep == true || curves?.grooveDry == true || curves?.harmonicRiser == true) Vc108FilterMode.HPF
+                } else if (curves?.longSweep == true || curves?.grooveDry == true || curves?.harmonicRiser == true ||
+                    plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM] == 1.0) Vc108FilterMode.HPF
                     else if (curves?.arrivalContinuity == true) Vc108FilterMode.LPF24 else Vc108FilterMode.BYPASS,
                 filterStartHz = when (technique) {
                     DjTechnique.HOOK_INTERPOLATION_TEASE -> 450f
-                    DjTechnique.DOUBLE_DROP -> 900f
+                    DjTechnique.DOUBLE_DROP ->
+                        if (plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM] == 1.0) 4200f
+                        else if (plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0) 350f else 900f
                     else -> 700f
                 },
-                filterEndHz = 18000f, filterStartFrame = frame(inHoldSec),
+                filterEndHz = if (plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM] == 1.0) 20f else 18000f,
+                filterStartFrame = frame(inHoldSec),
                 filterEndFrame = frame(inOpenEndSec), filterResonance = .707f,
                 muffleWarmth = if (craft != null) 0f else if (muffle) 1f else 0f,
                 lowCutSkirt = craft != null || plan.recipeParams["bassSkirtIn"] == 1.0,

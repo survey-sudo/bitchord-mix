@@ -604,24 +604,52 @@ class PlaybackPlanConcretizerDropAndLoopTest {
     }
 
     private fun dropSectionTrack(id: String, bpm: Double, lateDrop: Boolean = id == "out",
-        durationMs: Long = 240_000L): TrackAnalysisV3 {
+        durationMs: Long = 240_000L, lateOutDrop: Boolean = false, withCraft: Boolean = false): TrackAnalysisV3 {
         val barMs = (240_000.0 / bpm).roundToLong().coerceAtLeast(1000L)
         val beatMs = barMs / 4L
         val totalBars = (durationMs / barMs).toInt()
-        val dropBar = if (id == "out") 32 else 24
+        // lateOutDrop: the outgoing drop sits past the planner's absolute exit floor, as a
+        // true double drop's anchored exit requires.
+        val dropBar = if (lateOutDrop && id == "out") 88 else if (id == "out") 32 else 24
         fun sec(startBar: Int, endBar: Int, type: SectionType, energy: Float) = StructureSectionV3(
             startMs = startBar * barMs, endMs = endBar * barMs,
             startBar = startBar, endBar = endBar, type = type, energy = energy,
+        )
+        val barStarts = (0 until totalBars).map { it * barMs }
+        // Only the true-double-drop case needs craft features; elsewhere the fixture stays
+        // exactly the structure-only track the other cases were written against.
+        val craft = if (!withCraft) null else com.music.bitchord.djmix.core.contracts.CraftFeaturesV1(
+            barStartMs = barStarts, endMs = durationMs,
+            phraseOffset = 0, phraseOffset8 = 0, phraseConfidence = 1f,
+            subDb = List(totalBars) { bar ->
+                when {
+                    bar in (dropBar - 4) until dropBar -> -35f
+                    bar in dropBar until dropBar + 4 -> -10f
+                    else -> -20f
+                }
+            }, lowMidDb = List(totalBars) { -20f }, midDb = List(totalBars) { -20f },
+            highDb = List(totalBars) { -24f }, rmsDb = List(totalBars) { -14f },
+            onsetRate = List(totalBars) { 4f }, vocal = List(totalBars) { 0f },
+            payoff = List(totalBars) { 0f }, coreRmsDb = -14f,
+            payoffs = listOf(com.music.bitchord.djmix.core.contracts.PayoffBar(
+                bar = dropBar, timeMs = dropBar * barMs,
+                kind = com.music.bitchord.djmix.core.contracts.PayoffKind.DROP,
+                score = .9f, subRiseDb = 20f, buildTension = .8f)),
         )
         return TrackAnalysisV3(
             trackId = id, durationMs = durationMs, analysisLevel = AnalysisLevel.FULL,
             bpm = bpm, gridConfidence = 0.9f,
             beatsMs = (0L until durationMs step beatMs).toList(),
             downbeatsMs = (0L until durationMs step barMs).toList(),
-            keyCamelot = "8A", keyConfidence = 0.85f,
+            keyCamelot = "8A", keyConfidence = 0.85f, craft = craft,
             vocalPresence50fps = List((durationMs / 20L).toInt()) { 0.05f },
             structure = SongStructureV3(
-                sections = listOf(
+                sections = if (lateOutDrop && id == "out") listOf(
+                    sec(0, 16, SectionType.INTRO, 0.5f),
+                    sec(16, dropBar, SectionType.CHORUS, 0.8f),
+                    sec(dropBar, dropBar + 11, SectionType.DROP, 0.9f),
+                    sec(dropBar + 11, totalBars, SectionType.OUTRO, 0.5f),
+                ) else listOf(
                     sec(0, 16, SectionType.INTRO, 0.5f),
                     sec(16, dropBar, SectionType.CHORUS, 0.8f),
                     sec(dropBar, 40, SectionType.DROP, 0.9f),
@@ -758,11 +786,14 @@ class PlaybackPlanConcretizerDropAndLoopTest {
             Triple("F11", TransitionGeometry.STRAIGHT, CoreDjLevel.CLUB),
         )
         for ((outBpm, inBpm) in listOf(124.0 to 124.0, 126.0 to 124.0)) {
-            val outV3 = dropSectionTrack("out", outBpm)
-            val inV3 = dropSectionTrack("in", inBpm)
             val outLegacy = legacyTrack("out", outBpm)
             val inLegacy = legacyTrack("in", inBpm)
             for ((recipeId, expectedGeometry, level) in cases) {
+                // Only the true-double-drop case needs the outgoing drop past the exit floor
+                // and verified craft drops on both sides.
+                val outV3 = dropSectionTrack("out", outBpm, lateOutDrop = recipeId == "F8",
+                    withCraft = recipeId == "F8")
+                val inV3 = dropSectionTrack("in", inBpm, withCraft = recipeId == "F8")
                 val entry = requireNotNull(BuiltInRecipeCatalog.byId(recipeId))
                 val request = PlannerRequest(
                     1L, outV3, inV3, djLevel = level, positionMs = 0L, preferNoStemVariant = true,
@@ -804,6 +835,13 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                     "$recipeId ${outBpm}->$inBpm concretize null: ${v1}",
                 )
                 val plan = assertNotNull(concrete.plan, "$recipeId ${outBpm}->$inBpm plan null ${concrete.fallbackReason}")
+                if (recipeId == "F8") {
+                    // PB-4: the stamped 20-bar ceiling must actually reach the concretized
+                    // plan (the generic 16-bar clamp runs first), and the stamp survives.
+                    assertEquals(1.0, v1.recipeParams["trueDoubleDrop"],
+                        "$recipeId ${outBpm}->$inBpm stamped true double drop")
+                    assertEquals(20, plan.totalBars, "$recipeId ${outBpm}->$inBpm totalBars reaches the stamped 20")
+                }
                 val runtimePlan = assertNotNull(concrete.transitionPlanV1)
                 val clock = LoopMix.Clock(plan)
                 assertTrue(
@@ -836,6 +874,21 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                     highQuality = true, outStopAtSec = outStop,
                 )
                 val geometry = RecipeInterpreter.freezeVc108DeckRates(runtimePlan, rawGeometry, sampleRate)
+                if (recipeId == "F8") {
+                    // Both decks sit exactly on their verified drops at the strike frame.
+                    val strikeFrame = (runtimePlan.swapDownbeatMs - runtimePlan.frozenExitMs) / 1000.0 * sampleRate
+                    fun knotAt(deck: com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1, srcMs: Double, what: String) {
+                        val idx = deck.knotFrames.indices.minByOrNull { abs(deck.knotFrames[it] - strikeFrame) }
+                        assertNotNull(idx, "$recipeId ${outBpm}->$inBpm $what knot at strike")
+                        assertTrue(abs(deck.knotFrames[idx] - strikeFrame) <= 2.0,
+                            "$recipeId ${outBpm}->$inBpm $what knot frame ${deck.knotFrames[idx]} vs strike $strikeFrame")
+                        val srcSec = deck.regionStartSec + deck.knotPositions[idx] / sampleRate
+                        assertTrue(abs(srcSec * 1000.0 - srcMs) <= 40.0,
+                            "$recipeId ${outBpm}->$inBpm $what knot source ${srcSec * 1000.0} vs drop $srcMs")
+                    }
+                    knotAt(geometry.out, runtimePlan.recipeParams["strikeOutSourceMs"] ?: -1.0, "out")
+                    knotAt(geometry.inbound, runtimePlan.recipeParams["strikeInSourceMs"] ?: -1.0, "in")
+                }
                 if (v1.geometry == TransitionGeometry.LOOP) {
                     assertTrue(plan.out.bars == 2 || plan.out.bars == 4, "outgoing loop must be 2 or 4 bars")
                     assertEquals(plan.out.bars * 4.0 * plan.out.beatSec,

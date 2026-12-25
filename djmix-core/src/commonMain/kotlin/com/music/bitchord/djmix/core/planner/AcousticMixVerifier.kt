@@ -567,7 +567,14 @@ object AcousticMixVerifier {
             }
         }
         val rollingDeltas = rollingEnergy.map { it.second }
-        val dip = (-(rollingDeltas.minOrNull() ?: 0.0)).coerceAtLeast(0.0)
+        // Stamped double drops: the pre-strike fade (ride, chop, half-beat air) is the
+        // designed shape, not a hole. Judge ENERGY_HOLE from the strike onwards only;
+        // spike and the per-beat local checks keep their full windows.
+        val dipDeltas = if (plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0) {
+            val strikeSec = (plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0
+            rollingEnergy.filter { it.first >= strikeSec }.map { it.second }
+        } else rollingDeltas
+        val dip = (-(dipDeltas.minOrNull() ?: 0.0)).coerceAtLeast(0.0)
         val spike = (rollingDeltas.maxOrNull() ?: 0.0).coerceAtLeast(0.0)
         // Compare adjacent beats everywhere, including the strike and first solo
         // bars. Subtract natural source movement; no drop-attack exemption can
@@ -855,8 +862,14 @@ object AcousticMixVerifier {
         val move = plan.choreography ?: return plan.copy(acousticVerification = report)
         if (report.source != AcousticProbeSource.NATIVE_PCM)
             return plan.copy(acousticVerification = report)
-        val trim = report.recommendedDeckBAutoTrimDb?.takeIf { abs(it - move.deckBAutoTrimDb) >= .25f } ?: move.deckBAutoTrimDb
-        val gains = report.energyCorrection.ifEmpty { move.energyGain }
+        // A stamped true double drop keeps the planner's drop-window level match: the
+        // whole-overlap recommendation would quiet B's drop against A's again.
+        val trueDD = plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
+        val trim = if (trueDD) move.deckBAutoTrimDb
+            else report.recommendedDeckBAutoTrimDb?.takeIf { abs(it - move.deckBAutoTrimDb) >= .25f } ?: move.deckBAutoTrimDb
+        // Stamped true double drops keep the planner's gain shape: repair gains would
+        // refill the designed ride/air energy profile the envelope was built around.
+        val gains = if (trueDD) move.energyGain else report.energyCorrection.ifEmpty { move.energyGain }
         val tuned = move.copy(deckBAutoTrimDb = trim, energyGain = gains,
             bassBreathFloor = report.recommendedBassBreathFloor ?: move.bassBreathFloor)
         val changed = tuned != move
@@ -889,7 +902,7 @@ object AcousticMixVerifier {
         var best = calibrated
         var measured: AcousticVerificationReport = final
         var passes = 1
-        while (passes < MAX_REPAIR_PASSES && measured.hardDefects.any { it in ENERGY_DEFECTS }) {
+        while (passes < MAX_REPAIR_PASSES && !trueDD && measured.hardDefects.any { it in ENERGY_DEFECTS }) {
             val current = best.choreography ?: break
             val next = best.copy(choreography = current.copy(
                 energyGain = composedGain(current.energyGain, measured.energyCorrection),

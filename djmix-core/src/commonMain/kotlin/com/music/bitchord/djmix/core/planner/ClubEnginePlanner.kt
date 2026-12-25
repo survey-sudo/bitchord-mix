@@ -40,6 +40,7 @@ import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import com.music.bitchord.djmix.core.recipes.MuffleWindow
 import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.ln
@@ -1665,6 +1666,49 @@ internal object ClubEnginePlanner {
         return keys?.qualify(guarded) ?: guarded
     }
 
+    /**
+     * Local tempo around a verified drop: robust line fit of beatsMs over the 48 beats
+     * after the drop, beats numbered by rounding to the median interval so a missing
+     * beat does no harm. Used only when it differs from the stored whole-song bpm by
+     * more than the .05% deadband and less than 1%, with a regular grid; otherwise the
+     * stored bpm stands (steady songs move by nothing).
+     */
+    private fun localTempoBpm(track: TrackAnalysisV3, dropMs: Long): Double {
+        val stored = track.bpm
+        if (stored <= 1.0 || dropMs < 0) return stored
+        val windowMs = 48 * 60_000.0 / stored
+        val beats = track.beatsMs.filter { it.toDouble() in dropMs.toDouble()..(dropMs + windowMs) }
+        if (beats.size < 24) return stored
+        val intervals = beats.zipWithNext { a, b -> (b - a).toDouble() }.filter { it > 0.0 }.sorted()
+        if (intervals.size < 12) return stored
+        val median = intervals[intervals.size / 2]
+        if (median <= 0.0) return stored
+        val xs = beats.map { (it - beats.first()).toDouble() / median }
+        val n = beats.size.toDouble()
+        val meanX = xs.average()
+        val meanY = beats.map { it.toDouble() }.average()
+        var sxy = 0.0
+        var sxx = 0.0
+        for (i in beats.indices) {
+            val dx = xs[i].roundToLong().toDouble() - meanX
+            sxy += dx * (beats[i] - meanY)
+            sxx += dx * dx
+        }
+        if (sxx <= 0.0) return stored
+        val slope = sxy / sxx
+        if (slope <= 0.0) return stored
+        // Regularity: every beat within a quarter interval of the fit.
+        var maxResidual = 0.0
+        for (i in beats.indices) {
+            val predicted = meanY + slope * (xs[i].roundToLong() - meanX)
+            maxResidual = maxOf(maxResidual, abs(beats[i] - predicted))
+        }
+        if (maxResidual > median * .25) return stored
+        val local = 60_000.0 / slope
+        val relDiff = abs(local - stored) / stored
+        return if (relDiff > .0005 && relDiff < .01) local else stored
+    }
+
     private fun place(
         request: PlannerRequest,
         recipe: RecipeCatalogEntry,
@@ -1698,6 +1742,43 @@ internal object ClubEnginePlanner {
             requestedMove.copy(outgoingRate = legacy.outgoingRate, incomingRate = legacy.incomingRate,
                 approachSeconds = legacy.approachSeconds, tempoGlide = legacy, blendTempoClock = null)
         } else requestedMove
+        // True double drop (owner-approved shape): both landings are verified stored drops
+        // with a bass breakdown before each. Without that pair DOUBLE_DROP is not placed at
+        // all (an intro landing is not a double drop); other techniques still serve the pair.
+        // The move plays A at its native tempo, B at A's folded tempo, and settles B back to
+        // its own tempo over 12 bars after the shared drop (the settle glide in the clock).
+        val alignedDD = originalMove.technique == DjTechnique.DOUBLE_DROP && !deriveDiscardedGeometry &&
+            ForbiddenFxGuard.doubleDropPairVerified(context.out, context.incoming)
+        // Clashing keys take the hats/top-only shape instead of the aligned one.
+        val clashDD = originalMove.technique == DjTechnique.DOUBLE_DROP && !deriveDiscardedGeometry &&
+            !alignedDD && ForbiddenFxGuard.doubleDropClashVerified(context.out, context.incoming)
+        val trueDD = alignedDD || clashDD
+        if (originalMove.technique == DjTechnique.DOUBLE_DROP && !trueDD) return null
+        val verifiedOutDrops = if (trueDD) ForbiddenFxGuard.verifiedDoubleDrops(context.out, outgoingSide = true)
+            else emptyList()
+        val verifiedInDrops = if (trueDD) ForbiddenFxGuard.verifiedDoubleDrops(context.incoming, outgoingSide = false)
+            else emptyList()
+        // The double drop lands each song's strongest verified drop (biggest sub-bass rise):
+        // the two biggest drops collide. Weaker verified drops belong to the other arrival
+        // moves; a second pairing of the same technique would only compete on score noise.
+        // P3: filter the outgoing drops to those still playable (exit at/after the trueDD
+        // floor, 12-bar tail inside the song) BEFORE take(1), so a strong-but-passed drop
+        // does not veto a usable later one after a seek or late re-plan.
+        val verifiedOutByRise = if (trueDD) {
+            val outBarMs = 240_000.0 / context.out.bpm
+            val ddFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS,
+                request.minExitMs ?: 0, previousHandoffExitFloorMs(request), absoluteExitFloor(context.out),
+                request.outDecodeRangeMs?.startMs ?: 0)
+            verifiedOutDrops.filter { payoff ->
+                payoff.timeMs - 8 * outBarMs >= ddFloor.toDouble() &&
+                    payoff.timeMs + 12 * outBarMs <= context.outEnd.toDouble()
+            }.sortedByDescending {
+                ForbiddenFxGuard.doubleDropSubRiseDb(context.out, it) ?: 0f
+            }.take(1)
+        } else emptyList()
+        val verifiedInByRise = if (trueDD) verifiedInDrops.sortedByDescending {
+            ForbiddenFxGuard.doubleDropSubRiseDb(context.incoming, it) ?: 0f
+        }.take(1) else emptyList()
         val shared = originalMove.tempoGlide
         val endRate = shared?.let { it.outgoingRate / it.incomingRate } ?: 1.0
         val startRate = if (endRate > 0.0) 1.0 / endRate else 1.0
@@ -1707,7 +1788,7 @@ internal object ClubEnginePlanner {
         val wideClockAllowed = alignedGap <= MIX_MAX_STRETCH + 1e-9 ||
             (originalMove.technique in wideGlideClockMoves &&
                 endRate in 0.855..1.17 && startRate in 0.855..1.17)
-        val duringBlend = blendClock && !extendLoops && shared != null && originalMove.beatMatched &&
+        val duringBlend = !trueDD && blendClock && !extendLoops && shared != null && originalMove.beatMatched &&
             originalMove.family != DjArchetypeFamily.TEMPO_BRIDGE &&
             alignedGap > 1e-6 && wideClockAllowed && originalMove.outgoingLoopStartSec == null &&
             originalMove.incomingLoopStartSec == null && originalMove.bedCarry == null && !originalMove.splitTimelineLoopCarry
@@ -1722,7 +1803,23 @@ internal object ClubEnginePlanner {
         if (establishedMove != null && (establishedMove.outgoingLoopStartSec != null ||
                 establishedMove.incomingLoopStartSec != null || establishedMove.bedCarry != null ||
                 establishedMove.splitTimelineLoopCarry || established?.recipeParams?.get("beatRollSafe") == 1.0)) return established
-        val move = if (duringBlend && shared != null) {
+        val move = if (trueDD) {
+            val fold = TempoBridgePlanner.octaveFold(context.out.bpm, context.incoming.bpm)
+            // Match B to A's tempo AT the drop, not its whole-song average: a song whose
+            // local tempo differs by ~0.25% otherwise drifts 30-50ms over the 12-bar carry.
+            // Playback tracking pulls B back to the overlapBpm grid, so both numbers move.
+            val outLocalBpm = verifiedOutByRise.firstOrNull()?.let { localTempoBpm(context.out, it.timeMs) }
+                ?: context.out.bpm
+            val inLocalBpm = verifiedInByRise.firstOrNull()?.let { localTempoBpm(context.incoming, it.timeMs) }
+                ?: context.incoming.bpm
+            val sharedBpm = outLocalBpm
+            val inRate = sharedBpm / (inLocalBpm * fold)
+            Vc108Choreography(DjTechnique.DOUBLE_DROP, outgoingRate = 1.0, incomingRate = inRate,
+                approachSeconds = 0.0,
+                tempoGlide = SharedTempoGlide(sharedBpm, outgoingRate = 1.0, incomingRate = inRate,
+                    approachSeconds = 0.0, settleSeconds = 48 * 60.0 / sharedBpm),
+                beatMatched = true)
+        } else if (duringBlend && shared != null) {
             originalMove.copy(outgoingRate = endRate, incomingRate = startRate, approachSeconds = 0.0,
                 tempoGlide = shared.copy(overlapBpm = request.outTrack.bpm * (1.0 + endRate) / 2.0,
                     outgoingRate = endRate, incomingRate = startRate, approachSeconds = 0.0, settleSeconds = 0.0))
@@ -1732,12 +1829,45 @@ internal object ClubEnginePlanner {
         val out = context.out
         val incoming = context.incoming
         val fading = context.fading
-        val beat = if (duringBlend) 60_000 / move.tempoGlide!!.overlapBpm else
+        val beat = if (trueDD) 60_000 / move.tempoGlide!!.overlapBpm else if (duringBlend) 60_000 / move.tempoGlide!!.overlapBpm else
             60_000 / out.bpm.takeIf { it > 1 }.orDefault(120.0) / move.outgoingRate
         val incomingBeat = 60_000 / incoming.bpm.takeIf { it > 1 }.orDefault(120.0) / move.incomingRate
         val incomingNativeBeat = incomingBeat * move.incomingRate
-        val autoTrim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
+        val autoTrim = if (trueDD) {
+            // Match B's drop level to A's drop level (the reference shape), not whole-song
+            // loud sections: mean short-term LUFS over the 4 bars after each verified drop.
+            fun dropLufs(track: TrackAnalysisV3, atMs: Long): Float? {
+                val values = (1..16).mapNotNull { track.shortTermLufsAt(atMs + it * 500L) }
+                return if (values.isEmpty()) null else values.average().toFloat()
+            }
+            val outDrop = verifiedOutByRise.firstOrNull()
+            val inDrop = verifiedInByRise.firstOrNull()
+            val la = outDrop?.let { dropLufs(out, it.timeMs) }
+            val lb = inDrop?.let { dropLufs(incoming, it.timeMs) }
+            if (la != null && lb != null && (la - lb).isFinite()) (la - lb).coerceIn(-9f, 9f)
+            else (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
+                .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        } else (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs)
             .takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
+        // M4 ride depth from stored loudness: A's level in the 4 bars before its drop
+        // minus B's 4 bars after its drop (less 6.5), clamped 0..9.1 dB. Fallback .35.
+        val rideGain: Float = if (trueDD) {
+            val outDrop = verifiedOutByRise.firstOrNull()
+            val inDrop = verifiedInByRise.firstOrNull()
+            fun beforeLufs(track: TrackAnalysisV3, atMs: Long): Float? {
+                val values = (1..16).mapNotNull { track.shortTermLufsAt(atMs - it * 500L) }
+                return if (values.isEmpty()) null else values.average().toFloat()
+            }
+            val before = outDrop?.let { beforeLufs(out, it.timeMs) }
+            val after = inDrop?.let { d ->
+                (1..16).mapNotNull { incoming.shortTermLufsAt(d.timeMs + it * 500L) }
+                    .takeIf { it.isNotEmpty() }?.average()?.toFloat()
+            }
+            if (before != null && after != null && before.isFinite() && after.isFinite()) {
+                val rideDb = (before - (after - 6.5f)).coerceIn(0f, 9.1f)
+                10f.pow(-rideDb / 20f)
+            } else .35f
+        } else .35f
         val settleRunwayMs = maxOf((move.tempoGlide?.settleSeconds ?: 0.0) * 1_030,
             if (compact) incomingNativeBeat else maxOf(8 * incomingNativeBeat,
                 move.copy(deckBAutoTrimDb = autoTrim).trimRecoverySeconds(incomingNativeBeat / 1000.0) * 1000))
@@ -1764,7 +1894,15 @@ internal object ClubEnginePlanner {
         val preferredMinimum = (out.durationMs * .74).roundToLong()
         val phraseMinimum = context.outroSectionStartMs?.let { minOf(preferredMinimum, it) } ?: preferredMinimum
         val preferredMaximum = (out.durationMs * .90).roundToLong()
-        val minimum = if (compact) hardFloor else maxOf(hardFloor, phraseMinimum,
+        // A true double drop starts before A's verified drop by construction (the strike is
+        // that drop, and A then plays 12 bars past it), so the generic exit floors that keep
+        // blends out of the final peak span (exitFloorMs on minSafeExitMs, structureless
+        // finished-material) would veto the reference pair outright (s08: floor 163400 vs
+        // exit 128617). The physical floors (commit lead, absolute 62%, decode range) stay.
+        val trueDDFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS,
+            request.minExitMs ?: 0, previousHandoffExitFloorMs(request), absoluteExitFloor(out),
+            request.outDecodeRangeMs?.startMs ?: 0)
+        val minimum = if (trueDD) trueDDFloor else if (compact) hardFloor else maxOf(hardFloor, phraseMinimum,
             if (modern) 0 else minOf((economyFloor - lead).roundToLong(), preferredMaximum))
         val outEnd = context.outEnd
         val inEnd = context.inEnd
@@ -1803,7 +1941,8 @@ internal object ClubEnginePlanner {
         val payoffGated = move.technique in ForbiddenFxGuard.PAYOFF_GATED_TECHNIQUES && !deriveDiscardedGeometry
         val payoffDrops = if (payoffGated) ForbiddenFxGuard.realDrops(incoming) else emptyList()
         val hasGrooveSplit = !relaxedAdmission && candidateGroove != null && out.energyCurve.isNotEmpty()
-        val defaultDrops = if (!relaxedAdmission && candidateGroove != null && !hasGrooveSplit) {
+        val defaultDrops = if (trueDD) verifiedInDrops.map { it.timeMs }
+        else if (!relaxedAdmission && candidateGroove != null && !hasGrooveSplit) {
             dropsAll.filter { it >= candidateGroove }
         } else dropsAll
         if ((needsArrival && defaultDrops.isEmpty()) || (hook && openingTeaser == null) ||
@@ -1813,6 +1952,7 @@ internal object ClubEnginePlanner {
                 DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.INSTRUMENTAL_BED, DjTechnique.GROOVE_TRADE)) 16 else 8
         val longest = if (openingTeaser != null && move.nativeDrop) minOf(maxBars, 8) else maxBars
         val lengths = when {
+            trueDD -> listOf(20)
             sectionHandover -> if (compact) listOf(2, 1) else listOf(4, 2)
             extendLoops -> listOf(longest, 8).distinct()
             else -> listOf(longest, 8, 4).distinct() + if (compact) listOf(2, 1) else emptyList()
@@ -1837,6 +1977,7 @@ internal object ClubEnginePlanner {
                     maxOf(incomingBeat, 4 * beat).roundToLong()
                 move.nativeDrop -> active - (bars * 4 * beat).roundToLong()
                 phraseBlend -> active - (bars * 2 * beat).roundToLong()
+                trueDD -> 12 * bar
                 pairedArrival && active >= 6 * bar -> minOf(4 * bar, active / 2)
                 else -> (beat * 4).roundToLong().coerceAtMost(active / 2)
             }
@@ -1853,7 +1994,7 @@ internal object ClubEnginePlanner {
                 if (hook) openingCandidates.firstOrNull()
                 else AutoIntroTeaser.closestRateSafe(openingCandidates, teaserSpanForFit, move.incomingRate)
             } else null
-            val baseTeaser = if (bars >= 4 && !move.nativeDrop && needsArrival) {
+            val baseTeaser = if (bars >= 4 && !move.nativeDrop && needsArrival && !trueDD) {
                 val arrivalFloor = if (candidateGroove != null && !hasGrooveSplit) maxOf(baseInFloor, candidateGroove) else baseInFloor
                 val arrivalDrops = (if (payoffGated) payoffDrops.map { it.first } else dropsAll).filter { it >= arrivalFloor }
                 val runOn = ((maxOf(active - tail, (16 * beat).roundToLong()) - (16 * beat).roundToLong()) * move.incomingRate).roundToLong()
@@ -1873,14 +2014,18 @@ internal object ClubEnginePlanner {
             } else maxOf(active - tail, if (baseTeaser == null || move.technique == DjTechnique.DUB_ECHO_FREEZE) 0
                 else (16 * beat).roundToLong())
             val jointBar = maxOf(4 * beat, 4 * incomingBeat)
-            val candidateBeforeStrike = if (!duringBlend && move.beatMatched && !move.nativeDrop && hookCycleMs == null) {
+            val candidateBeforeStrike = if (!trueDD && !duringBlend && move.beatMatched && !move.nativeDrop && hookCycleMs == null) {
                 (floor(rawBeforeStrike / jointBar + 1e-6) * jointBar).roundToLong()
                     .takeIf { it > 0 && it < active } ?: rawBeforeStrike
             } else rawBeforeStrike
             val baseTeaserHold = baseTeaser?.let { (approach + 16 * beat).roundToLong() }
             val release = approach + active
             fun safeVocalCue(cue: Long) = safeVocalCue(request, incoming, baseInFloor, cue, relaxedAdmission)
-            fun entryPermitted(atMs: Long, isDrop: Boolean) = if (relaxedAdmission) {
+            fun entryPermitted(atMs: Long, isDrop: Boolean) = if (trueDD) {
+                // The cue is derived backwards from a verified B drop; the structural
+                // opening preference (written for short overlaps) must not veto it.
+                TrackSignalOps.entryAllowed(incoming, atMs, isDrop)
+            } else if (relaxedAdmission) {
                 TrackSignalOps.entryAllowed(incoming, atMs, isDrop)
             } else {
                 TrackSignalOps.entryStrictAllowed(incoming, atMs, isDrop)
@@ -1971,7 +2116,8 @@ internal object ClubEnginePlanner {
                             incoming.beatsMs.any { abs(it - cue) <= 40L } }
                 }
                 val inFloor = maxOf(baseInFloor, effectiveGroove ?: 0L)
-                val dropCues = (if (payoffGated) payoffDrops.map { it.first } else dropsAll).mapNotNull { drop ->
+                val dropCues = (if (trueDD) verifiedInByRise.map { it.timeMs }
+                    else if (payoffGated) payoffDrops.map { it.first } else dropsAll).mapNotNull { drop ->
                     val rawCue = drop - strikeInAdvance
                     val cue = if (move.nativeDrop) rawCue else snapToBeatGrid(incoming, rawCue, incomingNativeBeat)
                     val quietPreroll = !relaxedAdmission && effectiveGroove != null && cue < effectiveGroove &&
@@ -1984,7 +2130,9 @@ internal object ClubEnginePlanner {
                         else -> entryCueCeiling
                     }
                     if (cue in baseInFloor..cueCeiling && !quietPreroll && cue + incomingAdvance < inEnd &&
-                        safeVocalCue(if (move.nativeDrop) drop else cue) &&
+                        // Stamped plans: B is inaudible at the cue (fader 0, then muffled/hats
+                        // only), so the sung-line cue rule cannot apply to the pre-roll entry.
+                        (trueDD || safeVocalCue(if (move.nativeDrop) drop else cue)) &&
                         entryPermitted(cue, true)
                     ) cue else null
                 }
@@ -2049,12 +2197,16 @@ internal object ClubEnginePlanner {
             val sourceBeforeStrike = tempoClock?.advance(DeckTarget.OUT, (approach + beforeStrike) / 1000.0)?.times(1000)
                 ?: (lead + beforeStrike * move.outgoingRate)
             val buildEnds = if (needsArrival) context.outgoingBuildEnds else emptyList()
-            val preferredArrivals = if (pairedArrival) buildEnds.filter { end ->
+            val preferredArrivals = if (trueDD) verifiedOutByRise.map { it.timeMs }
+            else if (pairedArrival) buildEnds.filter { end ->
                 context.outgoingArrivals.any { abs(it - end) <= 40 }
             } + context.outgoingArrivals else buildEnds
             val outBeatMs = 60_000.0 / out.bpm.takeIf { it > 1 }.orDefault(120.0)
             val preferredStarts = preferredArrivals.distinct().map {
-                snapToBeatGrid(out, (TrackSignalOps.musicalArrivalAt(out, it) - sourceBeforeStrike).roundToLong(), outBeatMs)
+                // A true double drop starts from the stored payoff time itself: resolving it
+                // through musicalArrivalAt can shift the strike a whole beat off A's drop.
+                val arrival = if (trueDD) it else TrackSignalOps.musicalArrivalAt(out, it)
+                snapToBeatGrid(out, (arrival - sourceBeforeStrike).roundToLong(), outBeatMs)
             }
             fun startsAt(anchors: List<Long>) = anchors.map {
                 val raw = (it - if (move.nativeDrop) sourceBeforeStrike else lead).roundToLong()
@@ -2287,7 +2439,12 @@ internal object ClubEnginePlanner {
                 // A stem move has no dry rendition of itself: without its stems the planner ranks again.
                 hasNoStemVariant = !move.technique.isStemDependentMove,
                 recipeParams = mapOf("overlapBars" to bars.toDouble(), "incomingHoldSec" to planHold / 1000.0,
-                    "clubEngine" to 1.0, "incomingBeatSec" to incomingNativeBeat / 1000.0),
+                    "clubEngine" to 1.0, "incomingBeatSec" to incomingNativeBeat / 1000.0) +
+                    (if (trueDD) mapOf(ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM to 1.0,
+                        ForbiddenFxGuard.DROP_PAYOFF_VERIFIED_PARAM to 1.0,
+                        ForbiddenFxGuard.TRUE_DOUBLE_DROP_RIDE_PARAM to rideGain.toDouble()) +
+                        (if (clashDD) mapOf(ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM to 1.0)
+                        else emptyMap()) else emptyMap()),
                 incomingKeyCamelot = incoming.keyCamelot, lastPhraseDownbeatMs = (exit + planSourceBeforeStrike).roundToLong(),
                 choreography = localMove, placementReasons = listOfNotNull(move.technique.displayName,
                     CandidateGenerator.ENTRY_GROOVE_TAG.takeIf { !relaxedAdmission && chosenEnergetic && candidateGroove != null },
@@ -2345,6 +2502,8 @@ internal object ClubEnginePlanner {
             // is not on a real B drop is not placed at this length; keep searching.
             if (payoffGated && ForbiddenFxGuard.payoffScore(incoming,
                     ForbiddenFxGuard.planLandingMs(request, placed)) < ForbiddenFxGuard.REAL_DROP_MIN_SCORE) continue
+            if (trueDD && !ForbiddenFxGuard.hasVerifiedDoubleDrop(incoming,
+                    ForbiddenFxGuard.planLandingMs(request, placed), outgoingSide = false)) continue
             if (closeIncoming) {
                 if (rollClosedFallback == null) rollClosedFallback = placed
                 continue
