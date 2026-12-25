@@ -1,15 +1,19 @@
 package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.contracts.CraftMove
+import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.PayoffBar
 import com.music.bitchord.djmix.core.contracts.PayoffKind
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.legacyLevelForEnergy
+import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
 import kotlinx.serialization.json.Json
 import java.util.zip.GZIPInputStream
 import kotlin.math.abs
 import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -60,5 +64,21 @@ class HookPhoneReplayTest {
             val lags = AcousticMixVerifier.gridKickLags(request, drifting)
             assertTrue(lags.any { abs(it) > 15.0 }, "$offMs ms: $lags")
         }
+    }
+
+    private fun first(request: PlannerRequest) = ClubEnginePlanner.candidatePool(request, BuiltInRecipeCatalog.entries)
+        .let { MaestroJointRanker.scored(it.request, it.candidates) }.first().first.choreography?.craft?.move
+
+    /** Both songs have timed lyrics on the phone, so no long blend of the pair is clean; the hook is. */
+    @Test fun aCleanHookIsNotDroppedBecauseTheLongBlendsClash() {
+        assertEquals(CraftMove.HOOK_BUILD_DROP, first(request()))
+    }
+
+    @Test fun aHookUnderTwoVoicesOrJustPlayedStaysOut() {
+        val request = request()
+        val sung = (0L until 225_000L step 1_000).map { LyricPhraseSpan(it, it + 1_000) }
+        assertNotEquals(CraftMove.HOOK_BUILD_DROP, first(request.copy(
+            outTrack = request.outTrack.copy(lyricSpans = sung), inTrack = request.inTrack.copy(lyricSpans = sung))))
+        assertNotEquals(CraftMove.HOOK_BUILD_DROP, first(request.copy(recentRecipeIds = listOf("HOOK_BUILD_DROP"))))
     }
 }
