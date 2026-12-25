@@ -551,7 +551,7 @@ internal class EngineEntryCoordinator(
             // Never direct-enter a song already heard past the grace, even if ExoPlayer is
             // momentarily not playing (call, rebuffer, pause): stand down here and let the
             // mid-song branch retry when playback resumes.
-            if (verdictFor(id, false).reason == null && canDirectEnter(exo)) {
+            if (verdictFor(id, false).reason == null && canMidSongRendition(item) && canDirectEnter(exo)) {
                 val failure = directEnter(exo)
                 if (failure == null) {
                     lastNoteKey = null
