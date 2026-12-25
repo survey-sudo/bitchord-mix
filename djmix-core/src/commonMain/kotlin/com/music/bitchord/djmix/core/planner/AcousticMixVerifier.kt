@@ -567,7 +567,14 @@ object AcousticMixVerifier {
             }
         }
         val rollingDeltas = rollingEnergy.map { it.second }
-        val dip = (-(rollingDeltas.minOrNull() ?: 0.0)).coerceAtLeast(0.0)
+        // Stamped double drops: the pre-strike fade (ride, chop, half-beat air) is the
+        // designed shape, not a hole. Judge ENERGY_HOLE from the strike onwards only;
+        // spike and the per-beat local checks keep their full windows.
+        val dipDeltas = if (plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0) {
+            val strikeSec = (plan.swapDownbeatMs - plan.frozenExitMs) / 1000.0
+            rollingEnergy.filter { it.first >= strikeSec }.map { it.second }
+        } else rollingDeltas
+        val dip = (-(dipDeltas.minOrNull() ?: 0.0)).coerceAtLeast(0.0)
         val spike = (rollingDeltas.maxOrNull() ?: 0.0).coerceAtLeast(0.0)
         // Compare adjacent beats everywhere, including the strike and first solo
         // bars. Subtract natural source movement; no drop-attack exemption can
