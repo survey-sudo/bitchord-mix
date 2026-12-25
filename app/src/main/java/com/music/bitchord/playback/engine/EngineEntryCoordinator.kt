@@ -19,10 +19,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.sin
 
 /**
  * Takes over an item ExoPlayer is already audibly playing without cutting the music: builds and
@@ -233,9 +230,11 @@ internal class EngineMidSongSwitch(
             val steps = rampSteps.coerceAtLeast(1)
             for (i in 1..steps) {
                 if (!valid(exo, item, startSeekEpoch) || !next.isPlaying || prewarmFailed) return rampAbort()
-                val angle = (PI / 2.0) * (i.toDouble() / steps)
-                next.volume = (exoVolume * sin(angle)).toFloat()
-                exo.volume = exoVolume * cos(angle).toFloat()
+                // Linear (not equal-power): same song on both players, so gains must sum to
+                // the slot exactly — sine/cosine overlap peaks at ~1.4x mid-ramp.
+                val frac = i.toDouble() / steps
+                next.volume = (exoVolume * frac).toFloat()
+                exo.volume = (exoVolume * (1.0 - frac)).toFloat()
                 if (i < steps && waitForSignal(rampStepMs, next, exo) { !valid(exo, item, startSeekEpoch) }) {
                     return rampAbort()
                 }
