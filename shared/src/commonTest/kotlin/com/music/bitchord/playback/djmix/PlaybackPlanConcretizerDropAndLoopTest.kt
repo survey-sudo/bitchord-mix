@@ -835,6 +835,13 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                     "$recipeId ${outBpm}->$inBpm concretize null: ${v1}",
                 )
                 val plan = assertNotNull(concrete.plan, "$recipeId ${outBpm}->$inBpm plan null ${concrete.fallbackReason}")
+                if (recipeId == "F8") {
+                    // PB-4: the stamped 20-bar ceiling must actually reach the concretized
+                    // plan (the generic 16-bar clamp runs first), and the stamp survives.
+                    assertEquals(1.0, v1.recipeParams["trueDoubleDrop"],
+                        "$recipeId ${outBpm}->$inBpm stamped true double drop")
+                    assertEquals(20, plan.totalBars, "$recipeId ${outBpm}->$inBpm totalBars reaches the stamped 20")
+                }
                 val runtimePlan = assertNotNull(concrete.transitionPlanV1)
                 val clock = LoopMix.Clock(plan)
                 assertTrue(
@@ -867,6 +874,21 @@ class PlaybackPlanConcretizerDropAndLoopTest {
                     highQuality = true, outStopAtSec = outStop,
                 )
                 val geometry = RecipeInterpreter.freezeVc108DeckRates(runtimePlan, rawGeometry, sampleRate)
+                if (recipeId == "F8") {
+                    // Both decks sit exactly on their verified drops at the strike frame.
+                    val strikeFrame = (runtimePlan.swapDownbeatMs - runtimePlan.frozenExitMs) / 1000.0 * sampleRate
+                    fun knotAt(deck: com.music.bitchord.djmix.core.contracts.DeckRenderSetupV1, srcMs: Double, what: String) {
+                        val idx = deck.knotFrames.indices.minByOrNull { abs(deck.knotFrames[it] - strikeFrame) }
+                        assertNotNull(idx, "$recipeId ${outBpm}->$inBpm $what knot at strike")
+                        assertTrue(abs(deck.knotFrames[idx] - strikeFrame) <= 2.0,
+                            "$recipeId ${outBpm}->$inBpm $what knot frame ${deck.knotFrames[idx]} vs strike $strikeFrame")
+                        val srcSec = deck.regionStartSec + deck.knotPositions[idx] / sampleRate
+                        assertTrue(abs(srcSec * 1000.0 - srcMs) <= 40.0,
+                            "$recipeId ${outBpm}->$inBpm $what knot source ${srcSec * 1000.0} vs drop $srcMs")
+                    }
+                    knotAt(geometry.out, runtimePlan.recipeParams["strikeOutSourceMs"] ?: -1.0, "out")
+                    knotAt(geometry.inbound, runtimePlan.recipeParams["strikeInSourceMs"] ?: -1.0, "in")
+                }
                 if (v1.geometry == TransitionGeometry.LOOP) {
                     assertTrue(plan.out.bars == 2 || plan.out.bars == 4, "outgoing loop must be 2 or 4 bars")
                     assertEquals(plan.out.bars * 4.0 * plan.out.beatSec,

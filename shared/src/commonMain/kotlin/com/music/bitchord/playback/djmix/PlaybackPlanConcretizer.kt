@@ -142,7 +142,7 @@ object PlaybackPlanConcretizer {
         val exitSec = v1.frozenExitMs / 1000.0
         val barSec = (v1.barDurationMs / 1000.0).coerceAtLeast(0.5)
         val overlapBars = (v1.overlapDurationMs.toDouble() / v1.barDurationMs.coerceAtLeast(500L))
-            .roundToInt().coerceIn(1, 16)
+            .roundToInt().coerceIn(1, if (v1.recipeParams["trueDoubleDrop"] == 1.0) 20 else 16)
         val requestedRecipe = RecipeId.fromCode(v1.recipeId)
         val frozenRecipe = RecipeRegistry.byId(v1.recipeId)
         val effectiveNoStem = input.preferNoStemVariant || !input.stemsExpected || v1.requiredStems.isEmpty()
