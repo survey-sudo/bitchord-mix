@@ -880,10 +880,19 @@ internal class EnginePlayer(
             // seek waited in silence, and every further tap or drag started over.
             val decoding = live?.takeIf { it.entry === entry && !it.cancelled && it.job?.isActive == true }
                 ?: startLiveDecode(entry, token)
-            val publishedBox = withTimeoutOrNull(LIVE_START_TIMEOUT_MS) {
-                val p = decoding.playable.await()
-                if (p != null) decoding.written.first { it >= requested + LIVE_PREBUFFER_FRAMES }
-                listOf(p)
+            // Stall-based, not total: a slow stream decodes from 0:00 and may need far longer
+            // than the window in total; only a full window without written progress gives up.
+            var lastWritten = -1L
+            val publishedBox = loop@ while (true) {
+                val box = withTimeoutOrNull(LIVE_START_TIMEOUT_MS) {
+                    val p = decoding.playable.await()
+                    if (p != null) decoding.written.first { it >= requested + LIVE_PREBUFFER_FRAMES }
+                    listOf(p)
+                }
+                if (box != null) break@loop box
+                val w = decoding.written.value
+                if (w == lastWritten) break@loop null
+                lastWritten = w
             }
             if (epoch != token) return@launch
             if (publishedBox == null) {
