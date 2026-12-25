@@ -1232,36 +1232,36 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 val airShut = strike - .5 * beat
                 val airEnd = strike - .02 * beat
                 if (out) {
-                    // Ride the outgoing song (and with it the build) down 5 dB smoothly from
-                    // bar -8 to bar -4 and hold, so the shared drop gets its full level back
-                    // on the beat instead of both songs running into the ceiling. (3 dB was
-                    // refilled by the limiter at the gate-slice peaks; 5 dB puts bar -1's
-                    // peaks below the ceiling so the step survives the master.) The half-beat
-                    // air hides the restore; nothing before the mix start is touched.
-                    points += ramp(strike - 8 * barSec, strike - 4 * barSec, 1f, .562f)
-                    add(airOpen, .562f)
+                    // Ride the outgoing song (and with it the build) down smoothly from full
+                    // level at the mix start to the measured headroom depth by bar -4 and hold,
+                    // so the last build bar sits below the master ceiling (no limiter refill)
+                    // and the shared drop steps up cleanly. Both decks land at the headroom
+                    // level (x0.708) on the beat; the air hides the restore. Depth is the
+                    // smallest ride that reaches the +4.5..5.5 dB master step (measured).
+                    points += ramp(strike - 8 * barSec, strike - 4 * barSec, 1f, .447f)
+                    add(airOpen, .447f)
                     add(airShut, 0f)
                     add(airEnd, 0f)
                     if (clashDD) {
-                        // Top end only over the drop: +5 dB at the strike easing to +3 dB by
-                        // bar 8 and -20 dB at the release (the HPF lane carries the thinning).
-                        add(strike, 1.778f)
-                        add(strike + 4 * barSec, 1.585f)
-                        add(strike + 8 * barSec, 1.413f)
-                        add(release, .1f)
+                        // Top end only over the drop: +5 dB over headroom at the strike easing
+                        // to +3 dB by bar 8 and -20 dB at the release (HPF lane thins it).
+                        add(strike, 1.259f)
+                        add(strike + 4 * barSec, 1.122f)
+                        add(strike + 8 * barSec, 1f)
+                        add(release, .071f)
                     } else {
-                        add(strike, 1f)
-                        add(strike + 4 * barSec, 1f)
-                        points += ramp(strike + 4 * barSec, strike + 8 * barSec, 1f, .70f)
-                        points += ramp(strike + 8 * barSec, release, .70f, 0f)
+                        add(strike, .708f)
+                        add(strike + 4 * barSec, .708f)
+                        points += ramp(strike + 4 * barSec, strike + 8 * barSec, .708f, .496f)
+                        points += ramp(strike + 8 * barSec, release, .496f, 0f)
                     }
                 } else {
                     if (clashDD) {
-                        // Hats-only tease: buried at entry, opens to +3 dB by the air.
+                        // Hats-only tease: buried at entry, opens to the headroom level by bar -4.
                         if (start > 0.0) add(start, 0f)
-                        points += ramp(start, strike - 7 * barSec, .063f, .631f)
-                        points += ramp(strike - 7 * barSec, strike - 4 * barSec, .631f, 1f)
-                        points += ramp(strike - 4 * barSec, airOpen, 1f, 1.413f)
+                        points += ramp(start, strike - 7 * barSec, .045f, .447f)
+                        points += ramp(strike - 7 * barSec, strike - 4 * barSec, .447f, .708f)
+                        add(airOpen, .708f)
                     } else {
                         if (start > 0.0) add(start, 0f)
                         points += ramp(start, strike - 4 * barSec, 0f, .398f)
@@ -1270,7 +1270,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     }
                     add(airShut, 0f)
                     add(airEnd, 0f)
-                    add(strike, 1f)
+                    // Land at headroom level on the beat, glide back to exactly 1.0 by the
+                    // release (the deck's normal level when the script hands back).
+                    add(strike, .708f)
+                    points += ramp(strike, release, .708f, 1f)
                 }
             }
             doubleDrop -> {
@@ -1379,15 +1382,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         }
         add(release, if (out) 0f else 1f)
         val sorted = points.toMap().toList().sortedBy { it.first }
-        // True double drops carry 3 dB of master headroom on both faders: with two full
-        // songs landing together the limiter otherwise sits on the ceiling for the whole
-        // blend and eats the drop step. Relative shape (ride, air, trades) is unchanged.
-        val headroom = if (trueDD) .708f else 1f
         return EnvelopeLane(deck, EnvelopeKind.GAIN, sorted.map { it.first }, sorted.map { (time, gain) ->
             val phase = ((time - approach) / duration.coerceAtLeast(.001)).coerceIn(0.0, 1.0)
-            val shaped = if (arrivalContinuity || craft != null) gain
+            if (arrivalContinuity || craft != null) gain
             else (gain * 10.0.pow(move.energyCompensationDb * sin(PI * phase) / 20)).toFloat()
-            shaped * headroom
         })
     }
 

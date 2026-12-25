@@ -96,6 +96,22 @@ class TrueDoubleDropCurvesTest {
         assertEquals(1.122f, rackAt(lowMid, curves.strike + 6 * bar), 1e-3f)
     }
 
+    @Test fun unstampedPlansKeepBuildCLanesExactly() {
+        // Scope pin: without the stamp no ride/headroom/clash shape may leak into the lanes.
+        val curves = curves(stamped = false)
+        val bar = 4 * curves.beat
+        val outFader = curves.fader(DeckTarget.OUT)
+        val inFader = curves.fader(DeckTarget.IN)
+        assertEquals(1f, at(outFader, 0.0), 1e-4f)
+        assertEquals(1f, at(outFader, curves.strike - 4 * bar), 1e-4f)
+        assertEquals(.82f, at(outFader, curves.strike), 1e-3f)
+        assertEquals(1f, at(inFader, curves.strike), 1e-4f)
+        assertEquals(1f, at(inFader, curves.release), 1e-4f)
+        val gate = curves.creativeFxLanes().firstOrNull { it.kind == EnvelopeKind.GATE_DEPTH }
+        assertTrue((gate?.values?.max() ?: 0f) <= ForbiddenFxGuard.GATE_SWELL_MAX_PEAK,
+            "unstamped gate stays the legacy swell")
+    }
+
     @Test fun unstampedDoubleDropKeepsTheLegacySwellGate() {
         val curves = curves(stamped = false)
         val gate = curves.creativeFxLanes().firstOrNull { it.kind == EnvelopeKind.GATE_DEPTH }
@@ -113,19 +129,20 @@ class TrueDoubleDropCurvesTest {
         // B enters at -22 dB class level and opens gradually, bass-less (low lane shut).
         assertTrue(at(inFader, curves.strike - 7 * bar) in .03f.. .11f,
             "B entry buried: ${at(inFader, curves.strike - 7 * bar)}")
-        assertTrue(at(inFader, curves.strike - 4 * bar) in .24f.. .32f,
+        assertTrue(at(inFader, curves.strike - 4 * bar) in .35f.. .45f,
             "B at -4 bars: ${at(inFader, curves.strike - 4 * bar)}")
         // Half a beat of air on both decks, full level back at the strike.
         assertEquals(0f, at(outFader, curves.strike - .25 * curves.beat), 1e-4f)
         assertEquals(0f, at(inFader, curves.strike - .25 * curves.beat), 1e-4f)
-        // Master headroom: both faders carry x0.708 through the whole stamped blend.
+        // Both decks land at the headroom level (x0.708) on the beat.
         assertEquals(.708f, at(outFader, curves.strike), 1e-4f)
         assertEquals(.708f, at(inFader, curves.strike), 1e-4f)
-        // Outgoing ride-down: full (headroom-scaled) level at bar -8, -5 dB by bar -4.
-        assertEquals(.708f, at(outFader, curves.strike - 8 * bar), 1e-3f)
-        assertEquals(.398f, at(outFader, curves.strike - 4 * bar), 1e-3f)
-        assertEquals(.398f, at(outFader, curves.strike - 2 * bar), 1e-3f)
-        assertEquals(.398f, at(outFader, curves.strike - .6 * curves.beat), 1e-3f)
+        // Outgoing ride-down: exactly full level at the mix start and at bar -8, down to
+        // the measured depth by bar -4, held to the air.
+        assertEquals(1f, at(outFader, curves.strike - 8 * bar), 1e-3f)
+        assertEquals(.447f, at(outFader, curves.strike - 4 * bar), 1e-3f)
+        assertEquals(.447f, at(outFader, curves.strike - 2 * bar), 1e-3f)
+        assertEquals(.447f, at(outFader, curves.strike - .6 * curves.beat), 1e-3f)
         // Bass only from B at the drop.
         val outLow = curves.rackLanes(DeckTarget.OUT).single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
         val inLow = curves.rackLanes(DeckTarget.IN).single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
@@ -142,7 +159,7 @@ class TrueDoubleDropCurvesTest {
         assertEquals(1f, mid(DeckTarget.IN, Vc109LaneKind.LR4_LOW_MID_GAIN, curves.strike + 8 * bar), 1e-3f)
         // A is gone by the release (bar 12); B carries on.
         assertEquals(0f, at(outFader, curves.release), 1e-4f)
-        assertEquals(.708f, at(inFader, curves.release), 1e-4f)
+        assertEquals(1f, at(inFader, curves.release), 1e-4f)
         // Muffled opening: B's filter starts near 350 Hz and is open at the strike.
         val inLpf = assertNotNull(curves.filterLane(DeckTarget.IN))
         assertTrue(abs(at(inLpf, curves.strike - 8 * bar) - 350f) < 60f,
