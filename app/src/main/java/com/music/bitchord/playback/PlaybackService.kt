@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.media.audiofx.AudioEffect
@@ -86,6 +85,7 @@ import kotlinx.coroutines.guava.future
 import com.music.bitchord.playback.audio.DspChain
 import com.music.bitchord.playback.engine.EnginePlayer
 import com.music.bitchord.playback.engine.EngineEntryCoordinator
+import com.music.bitchord.playback.engine.EngineFocus
 import com.music.bitchord.playback.engine.EngineMidSongSwitch
 import com.music.bitchord.playback.engine.EngineEntryState
 import com.music.bitchord.playback.engine.EngineEntryVerdict
@@ -968,8 +968,9 @@ class PlaybackService : MediaLibraryService() {
                     },
                     seekEpoch = { engineEntrySeekEpoch },
                     stopAfterTrackPending = { SleepTimer.afterTrack.value },
+                    onMissedFocusLossPause = { expectedFocusLossPause = true },
+                    onFocusHandedOff = { handed -> pendingResumeFocus = handed },
                 ).switch(exo, item)
-                if (result == "focus_lost") resumeExoOnFocusGain(exo)
                 result
             }
         },
@@ -1022,38 +1023,20 @@ class PlaybackService : MediaLibraryService() {
         heardPastGrace = isHeardPastGrace(exo),
     )
 
-    private var pendingFocusResumeRequest: AudioFocusRequest? = null
-
     /**
-     * After a takeover aborts on a missed focus loss, ExoPlayer was paused before its handling
-     * returned (so it made no fresh focus request over the other app). Resume it only on a
-     * real gain: a DELAYED request answers with AUDIOFOCUS_GAIN when the holder releases.
+     * The engine's focus request kept alive after a takeover aborted on a missed transient
+     * loss. No new request is ever made over the other app: on its real gain the switch's
+     * callback resumes ExoPlayer (its own request then succeeds); on a permanent loss it
+     * stays paused. Cleared (abandoned) on user play, user pause and item change.
      */
-    private fun resumeExoOnFocusGain(exo: ExoPlayer) {
-        val am = audioManager ?: return
-        if (pendingFocusResumeRequest != null) return
-        val listener = AudioManager.OnAudioFocusChangeListener { event ->
-            if (event == AudioManager.AUDIOFOCUS_GAIN) {
-                pendingFocusResumeRequest?.let { am.abandonAudioFocusRequest(it) }
-                pendingFocusResumeRequest = null
-                if (engine == null && !exo.playWhenReady) exo.playWhenReady = true
-            }
-        }
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(
-                android.media.AudioAttributes.Builder()
-                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build(),
-            )
-            .setOnAudioFocusChangeListener(listener)
-            .build()
-        pendingFocusResumeRequest = request
-        if (am.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            am.abandonAudioFocusRequest(request)
-            pendingFocusResumeRequest = null
-            if (engine == null && !exo.playWhenReady) exo.playWhenReady = true
-        }
+    private var pendingResumeFocus: EngineFocus? = null
+
+    /** The next ExoPlayer pause is the switch's missed-loss cleanup, not a user pause. */
+    private var expectedFocusLossPause = false
+
+    private fun clearPendingFocusResume() {
+        pendingResumeFocus?.abandonHandedOff()
+        pendingResumeFocus = null
     }
 
     private fun minMidSongRemainingMs(exo: ExoPlayer): Long = maxOf(
@@ -2080,14 +2063,27 @@ class PlaybackService : MediaLibraryService() {
             // The only place the *reason* can be read. A party has to tell a
             // pause the listener asked for from one another app imposed, and
             // [Player] does not keep the answer around to be asked later.
-            partySync?.onPlayWhenReadyChanged(playWhenReady, reason)
+            // The takeover cleanup pause arrives as USER_REQUEST: remap it to
+            // the focus loss it is, so party sync leaves (and no sticky user
+            // pause is recorded) — the callback flagged it just before pausing.
+            var effectiveReason = reason
+            if (!playWhenReady && expectedFocusLossPause) {
+                expectedFocusLossPause = false
+                effectiveReason = Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+            }
+            partySync?.onPlayWhenReadyChanged(playWhenReady, effectiveReason)
+            // A user pause or any (re)start takes focus ownership back from a
+            // kept resume request, which is then abandoned without resuming.
+            if (playWhenReady || effectiveReason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+                clearPendingFocusResume()
+            }
             // djmix22 (vc64): track the listener's own intent. A USER_REQUEST
             // pause is sticky across handoffs and must NEVER be auto-resumed;
             // any play (or non-user pause) clears it, so the focus-swap restore
             // below only ever resurrects a player that was playing when the
             // swap paused it.
             // FORK-HOOK(service-wiring): sticky user pause + focus-swap restore (djmix22)
-            if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+            if (!playWhenReady && effectiveReason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
                 userPausedPlayback = true
             } else if (playWhenReady) {
                 userPausedPlayback = false
@@ -2167,6 +2163,7 @@ class PlaybackService : MediaLibraryService() {
             }
             // A real item change: the new load has not been heard yet, whatever its index.
             heardPastGraceKey = null
+            clearPendingFocusResume()
 
             // A skip someone asked for: a headset button, the notification or
             // the watch (an in-app press has already buzzed, and the gate in
@@ -10689,8 +10686,7 @@ class PlaybackService : MediaLibraryService() {
         serviceLyrics = null
         cancelPrefetch()
         engineEntryCoordinator.stop()
-        pendingFocusResumeRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
-        pendingFocusResumeRequest = null
+        clearPendingFocusResume()
         engine?.removeListener(playbackListener)
         engine?.release()
         engine = null

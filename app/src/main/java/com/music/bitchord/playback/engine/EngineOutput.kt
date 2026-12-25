@@ -50,15 +50,32 @@ internal class EngineFocus(
         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BitChord:AutoMix")
     private var held = false
     private var transient = false
+    private var noisyRegistered = false
+    /** Set by [handOffForResume]: a takeover aborted on this loss; the registered request stays
+     *  alive so a real gain can resume the caller. While set, [release] is a no-op. */
+    private var resumeCallback: (() -> Unit)? = null
+    private var permanentLossCallback: (() -> Unit)? = null
     private val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(attributes)
         .setOnAudioFocusChangeListener({ event ->
             if (held) when (event) {
                 AudioManager.AUDIOFOCUS_GAIN -> {
                     duck(1f)
-                    if (transient) { transient = false; change(true, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) }
+                    val resume = resumeCallback
+                    if (resume != null) {
+                        resumeCallback = null
+                        permanentLossCallback = null
+                        release()
+                        resume()
+                    } else if (transient) { transient = false; change(true, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) }
                 }
-                AudioManager.AUDIOFOCUS_LOSS -> { release(); change(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) }
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    val lost = permanentLossCallback
+                    resumeCallback = null
+                    permanentLossCallback = null
+                    release()
+                    if (lost != null) lost() else change(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS)
+                }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> duck(DUCK_VOLUME)
                 else -> {
                     transient = true
@@ -83,6 +100,7 @@ internal class EngineFocus(
             }
             if (!held) {
                 context.registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+                noisyRegistered = true
                 held = true
             }
             transient = false
@@ -91,13 +109,42 @@ internal class EngineFocus(
         return true
     }
     fun release() {
+        if (resumeCallback != null) return // handed off: the new owner releases via [abandonHandedOff]
         if (!held) return
         held = false
         transient = false
         duck(1f)
         manager.abandonAudioFocusRequest(request)
-        context.unregisterReceiver(noisy)
+        if (noisyRegistered) {
+            context.unregisterReceiver(noisy)
+            noisyRegistered = false
+        }
         if (wake.isHeld) wake.release()
+    }
+
+    /**
+     * Keep this (already registered) request alive after a transient loss so the caller can
+     * resume on a real gain instead of asking for focus again over the other app. [gain] runs
+     * after this request is abandoned; [lost] runs on a permanent loss (stay paused).
+     * Returns false when no transient loss is pending to hand off.
+     */
+    fun handOffForResume(gain: () -> Unit, lost: () -> Unit): Boolean {
+        if (!held || !transient) return false
+        resumeCallback = gain
+        permanentLossCallback = lost
+        if (noisyRegistered) {
+            context.unregisterReceiver(noisy)
+            noisyRegistered = false
+        }
+        if (wake.isHeld) wake.release()
+        return true
+    }
+
+    /** Abandon a handed-off request without resuming (user play/pause/item change took over). */
+    fun abandonHandedOff() {
+        resumeCallback = null
+        permanentLossCallback = null
+        release()
     }
     companion object {
         /** ExoPlayer's own duck level, so a navigation prompt sounds the same on either path. */

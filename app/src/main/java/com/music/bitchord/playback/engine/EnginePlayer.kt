@@ -525,6 +525,14 @@ internal class EnginePlayer(
      * holds the session's foreground state, so a refusal leaves playback where it was. */
     fun acquireFocus(): Boolean = focus.acquire()
 
+    /**
+     * Hand this player's registered focus request to the caller after a transient loss aborted
+     * a takeover: the request stays on the stack, [gain] resumes the caller on a real gain.
+     * Returns the handed-off focus (for later abandonment), or null when nothing was handed off.
+     */
+    internal fun handOffFocusForResume(gain: () -> Unit, lost: () -> Unit): EngineFocus? =
+        if (focus.handOffForResume(gain, lost)) focus else null
+
     /** True when a paused pre-warmed deck is ready at its target and no in-place seek is still running. */
     internal val prewarmSettled: Boolean get() = state == Player.STATE_READY && active != null && !inPlaceSeeking
 

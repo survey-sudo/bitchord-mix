@@ -890,11 +890,36 @@ class EngineEntryCoordinatorTest {
             rig.pumpTicks(20)
             assertNull(rig.activeEngine)
             assertFalse("Exo must be silent after the missed loss", rig.fakeExoState.playing)
+            assertTrue("service must be told this pause is a focus loss (party sync)", rig.missedLossPauseNotified)
+            assertNotNull("engine focus must be handed off for resume", rig.focusHandedOff)
             assertTrue("engine focus request must stay registered for resume, stack=${FakeAudioManager.stack.size}",
                 FakeAudioManager.stack.isNotEmpty())
             FakeAudioManager.deliverGain()
             rig.pumpTicks(5)
             assertTrue("Exo resumes on the real gain", rig.fakeExoState.playWhenReady)
+            assertTrue("kept request abandoned after the gain", FakeAudioManager.stack.isEmpty())
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test fun permanentFocusLossDuringRampStaysPaused() {
+        FakeAudioManager.reset()
+        val rig = Rig()
+        try {
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            rig.rampHook = { FakeAudioManager.deliverPermanentLoss() }
+            c.start("ea", 0)
+            rig.pumpFineUntil(30_000) { rig.midSongInFlight == 0 && rig.lastSwitchEngine != null }
+            rig.pumpTicks(20)
+            assertNull(rig.activeEngine)
+            assertFalse("permanent loss: Exo stays paused", rig.fakeExoState.playing)
+            assertFalse(rig.fakeExoState.playWhenReady)
+            assertTrue("permanent loss releases the engine request", FakeAudioManager.stack.isEmpty())
+            FakeAudioManager.deliverGain() // nothing registered: must not resurrect playback
+            rig.pumpTicks(5)
+            assertFalse(rig.fakeExoState.playWhenReady)
         } finally {
             rig.close()
         }
@@ -999,9 +1024,9 @@ class EngineEntryCoordinatorTest {
             c.start("ea", 0)
             // Drive the first visit to the cap of 3 (in-job retries + wakes).
             var guard = 0
-            while (midCalls < 3 && guard < 600) {
+            while (midCalls < 3 && guard < 60) {
                 c.wake()
-                looper.idleFor(Duration.ofMillis(20))
+                looper.idleFor(Duration.ofSeconds(1))
                 Thread.sleep(2)
                 guard++
             }
@@ -2110,6 +2135,8 @@ class EngineEntryCoordinatorTest {
         var directCalls = 0
         val buildReleaseSnapshots = CopyOnWriteArrayList<List<Boolean>>()
         var canMidSongRenditionFlag = true
+        var missedLossPauseNotified = false
+        var focusHandedOff: EngineFocus? = null
         var prewarmTimeoutMsForTest = 10_000L
         private var lastAudioNs = System.nanoTime()
         private var lastLooperMs = 0L
@@ -2359,6 +2386,8 @@ class EngineEntryCoordinatorTest {
                         minRemainingMs = 20_000L,
                         seekEpoch = { fakeExoState.seekEpoch },
                         stopAfterTrackPending = { sleepAfterTrack },
+                        onMissedFocusLossPause = { missedLossPauseNotified = true },
+                        onFocusHandedOff = { handed -> focusHandedOff = handed },
                     )
                     midSongInFlight++
                     try {

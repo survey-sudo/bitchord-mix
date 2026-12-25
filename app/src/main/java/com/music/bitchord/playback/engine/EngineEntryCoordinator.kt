@@ -56,6 +56,10 @@ internal class EngineMidSongSwitch(
     private val rampStepMs: Long = 5L,
     private val minRemainingMs: Long = 20_000L,
     private val setExoFocusHandling: (Boolean) -> Unit = {},
+    /** Called just before the missed-loss cleanup pause, so the service can mark it a focus loss. */
+    private val onMissedFocusLossPause: () -> Unit = {},
+    /** Called with the engine's focus when its registered request is kept alive for resume-on-gain. */
+    private val onFocusHandedOff: (EngineFocus) -> Unit = {},
     private val configureDsp: (DspChain) -> Unit = {},
     private val seekEpoch: () -> Long = { 0L },
     /** Live "pause after this track" state, read at commit: flips during the pending switch never reach the new engine through any other path. */
@@ -266,17 +270,28 @@ internal class EngineMidSongSwitch(
             // play intent was cleared by its own listener while Exo kept sounding. Pause Exo
             // BEFORE its handling returns — with playWhenReady=false Media3 makes no fresh
             // GAIN request (which Android would grant over any holder except a call, and
-            // answer DELAYED-but-playing during one). Resume happens only on a real gain,
-            // wired by the service on the focus_lost result.
+            // answer DELAYED-but-playing during one). Resume happens only on a real gain: the
+            // engine's already-registered request is kept alive and handed to the service,
+            // never a new request over the other app. A permanent loss releases it and Exo
+            // simply stays paused, as plain playback does.
             val missedFocusLoss = exoFocusHandedOff && !committedNow && !prewarmFailed &&
                 !next.playWhenReady && exo.isPlaying &&
                 exo.currentMediaItem?.mediaId == item.mediaId && seekEpoch() == startSeekEpoch
+            if (missedFocusLoss) {
+                next.handOffFocusForResume(
+                    gain = { runCatching { exo.playWhenReady = true } },
+                    lost = {},
+                )?.let { handed -> onFocusHandedOff(handed) }
+            }
             if (!committedNow) {
                 if (rampStarted) runCatching { exo.volume = exoVolume }
                 runCatching { next.playWhenReady = false }
                 runCatching { next.release() }
             }
-            if (missedFocusLoss) runCatching { exo.pause() }
+            if (missedFocusLoss) {
+                onMissedFocusLossPause()
+                runCatching { exo.pause() }
+            }
             if (exoFocusHandedOff) runCatching { setExoFocusHandling(true) }
         }
     }
