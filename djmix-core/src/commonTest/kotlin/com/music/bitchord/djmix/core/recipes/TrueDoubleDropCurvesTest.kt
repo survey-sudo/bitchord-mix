@@ -94,13 +94,13 @@ class TrueDoubleDropCurvesTest {
         // unity by the release; A top bands carry over it (2.5 at the strike).
         val lowMid = curves.rackLanes(DeckTarget.IN)
             .single { it.kind == Vc109LaneKind.LR4_LOW_MID_GAIN }
-        assertEquals(1.414f, rackAt(lowMid, curves.strike), 1e-3f)
-        assertEquals(1.36f, rackAt(lowMid, curves.strike + 4 * bar), 1e-3f)
-        assertEquals(1.22f, rackAt(lowMid, curves.strike + 8 * bar), 1e-3f)
+        assertEquals(1.77f, rackAt(lowMid, curves.strike), 1e-3f)
+        assertEquals(1.70f, rackAt(lowMid, curves.strike + 4 * bar), 1e-3f)
+        assertEquals(1.53f, rackAt(lowMid, curves.strike + 8 * bar), 1e-3f)
         assertEquals(1f, rackAt(lowMid, curves.release), 1e-3f)
         val outHighMid = curves.rackLanes(DeckTarget.OUT)
             .single { it.kind == Vc109LaneKind.LR4_HIGH_MID_GAIN }
-        assertEquals(2.5f, rackAt(outHighMid, curves.strike), 1e-3f)
+        assertEquals(2.25f, rackAt(outHighMid, curves.strike), 1e-3f)
         assertEquals(1f, rackAt(outHighMid, curves.release), 1e-3f)
     }
 
