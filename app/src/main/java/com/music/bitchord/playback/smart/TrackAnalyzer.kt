@@ -153,57 +153,6 @@ internal fun buildStructureNeuralVersion(
     structureModelTag: String?,
 ): String = listOfNotNull(AutomixV2Structure.NEURAL_VERSION, sectionsSha8, structureModelTag).joinToString(":")
 
-/** What the optional boundary-vocal refinement may do for one song. */
-internal enum class BoundaryVocalAction {
-    /** Fresh SCNet separation admitted (certified accelerator today). */
-    FRESH,
-
-    /** Fresh separation refused on memory, but every needed four-stem window is cached. */
-    CACHED_ONLY,
-
-    /** Fresh separation refused on memory and the needed windows are not cached: skip. */
-    SKIP,
-}
-
-/**
- * Gate decision for the boundary-vocal lane: a memory refusal admits only a
- * fully cached refinement; anything else fresh (today only a certified
- * accelerator) keeps the step exactly as before.
- */
-internal fun boundaryVocalAction(memoryRefused: Boolean, cachedFourStemWindows: Boolean): BoundaryVocalAction =
-    when {
-        !memoryRefused -> BoundaryVocalAction.FRESH
-        cachedFourStemWindows -> BoundaryVocalAction.CACHED_ONLY
-        else -> BoundaryVocalAction.SKIP
-    }
-
-/**
- * True only when [windows] is non-empty and every window passes [hasCoverage].
- * The boundary step refines window by window, but under a memory refusal it
- * may start at all only when the needed windows are already cached.
- */
-internal fun boundaryFourStemWindowsCached(
-    windows: List<Pair<Double, Double>>,
-    hasCoverage: (Double, Double) -> Boolean,
-): Boolean = windows.isNotEmpty() && windows.all { (from, to) -> hasCoverage(from, to) }
-
-/**
- * Separation provider for one boundary window: cache-only with four stems
- * required while fresh work is memory-refused (this step rejects two-stem
- * results anyway), otherwise the fresh provider exactly as before.
- */
-internal fun boundaryStemProvider(
-    separator: StemSeparator,
-    trackId: String,
-    shouldAbort: () -> Boolean = { false },
-    memoryRefused: Boolean,
-): StemProvider =
-    if (memoryRefused) {
-        separator.cachedOnly(trackId, requireFourStems = true)
-    } else {
-        separator.forTrack(trackId, shouldAbort)
-    }
-
 @UnstableApi
 class TrackAnalyzer(
     private val context: Context,
@@ -732,11 +681,13 @@ class TrackAnalyzer(
         separateBoundaryStems = { trackId, left, right, rate, start, abort ->
             // Separation-time recheck of the same memory rule the queue gate
             // applied before decode: while fresh SCNet work is refused this
-            // lane answers from four-stem cache only and never opens a model.
-            boundaryStemProvider(
-                stemSeparator, trackId, shouldAbort = abort,
-                memoryRefused = boundaryStemMemoryRefusal() != null,
-            ).separate(left, right, rate, start)
+            // lane answers from four-stem cache only (the step rejects
+            // two-stem results anyway) and never opens a model.
+            if (boundaryStemMemoryRefusal() != null) {
+                stemSeparator.cachedOnly(trackId, requireFourStems = true)
+            } else {
+                stemSeparator.forTrack(trackId, abort)
+            }.separate(left, right, rate, start)
         },
         elapsedNow = ::elapsedNow,
         copyToRead = { trackId, uri, durationSeconds -> headAnalyzer.copyToRead(trackId, uri, durationSeconds) },
@@ -1479,12 +1430,6 @@ class TrackAnalyzer(
             acceleratorCertified = com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff(),
         )
 
-    /** Every needed boundary window already cached as four stems (any decode rate). */
-    private fun boundaryFourStemWindowsCached(trackId: String, baseline: TrackAnalysis): Boolean =
-        boundaryFourStemWindowsCached(BoundaryVocalCurve.windows(baseline.duration)) { from, to ->
-            stemSeparator.hasCachedFourStemCoverage(trackId, from, to)
-        }
-
     /** Once per refused song: timestamp is the telemetry `ts` every event carries. */
     private fun boundaryVocalTelemetry(trackId: String, reason: String, cachedStemsUsed: Boolean) {
         AutomixTelemetry.event(
@@ -1519,11 +1464,12 @@ class TrackAnalyzer(
                     // already stored and published above stands unchanged.
                     val memoryReason = boundaryStemMemoryRefusal()
                     if (memoryReason != null) {
-                        val cachedStemsUsed =
-                            boundaryVocalAction(
-                                memoryRefused = true,
-                                cachedFourStemWindows = boundaryFourStemWindowsCached(trackId, baseline),
-                            ) == BoundaryVocalAction.CACHED_ONLY
+                        // Continue only when every needed window is already
+                        // cached as four stems (any decode rate).
+                        val windows = BoundaryVocalCurve.windows(baseline.duration)
+                        val cachedStemsUsed = windows.isNotEmpty() && windows.all { (from, to) ->
+                            stemSeparator.hasCachedFourStemCoverage(trackId, from, to)
+                        }
                         boundaryVocalTelemetry(trackId, memoryReason, cachedStemsUsed)
                         Log.i(
                             TAG,
