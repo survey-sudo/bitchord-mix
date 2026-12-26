@@ -87,7 +87,15 @@ data class CraftFeaturesV1(
 }
 
 @Serializable
-enum class CraftMove { MARRIED, CROSSING_FILTERS, PHRASE_LOOP_CARRY, HOOK_BUILD_DROP }
+enum class CraftMove(
+    /** The name a listener sees; null where the plan's technique already names the move. */
+    val displayName: String?,
+) {
+    MARRIED(null),
+    CROSSING_FILTERS("Crossing Filters"),
+    PHRASE_LOOP_CARRY("Phrase Loop Carry"),
+    HOOK_BUILD_DROP("Hook Build & Drop"),
+}
 
 /** Why B is thinned while it plays under A. */
 @Serializable

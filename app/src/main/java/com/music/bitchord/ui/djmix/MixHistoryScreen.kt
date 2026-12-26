@@ -41,13 +41,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import com.music.bitchord.R
+import com.music.bitchord.djmix.core.contracts.CraftMove
 import com.music.bitchord.playback.djmix.store.TransitionRecord
 import com.music.bitchord.playback.djmix.vc105MoveProfile
 import java.util.Locale
 
-/** "Bass Swap" for "S2": the name the player showed, never the catalog key. */
+/**
+ * "Bass Swap" for "S2": the name the player showed, never the catalog key. Craft moves borrow a catalog
+ * recipe, so a hook would read "Bass Swap" too; the stored plan id says which craft move it was.
+ */
 internal fun mixHistoryMoveName(record: TransitionRecord): String =
-    vc105MoveProfile(record.recipe, null) ?: record.recipe
+    CraftMove.entries.firstOrNull { "-${record.recipe}-${it.name.lowercase(Locale.ROOT)}-" in record.planId }?.displayName
+        ?: vc105MoveProfile(record.recipe, null) ?: record.recipe
 
 /** "FESTIVAL" → "Festival". */
 internal fun mixHistoryLevelName(level: String): String =
