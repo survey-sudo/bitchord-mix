@@ -249,6 +249,18 @@ class TrueDoubleDropPlannerTest {
             "the long blend takes the slot (>=12 bars overlap), got ${winner.overlapDurationMs} ms")
     }
 
+    @Test fun doubleDropSpacingCountsMixesNotOnlyTricks() {
+        // The app records recipe ids only, and an ordinary blend is "S2". Blends must use up the spacing too:
+        // before this, one double drop held back the next until it left the 12-entry history.
+        val req = request().copy(mixEnergy = 70, transitionsSinceLastAbrupt = 99)
+        val candidates = ClubEnginePlanner.generateCandidates(req, BuiltInRecipeCatalog.entries).candidates
+        fun winner(history: List<String>) = MaestroJointRanker.rankWithEvidence(
+            req.copy(recentRecipeIds = history), candidates, 1)?.plans?.singleOrNull()?.choreography?.technique
+        assertEquals(DjTechnique.DOUBLE_DROP, winner(List(6) { "S2" }))
+        assertTrue(winner(listOf("F8", "S2")) != DjTechnique.DOUBLE_DROP, "one blend later is still too soon")
+        assertEquals(DjTechnique.DOUBLE_DROP, winner(listOf("F8") + List(6) { "S2" }), "six blends later it may play")
+    }
+
     @Test fun verifiedIncomingDropWithLateCueIsAdmittedAtFestival() {
         // P6-3: an incoming verified drop whose cue lands in the 36-64s band (the
         // s08>tiwycf 47441ms shape) is admitted at Festival under the stamped shape.

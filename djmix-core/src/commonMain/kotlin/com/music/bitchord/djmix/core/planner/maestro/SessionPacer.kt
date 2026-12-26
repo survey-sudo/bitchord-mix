@@ -47,6 +47,20 @@ internal object SessionPacer {
         return if (echoRecentlyPlayed(request)) base + DjTechnique.DUB_ECHO_FREEZE else base
     }
 
+    /**
+     * True when a double drop played within the level's trick window, counted in completed mixes. [recentTricks]
+     * counts tricks and skips every everyday blend, so in a set of blends one double drop stayed "recent" until it
+     * fell off the 12-entry history and held back a later, verified one the whole time.
+     */
+    fun doubleDropRecently(request: PlannerRequest): Boolean {
+        val window = policyForEnergy(request.mixEnergy).trickCooldown
+        return if (request.recentTechniques.isNotEmpty()) {
+            request.recentTechniques.takeLast(window).any { it.signatureMove == DjTechnique.DOUBLE_DROP }
+        } else {
+            request.recentRecipeIds.takeLast(window).any { it.trim().uppercase() == DjTechnique.DOUBLE_DROP.trueDjRecipeId }
+        }
+    }
+
     /** S4 echo-out and DUB_ECHO_FREEZE are bold moves: paced like showpiece gestures, never back-to-back. */
     private val BOLD_TECHNIQUES: Set<DjTechnique> = setOf(DjTechnique.DUB_ECHO_FREEZE)
     private val BOLD_RECIPE_IDS: Set<String> = setOf("S4", "C2", DjTechnique.DUB_ECHO_FREEZE.name)

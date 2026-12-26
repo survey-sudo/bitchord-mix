@@ -289,7 +289,7 @@ internal object MaestroJointRanker {
         // BEFORE craftOrder (removing it after ordering exposes the un-promoted
         // list instead of the long blend). Soft cooldown, not a ban: it still
         // plays when nothing else fits within tolerance.
-        val executable = if (DjTechnique.DOUBLE_DROP in recent) {
+        val executable = if (SessionPacer.doubleDropRecently(request)) {
             val bestNonStampedFit = readyExecutable
                 .filter { it.first.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] != 1.0 }
                 .maxOfOrNull { it.second.fit }
