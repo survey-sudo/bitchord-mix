@@ -771,6 +771,9 @@ internal class EnginePlayer(
     /** QA-only: engine-frame timebase of the current or last pre-sink capture; null when none was armed. */
     internal fun qaCaptureTimebase(): QaCaptureTimebase? = output?.qaCaptureTimebase?.invoke()
 
+    /** Read on Main. Staging the next pair can already have replaced the active plan. */
+    internal fun qaCompletedMix(): Pair<TransitionPlanV1, EngineMixReceipt>? = completedFeedback
+
     private fun matchesAnalysis(tape: Tape): Boolean =
         analyzer.analysisMatchesSource(tape.id, tape.sourceKey, tape.sourceHash, tape.canonical)
 

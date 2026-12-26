@@ -13,7 +13,6 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
-import com.music.bitchord.BitChordApplication
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
@@ -24,6 +23,8 @@ import com.music.bitchord.playback.PlaybackService
 import com.music.bitchord.playback.QueueShuffle
 import com.music.bitchord.playback.StableSessionPlayer
 import com.music.bitchord.playback.djmix.DevOverrides
+import com.music.bitchord.playback.engine.EnginePlayer
+import com.music.bitchord.playback.engine.QaCaptureTimebase
 import com.music.bitchord.ui.screens.LoveCardMoodSlot
 import com.music.bitchord.ui.screens.LoveHeartBeatSlot
 import com.music.bitchord.playback.playSongs
@@ -36,6 +37,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -46,6 +49,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.Properties
 import java.util.UUID
@@ -63,7 +67,9 @@ import java.util.UUID
  * Call path (identical tap to devDebug's qa-capture, reached without devctl):
  *   ARM_CAPTURE -> DevOverrides.engine -> EnginePlayer.startQaPreSinkCapture
  *     -> EngineOutput/QaPreSinkWavTap (post-DSP samples handed to AudioTrack)
- *   STOP_CAPTURE -> EnginePlayer.stopQaPreSinkCapture (header patched)
+ *   STOP_CAPTURE -> EnginePlayer.stopQaPreSinkCapture (header patched).
+ *                   capture.properties preserves the timebase across STATUS
+ *                   polls. Only a completed handover inside the WAV owns plan.json.
  *   STATUS       -> EnginePlayer.status()/heardFrame + the persistent
  *                   MediaController's currentPosition + the UI's own
  *                   StableSessionPlayer.liveSnapshot(), sampled back-to-back
@@ -94,8 +100,13 @@ class QaCaptureReceiver : BroadcastReceiver() {
         val action = intent.action ?: ACTION_STATUS
         scope.launch {
             try {
-                val details = handle(context.applicationContext, action, intent)
-                writeStatus(context, action, ok = true, details)
+                suspend fun respond() {
+                    val details = handle(context.applicationContext, action, intent)
+                    writeStatus(context, action, ok = true, details)
+                }
+                if (action == ACTION_ARM || action == ACTION_STOP) {
+                    captureMutex.withLock { respond() }
+                } else respond()
             } catch (error: Throwable) {
                 Log.w(TAG, "QA action $action failed: ${error.message}", error)
                 runCatching {
@@ -158,15 +169,19 @@ class QaCaptureReceiver : BroadcastReceiver() {
         withContext(Dispatchers.Main) { engine.startQaPreSinkCapture(wav) }
         val deadlineWallMs = System.currentTimeMillis() + durationSec * 1_000L
         synchronized(stateLock) {
-            armed = true
+            armedEngine = WeakReference(engine)
             deadlineMs = deadlineWallMs
         }
         autoStopJob?.cancel()
         autoStopJob = scope.launch {
             delay(durationSec * 1_000L)
             try {
-                val details = stopCapture(context) + ("autoStop" to "true")
-                writeStatus(context, ACTION_STOP, ok = true, details)
+                captureMutex.withLock {
+                    val details = stopCapture(context) + ("autoStop" to "true")
+                    writeStatus(context, ACTION_STOP, ok = true, details)
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (error: Throwable) {
                 Log.w(TAG, "QA auto-stop failed: ${error.message}", error)
                 runCatching {
@@ -190,33 +205,47 @@ class QaCaptureReceiver : BroadcastReceiver() {
         )
     }
 
+    /** Read the receipt together with the tap on Main, before the next pair can take over. */
+    private fun capturedMix(
+        engine: EnginePlayer,
+        tap: QaCaptureTimebase?,
+        writtenFrames: Long? = null,
+    ): Pair<TransitionPlanV1, Map<String, Any>>? {
+        val (plan, receipt) = engine.qaCompletedMix() ?: return null
+        if (plan.generation != receipt.generation || plan.planId != receipt.planId) return null
+        val tail = QaCapturePolicy.capturedTailFrames(tap, receipt, writtenFrames) ?: return null
+        return plan to mapOf(
+            "capturePlanId" to plan.planId,
+            "captureGeneration" to plan.generation,
+            "captureOriginFrame" to receipt.originFrame,
+            "captureTakeoverFrame" to receipt.takeoverFrame,
+            "captureHandoverFrame" to receipt.handoverFrame,
+            "captureTailFrames" to tail,
+        )
+    }
+
     private suspend fun stopCapture(context: Context): Map<String, String> {
         // Callers cancel the auto-stop job (STOP action, or re-arm). The
         // auto-stop job itself calls this after its delay without cancelling,
         // so this function must not cancel the job it runs in.
-        val engine = withContext(Dispatchers.Main) { DevOverrides.engine?.get() }
-        val frames = if (engine != null) {
-            withContext(Dispatchers.Main) { engine.stopQaPreSinkCapture() }
-        } else {
-            0L
-        }
-        // Engine-axis position of WAV sample 0, plus the counters that prove the axis stayed exact.
-        val timebase = engine?.let { withContext(Dispatchers.Main) { it.qaCaptureTimebase() } }
-        synchronized(stateLock) {
-            armed = false
+        val engine = synchronized(stateLock) {
+            check(armed) { "not-armed: no active capture" }
+            val owner = armedEngine?.get()
+            armedEngine = null
             deadlineMs = 0L
+            owner
+        }
+        val (frames, timebase, captured) = withContext(Dispatchers.Main) {
+            val count = engine?.stopQaPreSinkCapture() ?: 0L
+            val tap = engine?.qaCaptureTimebase()
+            Triple(count, tap, engine?.let { capturedMix(it, tap, count) })
         }
         val dir = qaDir(context)
         val wav = File(dir, CAPTURE_FILE)
-        var planWritten = false
-        val retained = (context.applicationContext as? BitChordApplication)
-            ?.djmixServices?.currentOrLastMix()
-        if (retained != null) {
-            File(dir, PLAN_FILE).writeText(
-                json.encodeToString(TransitionPlanV1.serializer(), retained.transitionPlanV1),
-            )
-            planWritten = true
-        }
+        // Never leave an older plan beside a truncated or solo-only WAV.
+        File(dir, PLAN_FILE).writeText(captured?.let {
+            json.encodeToString(TransitionPlanV1.serializer(), it.first)
+        } ?: "null")
         return mapOf(
             "armed" to "false",
             "path" to wav.absolutePath,
@@ -227,8 +256,8 @@ class QaCaptureReceiver : BroadcastReceiver() {
             "captureDroppedFrames" to (timebase?.droppedFrames ?: -1L).toString(),
             "captureFailed" to (timebase?.failed ?: true).toString(),
             "bytes" to if (wav.isFile) wav.length().toString() else "0",
-            "planWritten" to planWritten.toString(),
-        )
+            "planWritten" to (captured != null).toString(),
+        ) + captured?.second.orEmpty().mapValues { it.value.toString() }
     }
 
     private data class EngineSnap(
@@ -323,7 +352,9 @@ class QaCaptureReceiver : BroadcastReceiver() {
                         step = it.stepName(),
                         planId = it.planId(),
                         generation = it.generationNow(),
-                        diagnostics = it.qaDiagnostics(),
+                        diagnostics = it.qaDiagnostics() + if (armedEngine?.get() === it) {
+                            capturedMix(it, it.qaCaptureTimebase())?.second.orEmpty()
+                        } else emptyMap(),
                     )
                 }
                 // QA adds a guard around the live snapshot. Use one facade,
@@ -752,6 +783,9 @@ class QaCaptureReceiver : BroadcastReceiver() {
             setProperty("pid", Process.myPid().toString())
             details.forEach { (key, value) -> setProperty(key, value) }
         }
+        if (ok && (action == ACTION_ARM || action == ACTION_STOP)) {
+            File(dir, CAPTURE_STATUS_FILE).outputStream().use { props.store(it, "qa-capture receipt") }
+        }
         File(dir, STATUS_FILE).outputStream().use { props.store(it, "qa-capture receiver status") }
     }
 
@@ -793,6 +827,7 @@ class QaCaptureReceiver : BroadcastReceiver() {
         private const val TAG = "QaCapture"
         private const val QA_DIR = "qa"
         private const val CAPTURE_FILE = "mix_capture.wav"
+        private const val CAPTURE_STATUS_FILE = "capture.properties"
         private const val PLAN_FILE = "plan.json"
         private const val STATUS_FILE = "qa_status.properties"
         private const val TRACE_FILE = "sync_trace.jsonl"
@@ -805,7 +840,9 @@ class QaCaptureReceiver : BroadcastReceiver() {
         private val headRegex = Regex("""\bhead=(-?\d+)""")
         private val sourceRegex = Regex("""\bsource=(-?\d+)""")
 
-        @Volatile private var armed = false
+        private val captureMutex = Mutex()
+        @Volatile private var armedEngine: WeakReference<EnginePlayer>? = null
+        private val armed get() = armedEngine != null
         @Volatile private var deadlineMs = 0L
         private var autoStopJob: Job? = null
 

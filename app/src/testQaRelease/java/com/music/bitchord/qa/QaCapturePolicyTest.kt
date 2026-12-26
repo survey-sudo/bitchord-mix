@@ -1,11 +1,37 @@
 package com.music.bitchord.qa
 
+import com.music.bitchord.playback.djmix.EngineMixReceipt
+import com.music.bitchord.playback.engine.QaCaptureTimebase
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QaCapturePolicyTest {
+
+    @Test fun postRollBelongsToTheCompletedMixInsideThisTap() {
+        val receipt = EngineMixReceipt(
+            planId = "mix", generation = 7L, outcome = "DONE", safetyNet = false,
+            originFrame = 48_000L, firstInFrame = 72_000L, takeoverFrame = 192_000L,
+            handoverFrame = 240_000L,
+        )
+        val tap = QaCaptureTimebase(12_000L, 336_000L, 0L, 0L, false)
+        fun tail(t: QaCaptureTimebase, r: EngineMixReceipt = receipt, written: Long? = null) =
+            QaCapturePolicy.capturedTailFrames(t, r, written)
+
+        // The incoming song is already displayed. It still shares the mix.
+        assertNull(tail(tap.copy(endFrame = 220_000L)))
+        assertEquals(0L, tail(tap.copy(endFrame = receipt.handoverFrame)))
+        assertEquals(96_000L, tail(tap, written = 324_000L))
+        assertNull(tail(tap.copy(startFrame = 48_001L)))
+        assertNull(tail(tap, receipt.copy(originFrame = 1L, handoverFrame = 11_999L)))
+        assertNull(tail(tap, receipt.copy(outcome = "FALLBACK")))
+        assertNull(tail(tap, receipt.copy(safetyNet = true)))
+        assertNull(tail(tap, written = 323_999L))
+        assertNull(tail(tap.copy(droppedFrames = 1L)))
+        assertNull(tail(tap.copy(discontinuities = 1L)))
+        assertNull(tail(tap.copy(failed = true)))
+    }
 
     @Test fun durationClampsToOneShotBounds() {
         assertEquals(120, QaCapturePolicy.clampDurationSec(QaCapturePolicy.DEFAULT_DURATION_SEC))
