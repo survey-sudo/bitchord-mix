@@ -122,6 +122,8 @@ internal fun TrackAnalysisV3.bassAt(ms: Long): Double? {
     return minOf(heard + minOf(0.0, now - then), now + BASS_TAIL_ABOVE_LUFS_DB)
 }
 
+/** Top of the telephone voice band: below it a low-passed voice is muffled. */
+private const val VOICE_BAND_TOP_HZ = 3_400f
 private const val BASS_TAIL_ABOVE_LUFS_DB = 6.0
 
 internal fun TrackAnalysisV3.shortTermLufsAt(ms: Long): Double? {
@@ -443,6 +445,15 @@ object AcousticMixVerifier {
         val bassSwapAt = (plan.swapDownbeatMs - plan.frozenExitMs).toDouble()
         val outFader = curves?.fader(DeckTarget.OUT)
         val inFader = curves?.fader(DeckTarget.IN)
+        // Before a true double drop B is only a filtered tease: its lyrics are no second singer until the
+        // filter passes the whole voice band. The last bar before the drop and all after it count in full.
+        val teaseFilter = curves?.takeIf { plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0 }
+            ?.filterLane(DeckTarget.IN)
+        fun voiceFiltered(tMs: Double): Boolean {
+            val lane = teaseFilter ?: return false
+            val hz = ChoreoGuard.evaluateLaneAt(lane, tMs / 1000)
+            return if (lane.kind == EnvelopeKind.LOW_PASS_HZ) hz < VOICE_BAND_TOP_HZ else hz > VOICE_BAND_TOP_HZ
+        }
         fun alignedBaseline(window: AcousticProbeWindow): Double? {
             val t = (window.startFrame + window.frameCount / 2.0) * scale
             val progress = ((t - plan.approachMs) / (duration - plan.approachMs).coerceAtLeast(1.0)).coerceIn(0.0, 1.0)
@@ -496,7 +507,8 @@ object AcousticMixVerifier {
             val outVocalActive = if (outVocalStemmed) window.outgoingVocalRms > amp(-22.0)
                 else outgoingLyrics.any { it.contains(plan.outgoingRhythmAt(t)) } && window.outgoingDryRms > amp(-30.0)
             val inVocalActive = if (inVocalStemmed) window.incomingVocalRms > amp(-22.0)
-                else incomingLyrics.any { it.contains(plan.incomingAt(t)) } && window.incomingDryRms > amp(-30.0)
+                else incomingLyrics.any { it.contains(plan.incomingAt(t)) } && window.incomingDryRms > amp(-30.0) &&
+                    !voiceFiltered(t)
             val lyricClash = lyricEvidence && outVocalActive && inVocalActive
             val stemClash = isolatedVocals && window.outgoingVocalRms > amp(-22.0) && window.incomingVocalRms > amp(-22.0)
             if (stemClash || lyricClash) dualVoiceMs += span
