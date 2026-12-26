@@ -19,7 +19,8 @@ object CraftMeasure {
     /**
      * Cache-invalidation tag: raise it when stored bar-level craft features must be recomputed.
      * vc173-craft2: riser-chop schedule + reserved slot + attack/drop detector changes
-     * since vc168-craft1. craft3: landings also scored with the song map's own drops. Rows stamped older are refreshed from their stored
+     * since vc168-craft1. craft3: landings also scored with the song map's own drops.
+     * Rows stamped older are refreshed from their stored
      * perception output ([refresh]) instead of re-analysed wholesale.
      */
     const val VERSION: String = "vc173-craft3"
@@ -76,12 +77,14 @@ object CraftMeasure {
     }
 
     /**
-     * Refreshes only the loop set of a stored row's craft block, using the new
+     * Refreshes the loops and landings of a stored row's craft block, using the new
      * detector over the stored perception output (band frames, beats, chroma,
-     * vocal curve) — no decode, no FFT. Everything else in the stored craft
-     * (payoffs included) is kept byte-identical: payoffs were measured with
-     * live section hints that the stored structure does not reproduce, while
-     * loops are marks-independent and match a fresh analysis exactly. The
+     * vocal curve) — no decode, no FFT. Everything else in the stored craft is kept.
+     * Landings need the song map's own drops beside the section hints, as in [withMapDrops]:
+     * with them a rebuild equals the fresh analysis (60 of 60 rows, 26 Dec 2026), without
+     * them it loses landings, so a row that stores no drops keeps its payoffs. Loops never
+     * see those drops (they would move the phrase offset the loops start from), and a row
+     * whose loops come from today's loop detector ([LOOPS_CURRENT]) keeps them untouched. The
      * decode rate is recovered from the stored frame count and duration
      * (error < 1 frame-hop, snapped to a standard rate). Null when any input
      * is missing or malformed, so callers fall back to a full re-analysis.
@@ -109,15 +112,23 @@ object CraftMeasure {
             } ?: return@mapNotNull null
             Mark(span.startMs, hint, span.confidence * .5f)
         }
-        val recomputed = CraftFeatureExtractor.extractStored(
+        fun rebuild(marks: List<Mark>) = CraftFeatureExtractor.extractStored(
             row.durationMs, rate, row.beatsMs, row.downbeatsMs, row.beatsPerBar,
             row.perBeatChroma, row.vocalPresence50fps.toFloatArray(), marks, frames,
-        ) ?: return@runCatching null
+        )
+        val loops = if (row.modelVersions["craft"] in LOOPS_CURRENT) stored.loops
+            else (rebuild(marks) ?: return@runCatching null).loops
+        val drops = row.structure.drops.map { Mark(it.timeMs, Hint.DROP) }
+        val landings = if (drops.isEmpty()) stored
+            else (rebuild(marks + drops) ?: return@runCatching null).takeIf { it.barStartMs == stored.barStartMs } ?: stored
         row.copy(
-            craft = stored.copy(loops = recomputed.loops),
+            craft = stored.copy(loops = loops, payoff = landings.payoff, payoffs = landings.payoffs),
             modelVersions = row.modelVersions + ("craft" to VERSION),
         )
     }.getOrNull()
+
+    /** Stamps whose stored loops the current loop detector made; a later landing change leaves them alone. */
+    private val LOOPS_CURRENT = setOf("vc173-craft2", "vc173-craft3", VERSION)
 
     private val STANDARD_RATES = intArrayOf(8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 88_200, 96_000, 192_000)
 }
