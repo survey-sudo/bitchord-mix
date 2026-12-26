@@ -120,14 +120,40 @@ class DjRecipeCatalogPolishTest {
 
     @Test
     fun dropSectionsWithEmptyExplicitDropsUnlockDropRecipesNoStem() {
+        // F8 (true double drop) additionally needs verified craft drops on both sides now;
+        // the F1 case keeps the exact structure-only fixture.
+        fun withVerifiedDrop(track: TrackAnalysisV3, bpm: Double, dropBar: Int): TrackAnalysisV3 {
+            val barMs = (240_000.0 / bpm).roundToLong().coerceAtLeast(1000L)
+            val totalBars = (track.durationMs / barMs).toInt()
+            return track.copy(craft = com.music.bitchord.djmix.core.contracts.CraftFeaturesV1(
+                barStartMs = (0 until totalBars).map { it * barMs }, endMs = track.durationMs,
+                phraseOffset = 0, phraseOffset8 = 0, phraseConfidence = 1f,
+                subDb = List(totalBars) { bar ->
+                    when {
+                        bar in (dropBar - 4) until dropBar -> -35f
+                        bar in dropBar until dropBar + 4 -> -10f
+                        else -> -20f
+                    }
+                }, lowMidDb = List(totalBars) { -20f }, midDb = List(totalBars) { -20f },
+                highDb = List(totalBars) { -24f }, rmsDb = List(totalBars) { -14f },
+                onsetRate = List(totalBars) { 4f }, vocal = List(totalBars) { 0f },
+                payoff = List(totalBars) { 0f }, coreRmsDb = -14f,
+                payoffs = listOf(com.music.bitchord.djmix.core.contracts.PayoffBar(
+                    bar = dropBar, timeMs = dropBar * barMs,
+                    kind = com.music.bitchord.djmix.core.contracts.PayoffKind.DROP,
+                    score = .9f, subRiseDb = 20f, buildTension = .8f)),
+            ))
+        }
         for ((outBpm, inBpm) in listOf(124.0 to 124.0, 126.0 to 124.0)) {
             val out = dropSectionTrack("out", outBpm)
             val inn = dropSectionTrack("in", inBpm)
             assertTrue(out.structure.drops.isEmpty() && inn.structure.drops.isEmpty())
             for (id in listOf("F8", "F1")) {
+                val outT = if (id == "F8") withVerifiedDrop(out, outBpm, 72) else out
+                val innT = if (id == "F8") withVerifiedDrop(inn, inBpm, 32) else inn
                 val entry = requireNotNull(BuiltInRecipeCatalog.byId(id))
                 val request = PlannerRequest(
-                    1L, out, inn, djLevel = entry.level, positionMs = 0L, preferNoStemVariant = true,
+                    1L, outT, innT, djLevel = entry.level, positionMs = 0L, preferNoStemVariant = true,
                 )
                 val plan = requirePlanVerdict(PairPlanner.plan(request, listOf(entry)), "$id ${outBpm}->$inBpm no-stem")
                 assertEquals(id, plan.recipeId)
