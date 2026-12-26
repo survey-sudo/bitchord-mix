@@ -1,6 +1,8 @@
 package com.music.bitchord.djmix.core.planner
 
+import com.music.bitchord.djmix.core.analysis.CraftFeatureExtractor
 import com.music.bitchord.djmix.core.contracts.CraftMove
+import com.music.bitchord.djmix.core.contracts.HookLoop
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.PayoffBar
 import com.music.bitchord.djmix.core.contracts.PayoffKind
@@ -11,6 +13,8 @@ import com.music.bitchord.djmix.core.planner.maestro.MaestroJointRanker
 import kotlinx.serialization.json.Json
 import java.util.zip.GZIPInputStream
 import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -30,14 +34,61 @@ class HookPhoneReplayTest {
         }
     }
 
-    /** The first drop is given here: whether the detector accepts it is a separate question. */
+    /**
+     * The real detector over the phone's own numbers: its bar levels and onset rates laid out as frames (each bar
+     * flat, its onsets evenly spread and equally strong; hit strength was not in the report), its grid, chroma and song-map drops. Nothing is marked by hand.
+     */
+    private fun landings(track: TrackAnalysisV3): List<PayoffBar> {
+        val craft = assertNotNull(track.craft)
+        val rate = 22_050
+        val size = CraftFeatureExtractor.frameSizeForRate(rate)
+        val bands = CraftFeatureExtractor.BAND_EDGES_HZ.size
+        val count = (track.durationMs * rate / 1_000 / size).toInt()
+        val ms = FloatArray(count * bands)
+        val ssq = FloatArray(count)
+        fun power(db: Float) = 10.0.pow(db / 10.0).toFloat()
+        for (f in 0 until count) {
+            val t = (f * size + size / 2) * 1_000.0 / rate
+            val bar = craft.barStartMs.indexOfLast { it <= t }.coerceAtLeast(0)
+            ms[f * bands] = power(craft.subDb[bar])
+            ms[f * bands + 3] = power(craft.lowMidDb[bar])
+            ms[f * bands + 6] = power(craft.midDb[bar])
+            ms[f * bands + 11] = power(craft.highDb[bar])
+            ssq[f] = power(craft.rmsDb[bar]) * size
+        }
+        val flux = FloatArray(count)
+        for ((bar, start) in craft.barStartMs.withIndex()) {
+            val length = (craft.barStartMs.getOrNull(bar + 1) ?: craft.endMs) - start
+            val onsets = (craft.onsetRate[bar] * length / 1_000f).roundToInt()
+            for (i in 0 until onsets) {
+                val f = ((start + (i + .5) * length / onsets) * rate / 1_000 / size).toInt()
+                if (f < count) flux[f] = 20f
+            }
+        }
+        return assertNotNull(CraftFeatureExtractor.extractStored(
+            track.durationMs, rate, track.beatsMs, track.downbeatsMs, track.beatsPerBar, track.perBeatChroma,
+            track.vocalPresence50fps.toFloatArray(), CraftFeatureExtractor.marksOf(track.structure),
+            CraftFeatureExtractor.BandFrames(size, ms, ssq, flux),
+        )).payoffs
+    }
+
+    @Test fun theDetectorFindsTheFirstDropInThePhonesOwnNumbers() {
+        val incoming = load("analysis_in.json.gz")
+        assertTrue(assertNotNull(incoming.craft).payoffs.none { it.bar == 24 }, "the phone had missed it")
+        val drop = landings(incoming).single { it.bar == 24 }
+        assertEquals(PayoffKind.DROP, drop.kind)
+        assertEquals(46_485L, drop.timeMs)
+        assertTrue(drop.score < .45f && abs(drop.subRiseDb - 11.8f) < .3f && drop.buildTension in .03f..0.10f, drop.toString())
+        // Without the song map's drops nobody heard one there.
+        assertTrue(landings(incoming.copy(structure = incoming.structure.copy(drops = emptyList(), sections = emptyList())))
+            .none { it.bar == 24 && it.kind == PayoffKind.DROP })
+    }
+
     private fun request(): PlannerRequest {
         val incoming = load("analysis_in.json.gz")
-        val craft = assertNotNull(incoming.craft)
-        val drop = PayoffBar(24, 46_485, PayoffKind.DROP, .45f, 12f, .06f)
         return PlannerRequest(
             generation = 1, outTrack = load("analysis_out.json.gz"),
-            inTrack = incoming.copy(craft = craft.copy(payoffs = listOf(drop) + craft.payoffs.filter { it.bar != 24 })),
+            inTrack = incoming.copy(craft = assertNotNull(incoming.craft).copy(payoffs = landings(incoming))),
             djLevel = legacyLevelForEnergy(54), mixEnergy = 54, positionMs = 0,
             preferNoStemVariant = true, stemsExpected = false,
         )
@@ -80,5 +131,34 @@ class HookPhoneReplayTest {
         assertNotEquals(CraftMove.HOOK_BUILD_DROP, first(request.copy(
             outTrack = request.outTrack.copy(lyricSpans = sung), inTrack = request.inTrack.copy(lyricSpans = sung))))
         assertNotEquals(CraftMove.HOOK_BUILD_DROP, first(request.copy(recentRecipeIds = listOf("HOOK_BUILD_DROP"))))
+    }
+
+    /** A loop that is not whole bars long never becomes a hook, on the bar line or on a pickup beat. */
+    @Test fun aLoopOfTheWrongLengthStaysOut() {
+        val request = request()
+        val craft = assertNotNull(request.outTrack.craft)
+        val good = CraftPlanner.hooks(request.outTrack, CraftMove.HOOK_BUILD_DROP)
+        assertTrue(good.isNotEmpty())
+        val beat = (60_000 / request.outTrack.bpm).toLong()
+        for (offMs in listOf(-beat, -beat / 2, -60L, -20L, 20L, 60L, beat / 2, beat)) {
+            val loops = craft.loops.map { it.copy(endMs = it.endMs + offMs) }
+            val wrong = request.copy(outTrack = request.outTrack.copy(craft = craft.copy(loops = loops)))
+            assertEquals(emptyList(), CraftPlanner.hooks(wrong.outTrack, CraftMove.HOOK_BUILD_DROP), "$offMs ms")
+            assertNotEquals(CraftMove.HOOK_BUILD_DROP, first(wrong), "$offMs ms")
+        }
+        val pickup = good.first().let { it.copy(startMs = it.startMs + beat, endMs = it.endMs + beat, startBeatInBar = 1) }
+        fun accepted(loop: HookLoop) = CraftPlanner.hooks(
+            request.outTrack.copy(craft = craft.copy(loops = listOf(loop))), CraftMove.HOOK_BUILD_DROP).isNotEmpty()
+        for (offMs in listOf(-beat / 2, -20L, 20L, beat / 2))
+            assertTrue(!accepted(pickup.copy(endMs = pickup.endMs + offMs)), "pickup $offMs ms")
+    }
+
+    /** The incoming song sings through the build only: its voice against the looped hook must keep the hook out. */
+    @Test fun anIncomingVoiceUnderTheHookKeepsItOut() {
+        val request = request()
+        val sung = (0L until 46_000L step 1_000).map { LyricPhraseSpan(it, it + 1_000) }
+        val rest = request.inTrack.lyricSpans.filter { it.startMs >= 46_000L }
+        assertNotEquals(CraftMove.HOOK_BUILD_DROP, first(request.copy(
+            inTrack = request.inTrack.copy(lyricSpans = sung + rest))))
     }
 }

@@ -20,10 +20,10 @@ object CraftMeasure {
      * Cache-invalidation tag: raise it when stored bar-level craft features must be recomputed.
      * vc173-craft2: riser-chop schedule + reserved slot + attack/drop detector changes
      * since vc168-craft1. craft3: landings also scored with the song map's own drops.
-     * Rows stamped older are refreshed from their stored
+     * craft4: a full bass return at a heard drop is a landing. Rows stamped older are refreshed from their stored
      * perception output ([refresh]) instead of re-analysed wholesale.
      */
-    const val VERSION: String = "vc173-craft3"
+    const val VERSION: String = "vc173-craft4"
 
     /** Null when the song has no whole-file 4/4 grid; a failure here must never fail the analysis. */
     fun measure(
