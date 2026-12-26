@@ -126,7 +126,8 @@ class DjmixAnalysisStore(private val db: DjmixDatabase) {
         val bpm = SteadyTempo.refine(analysis.bpm, analysis.beatsMs.map { it / 1000.0 })
         val beats = SteadyTempo.steady(analysis.beatsMs, bpm)
         return AnalysisLookupResult.Fresh(analysis = analysis.copy(bpm = bpm, beatsMs = beats,
-            downbeatsMs = SteadyTempo.follow(analysis.downbeatsMs, analysis.beatsMs, beats)))
+            downbeatsMs = SteadyTempo.follow(analysis.downbeatsMs, analysis.beatsMs, beats),
+            craft = analysis.craft?.let { SteadyTempo.follow(it, analysis.beatsMs, beats) }))
     }
 
     private fun readAnalysisRow(trackId: String, expectedContentHash: String?): AnalysisRow? {
