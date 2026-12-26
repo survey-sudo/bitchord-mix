@@ -133,6 +133,21 @@ class StemSeparator(
     }
 
     /**
+     * Rate-agnostic four-stem coverage probe for [startSec]..[endSec]: some
+     * cached 4-stem region of [trackId] (any sample rate) contains the window.
+     * The boundary-vocal lane asks this before decoding, when the decode rate
+     * (the source rate) is not yet known, unlike [hasCachedCoverage] whose
+     * caller already decoded at a known rate. Four-stem only, like
+     * `cachedOnly(trackId, requireFourStems = true)`; exact reuse still
+     * verifies the caller's dry samples in [lookup].
+     */
+    fun hasCachedFourStemCoverage(trackId: String, startSec: Double, endSec: Double): Boolean {
+        if (!AutomixV2Stems.enabled || !fourStemAllowed()) return false
+        val tag = runCatching { engine()?.tag }.getOrNull() ?: return false
+        return cache.hasCoverageAnyRate(trackId, tag, startSec, endSec)
+    }
+
+    /**
      * Latest end (track seconds) of a cached region that contains [startSec]..[startSec] + [spanSec],
      * or null. Same model-tag rules as [hasCachedCoverage]. Lets a prefetch plan around regions an
      * earlier, differently aligned plan already separated.
