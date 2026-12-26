@@ -203,7 +203,9 @@ android {
             versionCode = 170
             versionNameSuffix = "-qa"
             resValue("string", "app_name", "BitChord QA Capture")
-            externalNativeBuild { cmake { arguments("-DBITCHORD_RENDER_PROBE=ON") } }
+            externalNativeBuild {
+                cmake { arguments("-DBITCHORD_RENDER_PROBE=ON", "-DBITCHORD_RT_PROBE=ON") }
+            }
         }
     }
 
@@ -344,7 +346,7 @@ val buildHostEngine by tasks.registering(Exec::class) {
 // Both drive the real EnginePlayer on the native library: the random-listening stress test and the seeded
 // deterministic replay (virtual time, delta-debugging minimizer, injected-fault detector proof).
 val engineTransportTests = listOf("**/EngineTransportStressTest*", "**/EngineDeterministicReplayTest*",
-    "**/EngineStemAttempt*", "**/EngineWholeTrackAnalysisReplanTest*")
+    "**/EngineStemAttempt*", "**/EngineWholeTrackAnalysisReplanTest*", "**/EngineEntryCoordinatorTest*")
 val testEngineTransport by tasks.registering(Test::class) {
     group = "verification"
     description = "Drives the real EnginePlayer and native engine through random listening and seeded replays."

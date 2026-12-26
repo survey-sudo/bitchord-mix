@@ -122,8 +122,19 @@ internal object EngineQaMetrics {
             "routeCeilingDbtp" to routeCeilingDbtp,
         ) + (out?.let { output ->
             val values = LongArray(RENDER_PROBE_VALUES)
-            renderProbeFields(values, output.fillRenderProbe(values))
+            val gap = LongArray(GAP_PROBE_VALUES)
+            renderProbeFields(values, output.fillRenderProbe(values)) +
+                renderGapFields(gap, output.fillCallbackGapProbe(gap))
         } ?: emptyMap())
+    }
+
+    /** CallbackGapProbe::kExport = 5. */
+    private const val GAP_PROBE_VALUES = 5
+    private val GAP_PROBE_NAMES = listOf("blocks", "maxGapNs", "durAtMaxGapNs", "maxDurNs", "gapAtMaxDurNs")
+
+    internal fun renderGapFields(values: LongArray, count: Int): Map<String, Any?> {
+        if (count < GAP_PROBE_VALUES) return emptyMap()
+        return GAP_PROBE_NAMES.withIndex().associate { (i, name) -> "gapProbe${name}" to values[i] }
     }
 
     /** Native RenderProbe::kExport: a 6-value header, then up to 16 slow blocks of 15 values. */

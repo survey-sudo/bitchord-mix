@@ -59,6 +59,8 @@ internal object NativeEngine {
     external fun callbackStats(handle: Long, out: LongArray)
     /** QA flavor only: slow render block evidence, layout in render_probe.h. 0 when compiled out (prod). */
     external fun renderProbe(handle: Long, out: LongArray): Int
+    /** QA flavor only: produce() entry-gap vs execution-duration maximums (5 values in render_probe.h). */
+    external fun callbackGapProbe(handle: Long, out: LongArray): Int
     external fun poll(handle: Long, data: LongArray): String?
     /**
      * The mix the native engine holds right now, into [data] (9 values): state (0 none, 1 armed,

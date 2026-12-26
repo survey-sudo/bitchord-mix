@@ -1,5 +1,8 @@
 package com.music.bitchord.qa
 
+import com.music.bitchord.playback.djmix.EngineMixReceipt
+import com.music.bitchord.playback.engine.QaCaptureTimebase
+
 /**
  * Pure policy for the capture-QA receiver: capture bounds and the single
  * pinned pair match. Kept free of Android types so testQaReleaseUnitTest can
@@ -13,6 +16,30 @@ object QaCapturePolicy {
 
     /** One-shot bound: an arm always auto-stops; durations outside 5..300 s clamp. */
     fun clampDurationSec(raw: Int): Int = raw.coerceIn(MIN_DURATION_SEC, MAX_DURATION_SEC)
+
+    /**
+     * A displayed B position can advance for many bars before the native handover.
+     * Report the available tail on the tap's frame axis. The caller decides how
+     * much post-roll it needs. A live tap has no final WAV frame count yet.
+     * Once closed, the file ends at start + [writtenFrames]: a block still being
+     * pushed while the tap closes moves endFrame past the audio that was saved.
+     */
+    internal fun capturedTailFrames(
+        tap: QaCaptureTimebase?,
+        receipt: EngineMixReceipt?,
+        writtenFrames: Long? = null,
+    ): Long? {
+        if (tap == null || receipt == null || tap.failed || tap.droppedFrames != 0L ||
+            tap.discontinuities != 0L || tap.startFrame < 0L || tap.endFrame <= tap.startFrame ||
+            (writtenFrames != null && writtenFrames !in 0L..(tap.endFrame - tap.startFrame))
+        ) return null
+        val end = if (writtenFrames == null) tap.endFrame else tap.startFrame + writtenFrames
+        if (receipt.outcome != "DONE" || receipt.safetyNet ||
+            receipt.originFrame < tap.startFrame || receipt.handoverFrame <= receipt.originFrame ||
+            receipt.handoverFrame > end
+        ) return null
+        return end - receipt.handoverFrame
+    }
 
     /** Engine frames per millisecond at the engine's fixed 48 kHz rate (its own /48). */
     const val FRAMES_PER_MS = 48L

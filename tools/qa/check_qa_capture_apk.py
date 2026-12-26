@@ -6,12 +6,15 @@ from prodRelease. This script proves the positive and the negative for the
 signed capture-QA build at the artifact level (actual DEX class definitions
 and binary manifest strings, not source-set intent):
 
-  positive: QaCaptureReceiver class present; manifest names the receiver,
-            android.permission.DUMP, and the ARM_CAPTURE / PAIR_ONKISS /
-            PAIR / QUEUE36 / LIST_LIBRARY actions. (check_release.py proves
-            the whole QA surface, QUEUE36 included, absent from prod/dev
-            release artifacts.)
+  positive: QaCaptureReceiver and LoveCardQa classes present; manifest names
+            the receiver, android.permission.DUMP, and the ARM_CAPTURE /
+            PAIR_ONKISS / PAIR / QUEUE36 / LIST_LIBRARY / LOVE_CARD /
+            LOVE_CARD_RESTORE actions.
+  positive: the QA-only RT probe (RtProbeQa/RtProbeNative classes, the
+            RT_PROBE_START / RT_PROBE_STOP manifest actions, and the JNI
+            symbol inside libbitchord_exclusive.so) is present.
   negative: no devctl class, manifest entry, or R8 mapping entry anywhere.
+            check_release.py proves the RT probe is absent from prod/dev.
 
 Identity (package, versionCode 170, versionName, signer certificate,
 non-debuggable) is proven separately by tools/audit-apk.sh with
@@ -54,6 +57,10 @@ def contains(blob: bytes, text: str) -> bool:
     return text.encode() in blob or text.encode('utf-16le') in blob
 
 
+RT_PROBE_SYMBOL = b'Java_com_music_bitchord_qa_RtProbeNative_start'
+EXCLUSIVE_SO = 'lib/arm64-v8a/libbitchord_exclusive.so'
+
+
 def check(apk_path: Path, mapping_path: Path | None) -> dict:
     errors = []
     with zipfile.ZipFile(apk_path) as apk:
@@ -62,12 +69,29 @@ def check(apk_path: Path, mapping_path: Path | None) -> dict:
             raise ValueError('No DEX entries')
         classes = [c for name in names for c in dex_classes(apk.read(name))]
         manifest = apk.read('AndroidManifest.xml')
+        try:
+            exclusive_so = apk.read(EXCLUSIVE_SO)
+        except KeyError:
+            exclusive_so = b''
 
     devctl_classes = sorted(c for c in classes if 'devctl' in c.lower())
     if devctl_classes:
         errors.append(f'DEVCTL classes in QA APK: {devctl_classes}')
     if not any(c == 'Lcom/music/bitchord/qa/QaCaptureReceiver;' for c in classes):
         errors.append('QaCaptureReceiver class missing from QA DEX')
+    if not any(c == 'Lcom/music/bitchord/qa/LoveCardQa;' for c in classes):
+        errors.append('LoveCardQa class missing from QA DEX')
+    # Positive RT-probe proof: classes, native symbol, and (below) actions.
+    # The probe is compiled into libbitchord_exclusive only under
+    # BITCHORD_RT_PROBE (qa flavor); absence here means a flavor/CMake mixup.
+    for cls, why in [
+        ('Lcom/music/bitchord/qa/RtProbeNative;', 'RtProbeNative class'),
+        ('Lcom/music/bitchord/qa/RtProbeQa;', 'RtProbeQa class'),
+    ]:
+        if cls not in classes:
+            errors.append(f'{why} missing from QA DEX')
+    if RT_PROBE_SYMBOL not in exclusive_so:
+        errors.append(f'RT probe JNI symbol {RT_PROBE_SYMBOL.decode()} missing from {EXCLUSIVE_SO}')
     if contains(manifest, 'devctl'):
         errors.append('DEVCTL component/authority in QA APK manifest')
     for needle, why in [
@@ -77,6 +101,9 @@ def check(apk_path: Path, mapping_path: Path | None) -> dict:
         ('com.music.bitchord.qa.PAIR_ONKISS', 'PAIR_ONKISS action'),
         ('com.music.bitchord.qa.QUEUE36', 'QUEUE36 action'),
         ('com.music.bitchord.qa.LIST_LIBRARY', 'LIST_LIBRARY action'),
+        ('com.music.bitchord.qa.LOVE_CARD_RESTORE', 'LOVE_CARD_RESTORE action'),
+        ('com.music.bitchord.qa.RT_PROBE_START', 'RT_PROBE_START action'),
+        ('com.music.bitchord.qa.RT_PROBE_STOP', 'RT_PROBE_STOP action'),
     ]:
         if not contains(manifest, needle):
             errors.append(f'manifest missing {why}: {needle}')
@@ -86,6 +113,12 @@ def check(apk_path: Path, mapping_path: Path | None) -> dict:
         manifest.count(b'com.music.bitchord.qa.PAIR')
     if pair_bytes < 2:
         errors.append('manifest missing generic PAIR action: com.music.bitchord.qa.PAIR')
+    # LOVE_CARD is a prefix of LOVE_CARD_RESTORE, so require >= 2 declarations
+    # (the plain LOVE_CARD entry plus the prefix inside LOVE_CARD_RESTORE).
+    love_card_bytes = manifest.count('com.music.bitchord.qa.LOVE_CARD'.encode('utf-16le')) + \
+        manifest.count(b'com.music.bitchord.qa.LOVE_CARD')
+    if love_card_bytes < 2:
+        errors.append('manifest missing LOVE_CARD action: com.music.bitchord.qa.LOVE_CARD')
     if mapping_path is not None:
         if 'com.music.bitchord.devctl.' in mapping_path.read_text(errors='replace'):
             errors.append('DEVCTL was obfuscated into the QA R8 mapping')
@@ -98,6 +131,7 @@ def check(apk_path: Path, mapping_path: Path | None) -> dict:
         'qaReceiverPresent': True,
         'devctlClasses': [],
         'manifestHasDumpReceiver': True,
+        'rtProbePresent': True,
     }
 
 

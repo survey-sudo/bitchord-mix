@@ -1,102 +1,153 @@
 #!/usr/bin/env python3
-"""Host tests for the QA-capture APK exclusion checks (QUEUE36 included).
-
-Builds minimal fake APKs (one DEX class def + binary manifest bytes) so the
-positive qaRelease check and the negative prod/devRelease check can both be
-exercised without a device or a build.
-"""
-import importlib.util
+"""Artifact fixtures for check_qa_capture_apk: QA-positive (receiver + RT
+probe classes/actions/native symbol) and devctl-negative. Mirrors the tiny
+DEX builder in tools/devctl/test_devctl.py, generalized to several classes."""
 import struct
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'devctl'))
+
+import check_qa_capture_apk
+import check_release
 
 
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def dex_with_classes(class_names):
+    # Minimal DEX string/type/class tables the scanner walks (checksum unread).
+    n = len(class_names)
+    header = 112
+    strings_off = header
+    types_off = strings_off + 4 * n
+    classes_off = types_off + 4 * n
+    data_off = classes_off + 32 * n
+    data = bytearray()
+    string_offsets = []
+    for name in class_names:
+        string_offsets.append(data_off + len(data))
+        encoded = name.encode('utf-8')
+        data.append(len(encoded))  # uleb128 length (< 128 here)
+        data += encoded + b'\0'
+    total = data_off + len(data)
+    out = bytearray(total)
+    out[:8] = b'dex\n035\0'
+    struct.pack_into('<I', out, 32, total)   # file size
+    struct.pack_into('<I', out, 36, header)  # header size
+    struct.pack_into('<II', out, 56, n, strings_off)
+    struct.pack_into('<II', out, 64, n, types_off)
+    struct.pack_into('<II', out, 96, n, classes_off)
+    for i, off in enumerate(string_offsets):
+        struct.pack_into('<I', out, strings_off + 4 * i, off)
+        struct.pack_into('<I', out, types_off + 4 * i, i)  # type i -> string i
+        struct.pack_into('<I', out, classes_off + 32 * i, i)  # class i -> type i
+    out[data_off:] = data
+    return bytes(out)
 
 
-QA_CHECK = load("check_qa_capture_apk", HERE / "check_qa_capture_apk.py")
-RELEASE_CHECK = load("check_release", HERE.parent / "devctl" / "check_release.py")
-
-NEEDLES = [
-    "QaCaptureReceiver",
-    "android.permission.DUMP",
-    "com.music.bitchord.qa.ARM_CAPTURE",
-    "com.music.bitchord.qa.PAIR_ONKISS",
-    "com.music.bitchord.qa.LIST_LIBRARY",
-    "com.music.bitchord.qa.PAIR",
+RECEIVER = 'Lcom/music/bitchord/qa/QaCaptureReceiver;'
+LOVE_CARD = 'Lcom/music/bitchord/qa/LoveCardQa;'
+RT_NATIVE = 'Lcom/music/bitchord/qa/RtProbeNative;'
+RT_HANDLER = 'Lcom/music/bitchord/qa/RtProbeQa;'
+PLAYER = 'Lcom/music/Player;'
+MANIFEST_NEEDLES = [
+    'QaCaptureReceiver',
+    'android.permission.DUMP',
+    'com.music.bitchord.qa.ARM_CAPTURE',
+    'com.music.bitchord.qa.PAIR_ONKISS',
+    'com.music.bitchord.qa.LIST_LIBRARY',
+    'com.music.bitchord.qa.RT_PROBE_START',
+    'com.music.bitchord.qa.RT_PROBE_STOP',
+    'com.music.bitchord.qa.PAIR',
+    'com.music.bitchord.qa.QUEUE36',
+    'com.music.bitchord.qa.LOVE_CARD',
+    'com.music.bitchord.qa.LOVE_CARD_RESTORE',
 ]
+SYMBOL = b'Java_com_music_bitchord_qa_RtProbeNative_start\x00'
 
 
-def fake_dex(class_desc):
-    data = bytearray(280)
-    data[0:4] = b"dex\n"
-    raw = class_desc.encode()
-    str_data_off = 170  # after string_ids(112) type_ids(120) class_defs(124..156)
-    data[str_data_off] = len(raw)          # uleb128 length (<128 here)
-    data[str_data_off + 1:str_data_off + 1 + len(raw)] = raw
-    data[str_data_off + 1 + len(raw)] = 0  # NUL terminator
-    struct.pack_into("<I", data, 56, 1)    # string_ids size
-    struct.pack_into("<I", data, 60, 112)  # string_ids off
-    struct.pack_into("<I", data, 64, 1)    # type_ids size
-    struct.pack_into("<I", data, 68, 120)  # type_ids off
-    struct.pack_into("<I", data, 96, 1)    # class_defs size
-    struct.pack_into("<I", data, 100, 124) # class_defs off
-    struct.pack_into("<I", data, 112, str_data_off)  # string_id[0] -> data
-    struct.pack_into("<I", data, 120, 0)   # type_id[0] -> string 0
-    struct.pack_into("<I", data, 124, 0)   # class_def[0].type_idx = 0
-    return bytes(data)
+def qa_apk(tmp, classes, manifest_text=None, so=SYMBOL):
+    p = Path(tmp, 'qa.apk')
+    manifest = (manifest_text if manifest_text is not None
+                else ' '.join(MANIFEST_NEEDLES)).encode('utf-16le')
+    with zipfile.ZipFile(p, 'w') as z:
+        z.writestr('classes.dex', dex_with_classes(classes))
+        z.writestr('AndroidManifest.xml', manifest)
+        z.writestr('lib/arm64-v8a/libbitchord_exclusive.so', b'\x7fELF ' + so)
+    return p
 
 
-def fake_apk(path, class_desc, manifest_text):
-    manifest = manifest_text.encode("utf-16le") + b"\x00\x00"
-    with zipfile.ZipFile(path, "w") as z:
-        z.writestr("classes.dex", fake_dex(class_desc))
-        z.writestr("AndroidManifest.xml", manifest)
-    return path
+class QaCaptureApkTest(unittest.TestCase):
+    def test_positive_qa_apk_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER])
+            result = check_qa_capture_apk.check(apk, None)
+            self.assertTrue(result['rtProbePresent'])
+            self.assertTrue(result['qaReceiverPresent'])
+            self.assertEqual([], result['devctlClasses'])
+
+    def test_missing_rtprobe_class_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_HANDLER])
+            with self.assertRaisesRegex(ValueError, 'RtProbeNative'):
+                check_qa_capture_apk.check(apk, None)
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE])
+            with self.assertRaisesRegex(ValueError, 'RtProbeQa'):
+                check_qa_capture_apk.check(apk, None)
+
+    def test_missing_rtprobe_symbol_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER], so=b'no probe here')
+            with self.assertRaisesRegex(ValueError, 'RtProbeNative_start'):
+                check_qa_capture_apk.check(apk, None)
+
+    def test_missing_rtprobe_action_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = ' '.join(x for x in MANIFEST_NEEDLES if 'RT_PROBE_STOP' not in x)
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER], manifest_text=manifest)
+            with self.assertRaisesRegex(ValueError, 'RT_PROBE_STOP'):
+                check_qa_capture_apk.check(apk, None)
+
+    def test_missing_love_card_class_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, RT_NATIVE, RT_HANDLER])
+            with self.assertRaisesRegex(ValueError, 'LoveCardQa'):
+                check_qa_capture_apk.check(apk, None)
+
+    def test_missing_love_card_restore_action_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = ' '.join(x for x in MANIFEST_NEEDLES if not x.endswith('LOVE_CARD_RESTORE'))
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER], manifest_text=manifest)
+            with self.assertRaisesRegex(ValueError, 'LOVE_CARD_RESTORE'):
+                check_qa_capture_apk.check(apk, None)
+
+    def test_missing_queue36_action_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = ' '.join(x for x in MANIFEST_NEEDLES if 'QUEUE36' not in x)
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER], manifest_text=manifest)
+            with self.assertRaisesRegex(ValueError, 'QUEUE36'):
+                check_qa_capture_apk.check(apk, None)
+
+    def test_release_scan_rejects_the_qa_surface(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = qa_apk(tmp, [PLAYER, RECEIVER], manifest_text='none', so=b'')
+            with self.assertRaisesRegex(ValueError, 'QA capture classes'):
+                check_release.scan_apk(apk)
+            apk = qa_apk(tmp, [PLAYER], manifest_text='com.music.bitchord.qa.QUEUE36', so=b'')
+            with self.assertRaisesRegex(ValueError, 'QA capture actions'):
+                check_release.scan_apk(apk)
+            apk = qa_apk(tmp, [PLAYER], manifest_text='com.example.PLAY', so=b'')
+            self.assertEqual([], check_release.scan_apk(apk)['devctlClasses'])
+
+    def test_devctl_class_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = qa_apk(tmp, [PLAYER, RECEIVER, LOVE_CARD, RT_NATIVE, RT_HANDLER,
+                               'Lcom/music/bitchord/devctl/DevctlProvider;'])
+            with self.assertRaisesRegex(ValueError, 'DEVCTL classes'):
+                check_qa_capture_apk.check(apk, None)
 
 
-class QaCaptureApkCheckTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.dir = Path(self.tmp.name)
-
-    def test_qa_apk_with_queue36_passes_positive_check(self):
-        apk = fake_apk(self.dir / "qa.apk",
-                       "Lcom/music/bitchord/qa/QaCaptureReceiver;",
-                       " ".join(NEEDLES + ["com.music.bitchord.qa.QUEUE36"]))
-        result = QA_CHECK.check(apk, None)
-        self.assertTrue(result["qaReceiverPresent"])
-
-    def test_qa_apk_without_queue36_fails_positive_check(self):
-        apk = fake_apk(self.dir / "qa.apk",
-                       "Lcom/music/bitchord/qa/QaCaptureReceiver;",
-                       " ".join(NEEDLES))
-        with self.assertRaises(ValueError):
-            QA_CHECK.check(apk, None)
-
-    def test_release_scan_rejects_qa_surface_incl_queue36(self):
-        apk = fake_apk(self.dir / "prod.apk",
-                       "Lcom/music/bitchord/qa/QaCaptureReceiver;",
-                       "com.music.bitchord.qa.QUEUE36")
-        with self.assertRaises(ValueError):
-            RELEASE_CHECK.scan_apk(apk, expect_devctl=False)
-
-    def test_release_scan_accepts_clean_apk(self):
-        apk = fake_apk(self.dir / "prod.apk",
-                       "Lcom/example/Player;",
-                       "com.example.PLAY")
-        result = RELEASE_CHECK.scan_apk(apk, expect_devctl=False)
-        self.assertEqual(result["qaReceiverPresent"] if "qaReceiverPresent" in result else 0, 0)
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+if __name__ == '__main__':
+    unittest.main()

@@ -962,12 +962,7 @@ internal object ClubEnginePlanner {
                         tempoKnots = listOf(TempoKnot(0, exit, bpmA),
                             TempoKnot(timing.strikeMs, exit + timing.outLeadMs, bpmA * clock.rate(DeckTarget.OUT, timing.strikeMs / 1000.0)),
                             TempoKnot(timing.releaseMs, exit + timing.outSpanMs, bpmA * clock.rate(DeckTarget.OUT, timing.releaseMs / 1000.0))).distinctBy { it.mixTimeMs },
-                        recipeId = recipe.id, recipeName = when (kind) {
-                            CraftMove.MARRIED -> move.technique.displayName
-                            CraftMove.CROSSING_FILTERS -> "Crossing Filters"
-                            CraftMove.HOOK_BUILD_DROP -> "Hook Build & Drop"
-                            CraftMove.PHRASE_LOOP_CARRY -> "Phrase Loop Carry"
-                        }, recipeDescription = recipe.description,
+                        recipeId = recipe.id, recipeName = kind.displayName ?: move.technique.displayName, recipeDescription = recipe.description,
                         hasNoStemVariant = true, incomingKeyCamelot = incoming.keyCamelot,
                         lastPhraseDownbeatMs = pulseA.beatAtMs.roundToLong(),
                         recipeParams = mapOf("clubEngine" to 1.0, "incomingHoldSec" to 0.0, "incomingBeatSec" to inBeatSec,

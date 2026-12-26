@@ -24,6 +24,12 @@
                 <action android:name="com.music.bitchord.qa.PAIR" />
                 <action android:name="com.music.bitchord.qa.QUEUE36" />
                 <action android:name="com.music.bitchord.qa.LIST_LIBRARY" />
+                <action android:name="com.music.bitchord.qa.HEART_FREEZE" />
+                <action android:name="com.music.bitchord.qa.HEART_RESTORE" />
+                <action android:name="com.music.bitchord.qa.LOVE_CARD" />
+                <action android:name="com.music.bitchord.qa.LOVE_CARD_RESTORE" />
+                <action android:name="com.music.bitchord.qa.RT_PROBE_START" />
+                <action android:name="com.music.bitchord.qa.RT_PROBE_STOP" />
             </intent-filter>
         </receiver>
     </application>

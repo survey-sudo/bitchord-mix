@@ -50,15 +50,32 @@ internal class EngineFocus(
         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BitChord:AutoMix")
     private var held = false
     private var transient = false
+    private var noisyRegistered = false
+    /** Set by [handOffForResume]: a takeover aborted on this loss; the registered request stays
+     *  alive so a real gain can resume the caller. While set, [release] is a no-op. */
+    private var resumeCallback: (() -> Unit)? = null
+    private var permanentLossCallback: (() -> Unit)? = null
     private val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(attributes)
         .setOnAudioFocusChangeListener({ event ->
             if (held) when (event) {
                 AudioManager.AUDIOFOCUS_GAIN -> {
                     duck(1f)
-                    if (transient) { transient = false; change(true, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) }
+                    val resume = resumeCallback
+                    if (resume != null) {
+                        resumeCallback = null
+                        permanentLossCallback = null
+                        release()
+                        resume()
+                    } else if (transient) { transient = false; change(true, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) }
                 }
-                AudioManager.AUDIOFOCUS_LOSS -> { release(); change(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) }
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    val lost = permanentLossCallback
+                    resumeCallback = null
+                    permanentLossCallback = null
+                    release()
+                    if (lost != null) lost() else change(false, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS)
+                }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> duck(DUCK_VOLUME)
                 else -> {
                     transient = true
@@ -83,6 +100,7 @@ internal class EngineFocus(
             }
             if (!held) {
                 context.registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+                noisyRegistered = true
                 held = true
             }
             transient = false
@@ -91,13 +109,42 @@ internal class EngineFocus(
         return true
     }
     fun release() {
+        if (resumeCallback != null) return // handed off: the new owner releases via [abandonHandedOff]
         if (!held) return
         held = false
         transient = false
         duck(1f)
         manager.abandonAudioFocusRequest(request)
-        context.unregisterReceiver(noisy)
+        if (noisyRegistered) {
+            context.unregisterReceiver(noisy)
+            noisyRegistered = false
+        }
         if (wake.isHeld) wake.release()
+    }
+
+    /**
+     * Keep this (already registered) request alive after a transient loss so the caller can
+     * resume on a real gain instead of asking for focus again over the other app. [gain] runs
+     * after this request is abandoned; [lost] runs on a permanent loss (stay paused).
+     * Returns false when no transient loss is pending to hand off.
+     */
+    fun handOffForResume(gain: () -> Unit, lost: () -> Unit): Boolean {
+        if (!held || !transient) return false
+        resumeCallback = gain
+        permanentLossCallback = lost
+        if (noisyRegistered) {
+            context.unregisterReceiver(noisy)
+            noisyRegistered = false
+        }
+        if (wake.isHeld) wake.release()
+        return true
+    }
+
+    /** Abandon a handed-off request without resuming (user play/pause/item change took over). */
+    fun abandonHandedOff() {
+        resumeCallback = null
+        permanentLossCallback = null
+        release()
     }
     companion object {
         /** ExoPlayer's own duck level, so a navigation prompt sounds the same on either path. */
@@ -180,6 +227,23 @@ internal class EngineOutput(
         private set
     /** [head]/[source]/[incoming] as one atomic reading with the wall instant the writer read the head; see [ShownPositionClock]. */
     @Volatile var presentation: AudioPresentation = AudioPresentation(0L, 0L, -1L, 0L, 0L)
+        private set
+    /** Device frames actually heard (timestamp- or latency-compensated head, as Media3 reports it),
+     *  published just before [presentation] in the same writer pass. Alignment reads this, never [head]. */
+    @Volatile var heardPlayed: Long = 0L
+        private set
+    /** Reused timestamp probe for [heardPlayed]; touched only on the writer thread (account()). */
+    private val timestampProbe = android.media.AudioTimestamp()
+    /** HAL pipeline estimate for the no-timestamp fallback in account(); set per track in newTrack(). */
+    @Volatile private var latencyFallbackFrames: Long = OutputBuffering.DEFAULT_HAL_FRAMES.toLong()
+    /** Device head at the current flush/start: heardPlayed never goes below it (a flush discards the backlog). */
+    @Volatile var trackStartFrames: Long = 0L
+        private set
+    /** Converged output latency (head minus heard over a continuous stretch), else the HAL estimate. */
+    @Volatile var latencyEstimateFrames: Long = OutputBuffering.DEFAULT_HAL_FRAMES.toLong()
+        private set
+    /** Whether the current [latencyEstimateFrames] sample came from a real timestamp (not the fallback). */
+    @Volatile var latencyFromTimestamp: Boolean = false
         private set
     /** Underruns of the engine's AudioTrack, counted once however many writer threads have come and gone. */
     val underruns: Int get() = ledger.total
@@ -277,6 +341,8 @@ internal class EngineOutput(
     private fun startOutput(start: Long, frame: Long): Long {
         idleTapes.reset()
         head = start
+        heardPlayed = start
+        trackStartFrames = start
         source = frame
         presentation = AudioPresentation(start, frame, -1L, SystemClock.elapsedRealtimeNanos(), 0L)
         written = start
@@ -307,6 +373,12 @@ internal class EngineOutput(
         return start
     }
 
+    /** Device-reported latency minus the buffer (Media3's fallback when timestamps never arrive), or null. */
+    private fun reportedLatencyFrames(track: AudioTrack): Long? = runCatching {
+        val ms = AudioTrack::class.java.getMethod("getLatency").invoke(track) as? Int ?: return null
+        (ms.toLong() * 48L - track.bufferSizeInFrames.toLong()).coerceAtLeast(0L)
+    }.getOrNull()
+
     private fun queryHalFrames(): Int {
         val ctx = context ?: return OutputBuffering.DEFAULT_HAL_FRAMES
         return runCatching {
@@ -320,6 +392,9 @@ internal class EngineOutput(
         val format = AudioFormat.ENCODING_PCM_FLOAT
         val routeKind = AudioOutputStatus.current.value.routeKind
         val halFrames = queryHalFrames()
+        latencyFallbackFrames = halFrames.toLong()
+        latencyEstimateFrames = halFrames.toLong()
+        latencyFromTimestamp = false
         val profile = OutputBuffering.trackProfileFor(
             routeKind,
             AudioTrack.getMinBufferSize(48000, mask, format),
@@ -336,6 +411,10 @@ internal class EngineOutput(
                 ledger.newDevice()
                 preferred?.let { device -> it.setPreferredDevice(device) }
                 val bufferFrames = it.bufferSizeInFrames
+                reportedLatencyFrames(it)?.let { reported ->
+                    latencyFallbackFrames = reported
+                    if (!latencyFromTimestamp) latencyEstimateFrames = reported
+                }
                 val limit = OutputBuffering.startThresholdFrames(ringFrames, bufferFrames).takeIf { frames -> frames > 0 }
                 val threshold = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     // Set the threshold explicitly even when the platform default is 0 (no threshold) or
@@ -415,6 +494,30 @@ internal class EngineOutput(
             val played = (base + low).coerceIn(head, cursor)
             val own = NativeEngine.advance(handle, played)
             val next = NativeEngine.incoming(handle)
+            // Heard position, the way Media3's AudioTrackPositionTracker reports it: the
+            // AudioTrack timestamp when it reports a sane reading, else the raw head minus
+            // the output latency. Published before the presentation commit point below.
+            val tsOk = runCatching { device.getTimestamp(timestampProbe) }.getOrDefault(false)
+            val nowNs = System.nanoTime()
+            val fromTimestamp = tsOk && timestampProbe.nanoTime > 0L
+            heardPlayed = if (fromTimestamp) {
+                // The timestamp was valid at nanoTime, up to a mixer step ago: age it forward
+                // (Media3's AudioTimestampPoller does the same) or the latency reads too large.
+                val agedFrames = ((nowNs - timestampProbe.nanoTime).coerceAtLeast(0L) * 48L / 1_000_000L)
+                (played - (low - (timestampProbe.framePosition + agedFrames))).coerceIn(trackStartFrames, played)
+            } else {
+                // No sane timestamp: estimate heard as the raw head minus the output latency
+                // (reported latency minus buffer, else one HAL buffer; as Media3 falls back).
+                (played - latencyFallbackFrames).coerceAtLeast(trackStartFrames)
+            }
+            // Converged latency only reads true once the head has run past the backlog since
+            // the flush; before that the delta is still opening up toward the true latency.
+            // Sample from 100 ms of stretch on: the estimate then follows the delta up to
+            // convergence (callers wait for it to stop moving — only trusted from timestamps).
+            if (played - trackStartFrames >= OutputBuffering.LATENCY_SAMPLE_FRAMES) {
+                latencyEstimateFrames = played - heardPlayed
+                latencyFromTimestamp = fromTimestamp
+            }
             // Together: a reader must not pair the next song's frame with a head still before the boundary.
             source = own
             incoming = next
@@ -686,6 +789,9 @@ internal class EngineOutput(
 
     /** QA STATUS only: slow render block evidence; 0 values in prod, where the native probe is compiled out. */
     fun fillRenderProbe(out: LongArray): Int = NativeEngine.renderProbe(handle, out)
+
+    /** QA STATUS only: CallbackGapProbe layout in render_probe.h; 0 values in prod. */
+    fun fillCallbackGapProbe(out: LongArray): Int = NativeEngine.callbackGapProbe(handle, out)
 
     /** Refresh the process-wide QA diagnostics snapshot from this output (throttled by the poll loop). */
     fun refreshQaMetrics(throttleMs: Long = 100L) = EngineQaMetrics.refresh(this, throttleMs)

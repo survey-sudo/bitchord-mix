@@ -272,6 +272,16 @@ JNIEXPORT jint JNICALL ENGINE(renderProbe)(JNIEnv* env, jobject, jlong h, jlongA
   if (n > 0) env->SetLongArrayRegion(out, 0, n, copy);
   return n;
 }
+// QA flavor only: CallbackGapProbe (blocks, maxGapNs, durAtMaxGapNs, maxDurNs, gapAtMaxDurNs).
+JNIEXPORT jint JNICALL ENGINE(callbackGapProbe)(JNIEnv* env, jobject, jlong h, jlongArray out) {
+  if (h == 0 || !out || env->GetArrayLength(out) < CallbackGapProbe::kExport) return 0;
+  int64_t values[CallbackGapProbe::kExport] = {};
+  stream(h).gapProbe.snapshot(values);
+  jlong copy[CallbackGapProbe::kExport];
+  for (int i = 0; i < CallbackGapProbe::kExport; ++i) copy[i] = values[i];
+  env->SetLongArrayRegion(out, 0, CallbackGapProbe::kExport, copy);
+  return CallbackGapProbe::kExport;
+}
 // Milliseconds of audio the producer had in hand ahead of the device at its tightest block since the
 // last call, or -1 when no block was produced. Reading it resets it.
 JNIEXPORT jint JNICALL ENGINE(lead)(JNIEnv*, jobject, jlong h) {
