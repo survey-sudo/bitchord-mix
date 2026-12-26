@@ -302,7 +302,7 @@ internal object MaestroJointRanker {
         val fadeStartMs = ClubEnginePlanner.naturalFade(request.outTrack)?.startMs
         val finalRanking = afterVariety(craftOrder(request, executable, fadeStartMs, trace))
         // Diagnostic only: a hook the variety filter then removes is named as such, not as a craft-order drop.
-        if (trace != null && executable.any { it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP } &&
+        if (trace != null && trace.hookDrop.rank.startsWith("kept") &&
             finalRanking.none { it.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP }) {
             trace.hookDrop.rank = "dropped:variety"
         }
