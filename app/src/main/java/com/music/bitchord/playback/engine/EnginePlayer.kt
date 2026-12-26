@@ -193,7 +193,8 @@ internal class EnginePlayer(
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private val serial = Executors.newSingleThreadExecutor { Thread(it, "AutoMix-control") }.asCoroutineDispatcher()
     private val store = TapeStore(context.cacheDir, analyzer)
-    private val decode = Dispatchers.IO.limitedParallelism(1)
+    /** One process-wide decode lane: a cancelled attempt's decoder can never overlap its replacement's on the tape file. */
+    private val decode = sharedDecodeLane
     @Volatile private var epoch = 0L
     @Volatile private var generation = 0L
     private var afterDryArm: (() -> Unit)? = null
@@ -279,6 +280,9 @@ internal class EnginePlayer(
             // stop, stage, return to Exo, handover): an uncompleted armed loop never played.
             if (!value) controller.enginePreparer()?.clearEngineArmedCraftMove()
         }
+    /** Set when [stage] last returned because the sleep timer was on; cleared on the next stage. */
+    @Volatile internal var stageBlockedBySleepTimer = false
+        private set
 
     /**
      * The mix the engine has prepared for the coming boundary, for the Automix line and its flag: the
@@ -524,6 +528,40 @@ internal class EnginePlayer(
     /** The service takes the engine's focus before it lets go of ExoPlayer, while ExoPlayer still
      * holds the session's foreground state, so a refusal leaves playback where it was. */
     fun acquireFocus(): Boolean = focus.acquire()
+
+    /**
+     * Hand this player's registered focus request to the caller after a transient loss aborted
+     * a takeover: the request stays on the stack, [gain] resumes the caller on a real gain.
+     * Returns the handed-off focus (for later abandonment), or null when nothing was handed off.
+     */
+    internal fun handOffFocusForResume(gain: () -> Unit, lost: () -> Unit): EngineFocus? =
+        if (focus.handOffForResume(gain, lost)) focus else null
+
+    /** True when a paused pre-warmed deck is ready at its target and no in-place seek is still running. */
+    internal val prewarmSettled: Boolean get() = state == Player.STATE_READY && active != null && !inPlaceSeeking
+
+    /** Heard source position without the controller-facing wall-clock extrapolation, for switch alignment. */
+    internal val rawPositionMs: Long get() = position()
+
+    /**
+     * Output latency in ms (raw head minus heard head over a continuous stretch, else the
+     * HAL estimate). Mid-song alignment aims the raw head this far ahead of ExoPlayer's
+     * heard position, so the engine sounds the same source frame ExoPlayer was sounding.
+     */
+    internal val outputLatencyMs: Long get() = (output?.latencyEstimateFrames ?: 0L) / 48
+
+    /** Whether [outputLatencyMs] currently comes from a real AudioTrack timestamp. */
+    internal val outputLatencyFromTimestamp: Boolean get() = output?.latencyFromTimestamp ?: false
+
+    /** Device frames played continuously since the output's last flush/start (latency convergence stretch). */
+    internal val outputStretchFrames: Long
+        get() {
+            val out = output ?: return 0L
+            return (out.presentation.headFrames - out.trackStartFrames).coerceAtLeast(0L)
+        }
+
+    /** Frames written by the current item's live decode so far ([Long.MAX_VALUE] once it ends either way). */
+    internal val tapeDecodeWrittenFrames: Long get() = live?.written?.value ?: 0L
 
     /** The platform audio session of every AudioTrack the engine opens: what a system equalizer or an
      * OEM sound-effect app attaches to. Reported as [Player.getAudioSessionId], which the service
@@ -845,10 +883,24 @@ internal class EnginePlayer(
             // seek waited in silence, and every further tap or drag started over.
             val decoding = live?.takeIf { it.entry === entry && !it.cancelled && it.job?.isActive == true }
                 ?: startLiveDecode(entry, token)
-            val publishedBox = withTimeoutOrNull(LIVE_START_TIMEOUT_MS) {
-                val p = decoding.playable.await()
-                if (p != null) decoding.written.first { it >= requested + LIVE_PREBUFFER_FRAMES }
-                listOf(p)
+            // Stall-based, not total: a slow stream decodes from 0:00 and may need far longer
+            // than the window in total; only a full window without written progress gives up.
+            var lastWritten = -1L
+            var publishedBox: List<Tape?>? = null
+            var windowDone = false
+            while (!windowDone) {
+                val box = withTimeoutOrNull(LIVE_START_TIMEOUT_MS) {
+                    val p = decoding.playable.await()
+                    if (p != null) decoding.written.first { it >= requested + LIVE_PREBUFFER_FRAMES }
+                    listOf(p)
+                }
+                if (box != null) {
+                    publishedBox = box
+                    windowDone = true
+                } else {
+                    val w = decoding.written.value
+                    if (w == lastWritten) windowDone = true else lastWritten = w
+                }
             }
             if (epoch != token) return@launch
             if (publishedBox == null) {
@@ -960,6 +1012,7 @@ internal class EnginePlayer(
 
     private fun stage(reuse: EngineSeekAssets? = null) {
         if (active == null || closed || sounding()) return
+        stageBlockedBySleepTimer = false
         seekAssets = null
         val token = epoch
         staging?.cancel()
@@ -980,7 +1033,10 @@ internal class EnginePlayer(
         val out = output ?: return
         staging = scope.launch {
             withContext(serial) { NativeEngine.withdraw(out.handle, old, clearNext = !keepStandby) }
-            if (gen != generation || next == null || stopAfterTrack()) return@launch
+            if (gen != generation || next == null || stopAfterTrack()) {
+                if (stopAfterTrack()) stageBlockedBySleepTimer = true
+                return@launch
+            }
             if (needsExoSource(next.item)) {
                 attempt = EngineStep.EXO_BOUNDARY
                 log("EXO_BOUNDARY", "source_upgrade")
@@ -2222,6 +2278,7 @@ internal class EnginePlayer(
         return done()
     }
     private companion object {
+        val sharedDecodeLane = Dispatchers.IO.limitedParallelism(1)
         const val LATENCY = 144L // 3 ms at the fixed engine rate
         const val HOLD_MS = 120L
         /** Frames written past a seek target before it plays: TapeStore's publish threshold (kPrebufferFrames). */

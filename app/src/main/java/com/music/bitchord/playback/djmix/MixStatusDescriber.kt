@@ -106,6 +106,8 @@ internal interface MixStatusHost {
     fun isFading(): Boolean = false
     /** True when legacy ExoPlayer mixing is retired; non-engine players report plain playback. */
     val legacyMixingRetired: Boolean get() = false
+    /** Plain-language reason engine entry is still waiting, or null for ordinary plain playback. */
+    val engineEntryStatus: String? get() = null
     val blendArmLeadMs: Long
     val mixExecutor: MixExecutor
     val loopSession: LoopMixSession?
@@ -206,6 +208,18 @@ internal class MixStatusDescriber(private val host: MixStatusHost) {
             val plainNextIndex = player.nextMediaItemIndex
             val plainNext = if (plainNextIndex == C.INDEX_UNSET) null else player.getMediaItemAt(plainNextIndex)
             val plainInBpm = plainNext?.let { host.analysisFor(it).bpm } ?: 0.0
+            val entryStatus = host.engineEntryStatus?.takeIf { it.isNotBlank() }
+            if (entryStatus != null) {
+                return status(
+                    headline = "Getting AutoMix ready",
+                    detail = entryStatus,
+                    style = "wait",
+                    progress = 0f,
+                    state = "waiting",
+                    reason = entryStatus,
+                    tempoPct = tempoPct(host.analysisFor(item).bpm, plainInBpm),
+                )
+            }
             return status(
                 headline = "Plain playback",
                 detail = "Continuous AutoMix inactive on this track",
