@@ -1,5 +1,6 @@
 package com.music.bitchord.playback.smart
 
+import com.music.bitchord.djmix.core.contracts.CraftFeaturesV1
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -85,6 +86,29 @@ object SteadyTempo {
         if (steadyMs === beatsMs || steadyMs.size != beatsMs.size) return marksMs
         val moved = beatsMs.indices.associate { beatsMs[it] to steadyMs[it] }
         return marksMs.map { moved[it] ?: it }
+    }
+
+    /**
+     * The craft marks stay on the beats they were measured on. A hook leaves on an exact beat of the song, so a
+     * loop left one millisecond behind is not found. A cut moved to a breath keeps its distance from its beat.
+     */
+    fun follow(craft: CraftFeaturesV1, beatsMs: List<Long>, steadyMs: List<Long>): CraftFeaturesV1 {
+        if (steadyMs === beatsMs || steadyMs.size != beatsMs.size || beatsMs.isEmpty()) return craft
+        fun moved(ms: Long): Long {
+            val at = beatsMs.binarySearch(ms)
+            val next = if (at >= 0) at else -at - 1
+            val beat = listOf(next - 1, next).filter { it in beatsMs.indices }.minBy { abs(beatsMs[it] - ms) }
+            return ms + steadyMs[beat] - beatsMs[beat]
+        }
+        return craft.copy(
+            barStartMs = craft.barStartMs.map(::moved),
+            endMs = moved(craft.endMs),
+            payoffs = craft.payoffs.map { it.copy(timeMs = moved(it.timeMs)) },
+            loops = craft.loops.map {
+                it.copy(startMs = moved(it.startMs), endMs = moved(it.endMs),
+                    beatStartMs = if (it.beatStartMs > 0) moved(it.beatStartMs) else it.beatStartMs)
+            },
+        )
     }
 
     private class Line(val origin: Long, val middle: Double, val mean: Double, val slope: Double) {
