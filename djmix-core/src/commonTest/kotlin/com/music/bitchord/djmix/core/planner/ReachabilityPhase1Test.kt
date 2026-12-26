@@ -73,28 +73,14 @@ class ReachabilityPhase1Test {
         })
     }
 
-    @Test fun nonGlideDoubleDropNeedsMeasuredAttacksAndStructuralLanding() {
+    @Test fun doubleDropNeedsAVerifiedPairNotJustArrivals() {
+        // The old non-glide DOUBLE_DROP aligned any two section arrivals, intro or not.
+        // A wide-tempo unverified pair now gets no DOUBLE_DROP at all; the transient-lag
+        // refusal itself is covered in TrueDoubleDropPlannerTest.
         val request = request(incomingBpm = 140.0)
         assertNull(TempoBridgePlanner.sharedGlide(request.outTrack.bpm, request.inTrack.bpm))
-        val plan = assertNotNull(ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
-            .firstOrNull { it.choreography?.technique == DjTechnique.DOUBLE_DROP })
-        assertNull(plan.choreography?.tempoGlide)
-        assertNull(MusicalEventAlignment.nonGlideDoubleDropRefusal(request, plan, requireTransient = false))
-        assertEquals("double-drop-transient-evidence-unavailable", MusicalEventAlignment.nonGlideDoubleDropRefusal(request, plan, requireTransient = true))
-
-        // Synthetic reports exercise admission only; these are not renderer or listening evidence.
-        fun measured(lagMs: Double) = plan.copy(acousticVerification = AcousticVerificationReport(
-            gates = AcousticGate.entries.associateWith { true },
-            metrics = mapOf("doubleDropStrikeTransientLagMs" to lagMs, "doubleDropStrikeTransientObservations" to 1.0),
-            source = AcousticProbeSource.NATIVE_PCM, verdict = AcousticVerdict.PASSED,
-        ))
-        assertNull(MusicalEventAlignment.nonGlideDoubleDropRefusal(request, measured(5.0), requireTransient = true))
-        assertEquals("double-drop-transient-misalignment", MusicalEventAlignment.nonGlideDoubleDropRefusal(request, measured(35.0), requireTransient = true))
-        assertEquals("double-drop-transient-evidence-unavailable", MusicalEventAlignment.nonGlideDoubleDropRefusal(request,
-            measured(5.0).let { it.copy(acousticVerification = it.acousticVerification!!.copy(source = AcousticProbeSource.ENVELOPE_SIMULATION)) }, requireTransient = true))
-        val offBeat = measured(5.0).copy(recipeParams = plan.recipeParams + (MusicalEventAlignment.IN_SOURCE_MS to 13_000.0))
-        assertEquals("double-drop-downbeat-landing", MusicalEventAlignment.nonGlideDoubleDropRefusal(request, offBeat, requireTransient = true))
-        assertFalse(MaestroJointRanker.rank(request, listOf(measured(35.0)), 1).any())
+        assertTrue(ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries).candidates
+            .none { it.choreography?.technique == DjTechnique.DOUBLE_DROP })
     }
 
     @Test fun instrumentalBedVocalClearingPassesDualVocalCheckAndStyleTilt() {

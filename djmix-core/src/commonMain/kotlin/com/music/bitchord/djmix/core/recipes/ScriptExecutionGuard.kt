@@ -65,6 +65,7 @@ object ScriptExecutionGuard {
             is MixOutcome.Refused -> return result
             is MixOutcome.Failed -> return result
         }
+        ForbiddenFxGuard.scheduledGateRefusal(plan, normalized)?.let { return choreography(it) }
         if (plan.recipeParams["clubEngine"] == 1.0) {
             val strike = ClubEngineCurves(plan, plan.choreography ?: return choreography("unified_move_missing")).strike
             val release = plan.overlapDurationMs / 1000.0

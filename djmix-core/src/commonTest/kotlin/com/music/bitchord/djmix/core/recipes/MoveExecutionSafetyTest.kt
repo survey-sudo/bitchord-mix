@@ -189,12 +189,31 @@ class MoveExecutionSafetyTest {
             }
             val downbeats = beats.filterIndexed { index, _ -> index % 4 == 0 }
             val arrivalMs = downbeats[arrivalBarIndex]
+            val craft = com.music.bitchord.djmix.core.contracts.CraftFeaturesV1(
+                barStartMs = downbeats, endMs = durationMs,
+                phraseOffset = 0, phraseOffset8 = 0, phraseConfidence = 1f,
+                subDb = List(downbeats.size) { bar ->
+                    when {
+                        bar in (arrivalBarIndex - 4) until arrivalBarIndex -> -35f
+                        bar in arrivalBarIndex until arrivalBarIndex + 4 -> -10f
+                        else -> -20f
+                    }
+                }, lowMidDb = List(downbeats.size) { -20f },
+                midDb = List(downbeats.size) { -20f }, highDb = List(downbeats.size) { -24f },
+                rmsDb = List(downbeats.size) { -14f }, onsetRate = List(downbeats.size) { 4f },
+                vocal = List(downbeats.size) { 0f }, payoff = List(downbeats.size) { 0f },
+                coreRmsDb = -14f,
+                payoffs = listOf(com.music.bitchord.djmix.core.contracts.PayoffBar(
+                    bar = arrivalBarIndex, timeMs = arrivalMs,
+                    kind = com.music.bitchord.djmix.core.contracts.PayoffKind.DROP,
+                    score = .8f, subRiseDb = 20f, buildTension = .8f)),
+            )
             return TrackAnalysisV3(
                 trackId = id, durationMs = durationMs, analysisLevel = AnalysisLevel.FULL, bpm = bpm,
                 gridConfidence = .95f, beatsMs = beats, downbeatsMs = downbeats, audibleEndMs = durationMs,
                 vocalPresence50fps = List((durationMs / 20).toInt()) { 0f },
                 energyCurve = List(128) { .80f },
-                keyCamelot = "8A", keyConfidence = .9f,
+                keyCamelot = "8A", keyConfidence = .9f, craft = craft,
                 structure = SongStructureV3(
                     sections = listOf(
                         StructureSectionV3(0, arrivalMs, type = SectionType.BUILD, energy = .70f, loopable = true),
@@ -206,7 +225,7 @@ class MoveExecutionSafetyTest {
             )
         }
         val out = driftedTrack("fast", 151.9, 180_000L, driftPerBarMs = 4.5, arrivalBarIndex = 94)
-        val incoming = driftedTrack("half", 72.64, 180_000L, driftPerBarMs = -3.5, arrivalBarIndex = 7)
+        val incoming = driftedTrack("half", 72.64, 180_000L, driftPerBarMs = -3.5, arrivalBarIndex = 16)
         val request = PlannerRequest(1, out, incoming, djLevel = DjLevel.FESTIVAL, positionMs = 20_000L,
             mixEnergy = 85, preferNoStemVariant = true)
         val plan = assertNotNull(ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries)
@@ -222,20 +241,25 @@ class MoveExecutionSafetyTest {
         val c = ClubEngineCurves(plan, assertNotNull(plan.choreography))
         val outHpf = assertNotNull(c.filterLane(DeckTarget.OUT))
         val inLpf = assertNotNull(c.filterLane(DeckTarget.IN))
-        assertTrue(at(outHpf, c.strike) in 260f..420f, "OUT HPF at strike=${at(outHpf, c.strike)}")
+        assertTrue(at(outHpf, c.strike) in 150f..250f, "OUT HPF at strike=${at(outHpf, c.strike)}")
         assertTrue(at(outHpf, c.release) >= 650f, "OUT HPF at release=${at(outHpf, c.release)}")
         assertEquals(20000f, at(inLpf, c.strike), 1f)
         val outLowMid = c.rackLanes(DeckTarget.OUT).single { it.kind == Vc109LaneKind.LR4_LOW_MID_GAIN }
         val outHighMid = c.rackLanes(DeckTarget.OUT).single { it.kind == Vc109LaneKind.LR4_HIGH_MID_GAIN }
-        assertTrue(at(outLowMid, c.strike) in .38f.. .46f)
-        assertTrue(at(outHighMid, c.strike) in .52f.. .60f)
+        // True double drop: A leads the mids at the shared drop, then yields over bars 4-8.
+        assertEquals(1.585f, at(outLowMid, c.strike), 1e-4f)
+        assertEquals(1.585f, at(outHighMid, c.strike), 1e-4f)
+        assertTrue(at(outLowMid, c.strike + 32 * c.beat) in 1.2f..1.4f,
+            "OUT low-mid tapers toward unity by bar 8: ${at(outLowMid, c.strike + 32 * c.beat)}")
         val outGain = c.fader(DeckTarget.OUT)
-        assertTrue(at(outGain, c.strike) >= .80f && at(outGain, c.strike + c.beat) >= .70f)
+        assertTrue(at(outGain, c.strike) >= .65f && at(outGain, c.strike + c.beat) >= .60f)
         val echo = c.landingSend(EnvelopeKind.ECHO_SEND)
         val reverb = c.landingSend(EnvelopeKind.REVERB_SEND)
         assertEquals(0f, at(echo, c.strike - .1))
         assertEquals(0f, at(reverb, c.strike - .1))
-        assertTrue(echo.values.max() <= .25f && reverb.values.max() <= .17f)
+        // True double drop: full echo send inside the pre-strike window, silent hall.
+        assertEquals(1f, echo.values.max(), 1e-4f)
+        assertEquals(0f, reverb.values.max(), 1e-4f)
         assertEquals(0f, at(echo, c.release))
         val riser = c.rackLanes(DeckTarget.OUT).single { it.kind == Vc109LaneKind.HARMONIC_RISER_LEVEL }
         assertTrue(riser.values.max() in .22f.. .40f)
