@@ -382,6 +382,7 @@ class BoundaryVocalRealPathHarnessTest {
         assertEquals(1, c.persistDuringLane)
         assertEquals("refined published once", 1, c.publishedDuringLane)
         assertEquals("both edge windows decoded for the curve", 2, c.decodes)
+        assertBothEdgesStored()
     }
 
     @Test
@@ -394,6 +395,17 @@ class BoundaryVocalRealPathHarnessTest {
         assertFalse(c.finalIsBaseline)
         assertEquals(1, c.storedDuringLane)
         assertEquals(1, c.publishedDuringLane)
+        assertBothEdgesStored()
+    }
+
+    private fun assertBothEdgesStored() {
+        val curve = requireNotNull(lastStored.get()).vocalPresence50fps
+        val original = baseline().vocalPresence50fps
+        assertEquals(original.size, curve.size)
+        assertTrue("intro refined", curve.first() != original.first())
+        assertTrue("outro refined", curve.last() != original.last())
+        // Our 60-second fixture leaves seconds 24..28 outside both windows.
+        assertEquals(original[26 * 50], curve[26 * 50])
     }
 
     private fun awaitBoundaryLane() {
