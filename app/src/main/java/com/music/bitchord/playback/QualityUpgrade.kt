@@ -90,6 +90,9 @@ object QualityUpgrade {
     )
 
     private val pending = ConcurrentHashMap<String, Pending>()
+
+    /** Fires on every upgrade-state mutation so engine entry can react without a retry timer. */
+    internal val changes = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 64)
     /**
      * A second pass to make after a worthwhile lossy upgrade.  The first pass
      * intentionally takes the first source that beats Opus so playback improves
@@ -158,6 +161,7 @@ object QualityUpgrade {
         // The answer was yes. Recording it as a settled question is what would
         // stop [couldStillUpgrade] ever offering the track again.
         asked -= mediaId
+        changes.tryEmit(mediaId)
     }
 
     /** The upgrade already proved for [mediaId], if one ran out of track. */
@@ -173,6 +177,7 @@ object QualityUpgrade {
      */
     fun unshelve(mediaId: String) {
         shelved.remove(mediaId)
+        changes.tryEmit(mediaId)
     }
 
     /**
@@ -214,6 +219,7 @@ object QualityUpgrade {
             return false
         }
         pending[mediaId] = Pending(target, inFlight, playing, servedBy)
+        changes.tryEmit(mediaId)
         NerdStats.onLosslessRaceStart(mediaId)
         TrackLog.d(
             TAG,
@@ -250,6 +256,7 @@ object QualityUpgrade {
      */
     fun refuseUpgrades(mediaId: String) {
         refused += mediaId
+        changes.tryEmit(mediaId)
         TrackLog.d(TAG, "$mediaId broke on its upgrade; no more swaps for it", about = mediaId)
     }
 
@@ -388,6 +395,7 @@ object QualityUpgrade {
             return false
         }
         pending[mediaId] = Pending(target, inFlight = null, playing = playing)
+        changes.tryEmit(mediaId)
         NerdStats.onLosslessRaceStart(mediaId)
         TrackLog.d(
             TAG,
@@ -537,6 +545,7 @@ object QualityUpgrade {
                 pending.remove(mediaId)
                 asked += mediaId
             }
+            changes.tryEmit(mediaId)
             // Otherwise the search was cancelled — the queue moved on while it
             // was still running — and *nothing was learned*. The track is left
             // exactly as it was found: still pending, still worth asking about
@@ -602,6 +611,7 @@ object QualityUpgrade {
     fun onPlaybackStarted(mediaId: String, rendition: String?) {
         if (rendition != null) return
         asked -= mediaId
+        changes.tryEmit(mediaId)
     }
 
     /**
@@ -673,6 +683,7 @@ object QualityUpgrade {
         // the track re-run a search that has already been answered.
         handAsked -= mediaId
         NerdStats.onLosslessRaceEnd(mediaId)
+        changes.tryEmit(mediaId)
     }
 
     /**
@@ -805,6 +816,7 @@ object QualityUpgrade {
         val next = followUps.remove(mediaId) ?: return false
         pending[mediaId] = next
         asked -= mediaId
+        changes.tryEmit(mediaId)
         NerdStats.onLosslessRaceStart(mediaId)
         return true
     }
