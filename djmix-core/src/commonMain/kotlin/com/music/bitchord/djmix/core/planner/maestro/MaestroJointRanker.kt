@@ -21,6 +21,7 @@ import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.energyFraction
 import com.music.bitchord.djmix.core.learning.TasteShape
+import com.music.bitchord.djmix.core.planner.sungSpans
 import com.music.bitchord.djmix.core.planner.AcousticMixVerifier
 import com.music.bitchord.djmix.core.planner.CraftPlanner
 import com.music.bitchord.djmix.core.planner.CamelotKey
@@ -103,8 +104,8 @@ internal object MaestroJointRanker {
         val curves = move?.takeIf { plan.recipeParams["clubEngine"] == 1.0 }
             ?.let { ClubEngineCurves(plan, it, hasFullGrooveStems(request, plan)) }
         val lanes = curves?.compiledLanes()
-        val outLyrics = out.lyricSpans + request.lyricsOut.map { com.music.bitchord.djmix.core.contracts.LyricPhraseSpan(it.startMs, it.endMs) }
-        val inLyrics = incoming.lyricSpans + request.lyricsIn.map { com.music.bitchord.djmix.core.contracts.LyricPhraseSpan(it.startMs, it.endMs) }
+        val outLyrics = out.sungSpans(request.lyricsOut)
+        val inLyrics = incoming.sungSpans(request.lyricsIn)
         val teaserStart = move?.incomingLoopStartMixSec?.times(1000)
         val teaserRelease = move?.incomingLoopReleaseMixSec?.times(1000)
         val hold = (plan.recipeParams["incomingHoldSec"] ?: 0.0) * 1000

@@ -420,8 +420,8 @@ object AcousticMixVerifier {
         val isolatedVocals = outVocalStemmed && inVocalStemmed
         val lyricEvidence = (request.outTrack.lyricSpans.isNotEmpty() || request.lyricsOut.isNotEmpty()) &&
             (request.inTrack.lyricSpans.isNotEmpty() || request.lyricsIn.isNotEmpty())
-        val outgoingLyrics = request.outTrack.lyricSpans + request.lyricsOut.map { LyricPhraseSpan(it.startMs, it.endMs) }
-        val incomingLyrics = request.inTrack.lyricSpans + request.lyricsIn.map { LyricPhraseSpan(it.startMs, it.endMs) }
+        val outgoingLyrics = request.outTrack.sungSpans(request.lyricsOut)
+        val incomingLyrics = request.inTrack.sungSpans(request.lyricsIn)
         val vocalEvidence = isolatedVocals || lyricEvidence
         if (!vocalEvidence) unavailable += AcousticGate.G2_DUAL_VOCAL
         val pre = windows.filter { it.summedLufs.isFinite() &&
