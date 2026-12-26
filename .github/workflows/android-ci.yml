@@ -403,8 +403,8 @@ jobs:
       # Capture-QA policy tests (branch-only): the qa flavor exists for the
       # signed device capture on test/qa-batch11-gates-vc170; pin its pure bounds and
       # pair-refusal rules there. Every other branch never builds qaRelease.
-      - name: QA capture policy tests (test/qa-batch11-gates-vc170 only)
-        if: github.ref == 'refs/heads/test/qa-batch11-gates-vc170' || github.ref == 'refs/heads/test/qa-memory2'
+      - name: QA release tests (capture branches)
+        if: github.ref == 'refs/heads/test/qa-batch11-gates-vc170' || github.ref == 'refs/heads/test/qa-memory2' || github.ref == 'refs/heads/test/qa-boundary-vocals'
         run: ./gradlew :app:testQaReleaseUnitTest --max-workers=2 --no-daemon --stacktrace
 
       - name: Upload test reports
@@ -706,7 +706,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # --- Capture-QA build (test/qa-batch11-gates-vc170 only) -----------------------
+      # --- Capture-QA build (explicit test branches) -----------------------
       # Same job, same "Configure signing (optional)" keystore.properties as
       # prodRelease above: no new secrets, no new signing handling. The qa
       # flavor (vc170, same package) rides the release build type's existing
@@ -714,7 +714,7 @@ jobs:
       # below excludes refs/heads/test/), so this APK travels only as a
       # workflow artifact for the device agent to install -r over vc169.
       - name: Assemble QA capture APK (signed, vc170)
-        if: github.ref == 'refs/heads/test/qa-batch11-gates-vc170' || github.ref == 'refs/heads/test/qa-memory2'
+        if: github.ref == 'refs/heads/test/qa-batch11-gates-vc170' || github.ref == 'refs/heads/test/qa-memory2' || github.ref == 'refs/heads/test/qa-boundary-vocals'
         run: |
           set -euo pipefail
           # Fail closed: QA must carry the release signature or the device
@@ -724,7 +724,7 @@ jobs:
           ./gradlew :app:assembleQaRelease -Pbitchord.bundleWear=false --max-workers=2 --no-daemon --stacktrace
 
       - name: Audit QA capture APK (identity, signer parity, receiver, no DEVCTL)
-        if: github.ref == 'refs/heads/test/qa-batch11-gates-vc170' || github.ref == 'refs/heads/test/qa-memory2'
+        if: github.ref == 'refs/heads/test/qa-batch11-gates-vc170' || github.ref == 'refs/heads/test/qa-memory2' || github.ref == 'refs/heads/test/qa-boundary-vocals'
         run: |
           set -euo pipefail
           QA_APK=$(ls app/build/outputs/apk/qa/release/*.apk | head -1)
@@ -752,7 +752,7 @@ jobs:
           QA_MAP=$(ls app/build/outputs/mapping/qaRelease/mapping.txt | head -1)
           python3 tools/qa/check_qa_capture_apk.py --apk "$QA_APK" --mapping "$QA_MAP"
           {
-            echo "### QA capture APK (test/qa-batch11-gates-vc170 only, never published)"
+            echo "### QA capture APK (test branch, never published)"
             echo ""
             echo "| field | value |"
             echo "|---|---|"
@@ -762,7 +762,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload QA capture APK
-        if: github.ref == 'refs/heads/test/qa-batch11-gates-vc170' || github.ref == 'refs/heads/test/qa-memory2'
+        if: github.ref == 'refs/heads/test/qa-batch11-gates-vc170' || github.ref == 'refs/heads/test/qa-memory2' || github.ref == 'refs/heads/test/qa-boundary-vocals'
         uses: actions/upload-artifact@v4
         with:
           name: bitchord-qa-capture-arm64
