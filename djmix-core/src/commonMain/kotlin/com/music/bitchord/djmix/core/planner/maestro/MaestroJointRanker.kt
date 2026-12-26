@@ -506,8 +506,14 @@ internal object MaestroJointRanker {
         // First hook rejection from the upgrades gate below, captured as that gate evaluates; used only if no hook is kept.
         var firstHookRejection: String? = null
         val result: List<Pair<TransitionPlanV1, CandidateScore>> = if (safe.isEmpty()) {
-            hookDropCode = "no-safe-floor"
-            ordinary + floors
+            // No clean long blend to fall back on (both songs sing through it, say). That says nothing about
+            // a hook, which is heard over A's loop: it stands on its own checks and must beat what would play.
+            val hooks = ranked.filter { entry ->
+                entry.first.choreography?.craft?.move == CraftMove.HOOK_BUILD_DROP &&
+                    standsAlone(request, entry, best, fadeStartMs)
+            }
+            if (hooks.isEmpty()) hookDropCode = "no-safe-floor"
+            hooks + ordinary + floors
         } else if (best != null && !outscoredShortSwap(best, safe.first()) &&
             !replaceable(best.first, best.second, safe.first().first)) {
             hookDropCode = "best-not-replaceable"
@@ -584,6 +590,16 @@ internal object MaestroJointRanker {
                 else "dropped:${hookDropCode ?: firstHookRejection ?: "filtered"}"
         }
         return result
+    }
+
+    /** Every check the craft upgrades above a married floor pass, and a better score than the best other move. */
+    private fun standsAlone(request: PlannerRequest, entry: Pair<TransitionPlanV1, CandidateScore>,
+        best: Pair<TransitionPlanV1, CandidateScore>?, fadeStartMs: Long?): Boolean {
+        val (plan, score) = entry
+        return CraftPlanner.spaced(request) && plan.requiredStems.isEmpty() &&
+            score.parts["simulatedEnergyCost"] == 0.0 && score.parts["dualVocalCost"] == 0.0 &&
+            score.parts["inLandsOnBar"] == 1.0 && (best == null || score.total > best.second.total) &&
+            (fadeStartMs == null || plan.outgoingRhythmAt(plan.overlapDurationMs.toDouble()) <= fadeStartMs)
     }
 
     /**

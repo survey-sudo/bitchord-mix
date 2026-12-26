@@ -797,6 +797,7 @@ object CraftFeatureExtractor {
         val brightDb = FloatArray(s.bars) { 10f * kotlin.math.log10(s.bright[it] + 1e-6f) }
         val liftedChorus = BooleanArray(s.bars)
         val breakDrop = BooleanArray(s.bars)
+        val bassDrop = BooleanArray(s.bars)
         for (b in 4..(s.bars - 4)) {
             val subRise = step(s.sub, b)
             val sub = subTerm(subRise)
@@ -830,6 +831,9 @@ object CraftFeatureExtractor {
                     s.payoff[b] = max(s.payoff[b], score)
                 }
             }
+            // The full bass return, sustained, with the level rising: that is the drop the section model heard, even
+            // where no build, hit or brightness adds to it. The score stays as measured.
+            bassDrop[b] = hinted[b] == Hint.DROP && sub >= 1f && loud > 0f
             s.subTerm[b] = sub; s.tension[b] = tension; s.subRise[b] = subRise
             liftedChorus[b] = hinted[b] == Hint.CHORUS && rise >= 1.5f
         }
@@ -849,7 +853,7 @@ object CraftFeatureExtractor {
                 // A drop that cuts in with no build before it: the section model hears one here and the bass proves it.
                 s.payoff[b] >= .45f && hinted[b] == Hint.DROP && s.subTerm[b] >= .45f &&
                     avg(s.cont, b, b + 4) >= .60f -> PayoffKind.DROP
-                breakDrop[b] && avg(s.cont, b, b + 4) >= .60f -> PayoffKind.DROP
+                (breakDrop[b] || bassDrop[b]) && avg(s.cont, b, b + 4) >= .60f -> PayoffKind.DROP
                 s.payoff[b] >= .55f || liftedChorus[b] -> PayoffKind.CHORUS_PAYOFF
                 else -> continue
             }

@@ -182,6 +182,29 @@ class CraftFeatureExtractorTest {
         assertEquals(36_000L, drop.timeMs)
     }
 
+    /** The bass comes back in full at the heard drop with no build before it (TIWYCF on the phone: +11.8 dB, score .43). */
+    @Test
+    fun theFullBassReturnAtAHeardDropIsADropWithoutABuild() {
+        val drop = 16
+        fun song(before: Double, after: Double, pad: Double = 1.0) = List(48) { bar ->
+            // Hits just as hard elsewhere in the song, so the landing's own hit does not stand out.
+            Bar(chord = bar / 4, kick = if (bar < drop) before else after, hats = if (bar < drop) .4 else .2,
+                pad = if (bar < drop) pad else 1.0)
+        }
+        fun landing(pcm: FloatArray, heard: Boolean = true) = assertNotNull(extract(pcm,
+            marks = if (heard) listOf(CraftFeatureExtractor.Mark(drop * 2_000L, CraftFeatureExtractor.Hint.DROP)) else emptyList()))
+        val found = landing(render(song(.12, .6)))
+        println("BASSDROP " + found.payoff[drop] + " " + found.payoffs + " rms " + found.rmsDb.subList(12, 20) + " sub " + found.subDb.subList(12, 20))
+        assertTrue(found.payoff[drop] < .45f, "the score alone refuses it: ${found.payoff[drop]}")
+        assertEquals(drop, found.payoffs.single { it.kind == PayoffKind.DROP }.bar)
+        fun refused(craft: com.music.bitchord.djmix.core.contracts.CraftFeaturesV1, why: String) =
+            assertTrue(craft.payoffs.none { it.kind == PayoffKind.DROP }, "$why: ${craft.payoffs}")
+        refused(landing(render(song(.12, .6)), heard = false), "nobody heard a drop there")
+        refused(landing(render(song(.3, .6))), "half the bass was already there")
+        refused(landing(render(song(.6, .6))), "the bass never left")
+        refused(landing(render(song(.12, .6, pad = 2.6))), "the song gets no louder")
+    }
+
     /** Bass out for one bar, then the slam: a landing for two songs together, never proof of a real build. */
     @Test
     fun aOneBarBassBreakBeforeTheHeardDropStaysADropWithoutARise() {
