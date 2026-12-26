@@ -27,7 +27,12 @@ class QaCapturePolicyTest {
         assertNull(tail(tap, receipt.copy(originFrame = 1L, handoverFrame = 11_999L)))
         assertNull(tail(tap, receipt.copy(outcome = "FALLBACK")))
         assertNull(tail(tap, receipt.copy(safetyNet = true)))
-        assertNull(tail(tap, written = 323_999L))
+        // A push racing STOP leaves the file a block short. Its own end decides, not the tap's.
+        assertEquals(95_520L, tail(tap, written = 323_520L))
+        assertEquals(0L, tail(tap, written = 228_000L))
+        assertNull(tail(tap, written = 227_999L))
+        assertNull(tail(tap, written = 0L))
+        assertNull(tail(tap, written = 324_001L))
         assertNull(tail(tap.copy(droppedFrames = 1L)))
         assertNull(tail(tap.copy(discontinuities = 1L)))
         assertNull(tail(tap.copy(failed = true)))

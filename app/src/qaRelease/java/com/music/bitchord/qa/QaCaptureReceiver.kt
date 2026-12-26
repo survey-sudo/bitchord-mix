@@ -165,7 +165,10 @@ class QaCaptureReceiver : BroadcastReceiver() {
         synchronized(stateLock) {
             check(!armed) { "already-armed: STOP_CAPTURE first (one-shot capture)" }
         }
-        val wav = File(qaDir(context), CAPTURE_FILE)
+        val dir = qaDir(context)
+        val wav = File(dir, CAPTURE_FILE)
+        // If the process dies before STOP, the last capture's plan must not sit beside this WAV.
+        File(dir, PLAN_FILE).writeText("null")
         withContext(Dispatchers.Main) { engine.startQaPreSinkCapture(wav) }
         val deadlineWallMs = System.currentTimeMillis() + durationSec * 1_000L
         synchronized(stateLock) {
