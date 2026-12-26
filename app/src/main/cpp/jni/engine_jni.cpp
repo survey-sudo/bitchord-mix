@@ -261,6 +261,12 @@ JNIEXPORT void JNICALL ENGINE(callbackStats)(JNIEnv* env, jobject, jlong h, jlon
   // Legacy callers passing len < 14 (including 11..13) receive the unchanged 10-value contract.
   env->SetLongArrayRegion(out, 0, len >= 14 ? 14 : 10, data);
 }
+// QA flavor only: the AudioTrack writer notes frames still in flight (written minus playback head)
+// for the render probe to sample at each block start. The probe side is an empty inline when the
+// probe is compiled out, so this is a no-op in prod builds.
+JNIEXPORT void JNICALL ENGINE(noteAudioTrackInflight)(JNIEnv*, jobject, jlong h, jlong frames) {
+  if (h != 0) stream(h).probe.noteAudioTrackInflight(frames);
+}
 // QA flavor only: the slowest render blocks with CPU time, faults, switches and granted priority (layout in
 // render_probe.h). Returns the number of values written; 0 when the probe is compiled out or [out] is short.
 JNIEXPORT jint JNICALL ENGINE(renderProbe)(JNIEnv* env, jobject, jlong h, jlongArray out) {

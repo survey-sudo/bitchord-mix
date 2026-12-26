@@ -224,6 +224,72 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(code, rr.EXIT_INVALID)  # holdout track smuggled into regression evidence
 
 
+class EmptyReasonCodeTests(unittest.TestCase):
+    """Typed E_* codes for non-planned rows (reporting only; gates read none of this)."""
+
+    def row(self, **fields):
+        base = {"out": "f1a", "in": "f1b", "refusal": None, "rows": []}
+        base.update(fields)
+        return base
+
+    def test_planned_row_has_no_code(self):
+        self.assertIsNone(rr.empty_reason_code(self.row(rows=[plan()])))
+
+    def test_missing_analysis_code(self):
+        # PlanSurveyCli writes this refusal (rows []) when an analysis file is absent.
+        row = self.row(refusal="WAITING_ON_ANALYSIS")
+        self.assertEqual(rr.plan_status(row)[0], "REFUSED")
+        self.assertEqual(rr.empty_reason_code(row), "E_MISSING_ANALYSIS")
+
+    def test_all_candidates_pruned_code(self):
+        row = self.row(refusal="CHOREOGRAPHY_UNAVAILABLE:all scored out", generated=7)
+        self.assertEqual(rr.empty_reason_code(row), "E_ALL_CANDIDATES_PRUNED")
+
+    def test_no_candidates_generated_code(self):
+        self.assertEqual(rr.empty_reason_code(self.row(generated=0)), "E_NO_CANDIDATES_GENERATED")
+
+    def test_survey_error_code(self):
+        row = self.row(error="java.lang.IllegalStateException: boom")
+        self.assertEqual(rr.plan_status(row)[0], "EMPTY")
+        self.assertEqual(rr.empty_reason_code(row), "E_SURVEY_ERROR")
+
+    def test_none_plan_and_refusal_head_codes(self):
+        self.assertEqual(rr.empty_reason_code(self.row(rows=[plan(technique="NONE")])), "E_NONE_PLAN")
+        self.assertEqual(rr.empty_reason_code(self.row(refusal="LOW_GRID_CONFIDENCE:0.31 < 0.50")),
+                         "E_REFUSED_LOW_GRID_CONFIDENCE")
+        self.assertEqual(rr.empty_reason_code(self.row()), "E_EMPTY_NO_DETAIL")
+
+    def test_summary_counts_codes(self):
+        rows = [self.row(rows=[plan()]),
+                {"out": "f1a", "in": "bloom", "refusal": "WAITING_ON_ANALYSIS", "rows": []},
+                {"out": "bloom", "in": "f1b", "refusal": None, "generated": 3, "rows": []},
+                {"out": "bloom", "in": "f1a", "error": "boom"}]
+        summary = rr.summarize_survey(rows)
+        self.assertEqual(summary["empty_reason_codes"],
+                         {"E_ALL_CANDIDATES_PRUNED": 1, "E_MISSING_ANALYSIS": 1, "E_SURVEY_ERROR": 1})
+
+    def test_new_refusal_flag_carries_code_without_gate_change(self):
+        base = survey()
+        candidate = copy.deepcopy(base)
+        target = next(r for r in candidate if (r["out"], r["in"]) == ("f1a", "f1b"))
+        target.update({"refusal": "WAITING_ON_ANALYSIS", "rows": []})
+        result = rr.compare_surveys(base, candidate)
+        flags = [f for f in result["flags"] if f["kind"] == "NEW_REFUSAL"]
+        self.assertEqual([(f["pair"], f["reason_code"]) for f in flags], [("f1a--f1b", "E_MISSING_ANALYSIS")])
+        self.assertIn("no_new_refusals", result["failed"])  # unchanged gate behaviour
+
+    def test_holdout_codes_and_untyped_gate_semantics_unchanged(self):
+        members = rr.split_members(json.loads(MANIFEST.read_text()))
+        rows = [{"out": "1124", "in": "1380", "refusal": "waiting_on_analysis", "rows": []},
+                {"out": "1380", "in": "1124", "refusal": "WAITING_ON_ANALYSIS", "rows": []}]
+        holdout = rr.evaluate_holdout(rows, members)
+        self.assertTrue(holdout["leakage_free"])
+        self.assertEqual(holdout["empty_reason_codes"], {"E_MISSING_ANALYSIS": 2})
+        # The lowercase refusal is still untyped for the (unchanged) holdout_verdicts gate.
+        self.assertEqual(holdout["untyped_empty"], 1)
+        self.assertEqual(holdout["abstain_reasons"], {"WAITING_ON_ANALYSIS": 1})
+
+
 class HoldoutTests(unittest.TestCase):
     def test_holdout_clean_survey_reported_separately(self):
         rows = survey(tracks=["1124", "1380", "1382"])

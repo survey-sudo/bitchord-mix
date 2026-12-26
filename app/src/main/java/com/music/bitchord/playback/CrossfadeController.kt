@@ -34,7 +34,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.settings.AppSettings
-import com.music.bitchord.data.settings.MixVisualState
 import com.music.bitchord.playback.djmix.mixingHeld
 import com.music.bitchord.data.settings.MixBlend
 import com.music.bitchord.djmix.core.contracts.DjLevel as CoreDjLevel
@@ -1610,8 +1609,9 @@ class CrossfadeController(
         listeningTo?.removeListener(listener)
         listeningTo = null
         active().volume = 1f
-        // Playback is going away: no mixer is left to switch these off.
-        AppSettings.mixVisual.value = MixVisualState()
+        // Playback is going away: no mixer is left to switch these off. Through the single
+        // mix-visual owner (EngineMixVisuals via TickEngine), not a direct write here.
+        tickEngine.releaseMixVisuals()
         clearMixView()
         AppSettings.smartMixPreview.value = null
         openFiltersWhenSilent()

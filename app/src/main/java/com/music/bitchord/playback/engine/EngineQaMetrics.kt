@@ -137,20 +137,27 @@ internal object EngineQaMetrics {
         return GAP_PROBE_NAMES.withIndex().associate { (i, name) -> "gapProbe${name}" to values[i] }
     }
 
-    /** Native RenderProbe::kExport: a 6-value header, then up to 16 slow blocks of 15 values. */
-    private const val RENDER_PROBE_VALUES = 6 + 16 * 15
+    /** Native RenderProbe::kExport: an 8-value header, then up to 16 slow blocks of 17 values. */
+    private const val RENDER_PROBE_HEADER = 8
+    private const val RENDER_PROBE_VALUES = RENDER_PROBE_HEADER + 16 * 17
     private val RENDER_PROBE_COLUMNS = listOf(
         "wallNs", "cpuNs", "engineFrame", "block", "bootNs", "minorFaults", "majorFaults", "voluntary",
         "involuntary", "cpuBefore", "cpuAfter", "nice", "mixState", "directFrames", "preRenderWaits",
+        "ringQueuedFrames", "audioTrackInflightFrames",
     )
 
-    /** [renderSlowest] lists the slowest blocks first, `name=value` pairs joined by commas, blocks by `;`. */
+    /** [renderSlowest] lists the slowest blocks first, `name=value` pairs joined by commas, blocks by `;`.
+     * The window minima (header values 6 and 7) cover the blocks since the previous snapshot:
+     * queued frames still in the output ring (ready-played) and frames still in flight in the
+     * AudioTrack (written minus playback head), each sampled at block starts, -1 when none was
+     * sampled in the window (reported null). They say how much runway a slow block had; they do
+     * not reinterpret the 3 ms slowest-block rule. */
     internal fun renderProbeFields(values: LongArray, count: Int): Map<String, Any?> {
-        if (count < 6) return emptyMap()
+        if (count < RENDER_PROBE_HEADER) return emptyMap()
         fun known(value: Long): Long? = value.takeIf { it != Long.MIN_VALUE }
         val width = RENDER_PROBE_COLUMNS.size
         val slowest = (0 until values[5].toInt())
-            .map { entry -> values.copyOfRange(6 + entry * width, 6 + (entry + 1) * width) }
+            .map { entry -> values.copyOfRange(RENDER_PROBE_HEADER + entry * width, RENDER_PROBE_HEADER + (entry + 1) * width) }
             .sortedByDescending { it[0] }
         return mapOf(
             "renderProbeBlocks" to values[0],
@@ -158,6 +165,8 @@ internal object EngineQaMetrics {
             "renderBlocksOver3000us" to values[2],
             "renderNiceGranted" to known(values[3]),
             "renderSchedPolicy" to known(values[4]),
+            "renderWindowMinQueuedFrames" to values[6].takeIf { it >= 0 },
+            "renderWindowMinInflightFrames" to values[7].takeIf { it >= 0 },
             "renderSlowest" to slowest.joinToString(";") { row ->
                 RENDER_PROBE_COLUMNS.indices.joinToString(",") { "${RENDER_PROBE_COLUMNS[it]}=${row[it]}" }
             },
