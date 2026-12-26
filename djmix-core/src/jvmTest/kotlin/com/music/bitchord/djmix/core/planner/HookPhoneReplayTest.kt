@@ -161,4 +161,21 @@ class HookPhoneReplayTest {
         assertNotEquals(CraftMove.HOOK_BUILD_DROP, first(request.copy(
             inTrack = request.inTrack.copy(lyricSpans = sung + rest))))
     }
+
+    /** The app also passes the lyrics by the line; the rests between timed words are not a second voice. */
+    @Test fun theSameLyricsByTheLineDoNotMakeAClash() {
+        fun lines(track: TrackAnalysisV3): List<LyricSpanMs> = track.lyricSpans.sortedBy { it.startMs }
+            .fold(mutableListOf()) { found, word ->
+                val open = found.lastOrNull()
+                if (open != null && word.startMs - open.endMs <= 1_500) {
+                    found[found.lastIndex] = open.copy(endMs = maxOf(open.endMs, word.endMs))
+                } else found += LyricSpanMs(word.startMs, word.endMs)
+                found
+            }
+        val request = request()
+        val both = request.copy(lyricsOut = lines(request.outTrack), lyricsIn = lines(request.inTrack))
+        assertEquals(CraftMove.HOOK_BUILD_DROP, first(both))
+        // Lines without timed words are all there is to go by, and still count from end to end.
+        assertNotEquals(CraftMove.HOOK_BUILD_DROP, first(both.copy(inTrack = both.inTrack.copy(lyricSpans = emptyList()))))
+    }
 }

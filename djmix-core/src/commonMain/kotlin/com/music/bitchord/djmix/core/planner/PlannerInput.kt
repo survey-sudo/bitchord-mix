@@ -7,6 +7,7 @@ import com.music.bitchord.djmix.core.contracts.AbruptnessClass
 import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DropEventV3
+import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.RecipeFamily
 import com.music.bitchord.djmix.core.contracts.RecipeFxType
 import com.music.bitchord.djmix.core.contracts.RecipeStepV2
@@ -38,6 +39,15 @@ data class LyricSpanMs(
         require(endMs >= startMs) { "LyricSpanMs endMs ($endMs) must be >= startMs ($startMs)" }
     }
 }
+
+/**
+ * When this song is sung: its own timed lyrics plus those of [lines] whose words are not timed in it. The app hands
+ * over the same lyrics twice, by the word and by the line; a line runs through the rests between its words, so
+ * adding it back would hear two voices where one of them is silent.
+ */
+internal fun TrackAnalysisV3.sungSpans(lines: List<LyricSpanMs>): List<LyricPhraseSpan> =
+    lyricSpans + lines.filter { line -> lyricSpans.none { it.startMs >= line.startMs && it.startMs < line.endMs } }
+        .map { LyricPhraseSpan(it.startMs, it.endMs) }
 
 /**
  * Pure input request for [PairPlanner.plan] and [PairPlanner.planLastResortMusicalExit].
