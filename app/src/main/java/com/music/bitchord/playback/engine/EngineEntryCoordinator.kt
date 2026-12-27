@@ -177,7 +177,7 @@ internal class EngineMidSongSwitch(
             // output latency. Measured on raw-vs-heard offset below: heard offset = raw - estimate.
             val latencyEstimateMs = next.outputLatencyMs.coerceIn(0L, 400L)
 
-            // Compare what both players sound, never the playback head: see [EnginePlayer.heardPositionMs].
+            // Compare what both players sound, never the playback head: see [EnginePlayer.heardReading].
             // Every seek aims ahead of ExoPlayer by the time the engine needs to sound again. The first aim is
             // a guess; each landing shows how far off it was, and the next aim takes that out.
             // A landed seek is not yet a sounding engine: the writer must still prime the device buffer
@@ -306,24 +306,38 @@ internal class EngineMidSongSwitch(
     }
 
     /**
-     * How far the engine sounds ahead of ExoPlayer, in ms: the median of a few readings, taken once the engine has
-     * played on long enough for its output timestamps to be fresh. Null when it never gets that far.
+     * How far the engine sounds ahead of ExoPlayer, in ms. Measured on audio that has really sounded since the last
+     * seek, so it waits out the output latency first. Null when it never gets that far.
      */
     private suspend fun heardOffsetMs(next: EnginePlayer, exo: ExoPlayer, stopped: () -> Boolean): Long? {
-        waitForSignal(primeTimeoutMs, next, exo) {
-            next.outputStretchFrames >= OutputBuffering.LATENCY_SAMPLE_FRAMES || stopped()
+        // An output that gave timestamps before gives them again after a flush, only a little later.
+        val awaitTimestamp = next.outputLatencyFromTimestamp
+        fun usable(): EnginePlayer.HeardReading? = next.heardReading()?.takeIf {
+            it.soundedFrames >= HEARD_SETTLE_FRAMES &&
+                (it.fromTimestamp || !awaitTimestamp || it.soundedFrames >= OutputBuffering.LATENCY_STRETCH_FRAMES)
         }
-        if (stopped() || next.outputStretchFrames < OutputBuffering.LATENCY_SAMPLE_FRAMES) return null
-        // Without timestamps the heard position still moves in head steps, so look over two of them.
-        val readings = if (next.outputLatencyFromTimestamp) 5 else 13
-        val seen = DoubleArray(readings)
-        for (i in 0 until readings) {
+        waitForSignal(primeTimeoutMs, next, exo) { usable() != null || stopped() }
+        val seen = ArrayList<Double>()
+        var fromTimestamp = false
+        for (poll in 0 until MAX_HEARD_POLLS) {
             if (stopped()) return null
-            seen[i] = next.heardPositionMs - exo.currentPosition
-            if (i < readings - 1) waitForSignal(8L, next, exo) { false }
+            val reading = usable()
+            if (reading != null) {
+                val offset = reading.positionMs - exo.currentPosition
+                if (reading.fromTimestamp != fromTimestamp) seen.clear()
+                fromTimestamp = reading.fromTimestamp
+                seen += offset
+                if (fromTimestamp && seen.size >= TIMESTAMP_READINGS) {
+                    seen.sort()
+                    return seen[seen.size / 2].roundToLong()
+                }
+                // A stepped head is right just after each step and falls behind until the next: over a
+                // few steps, the furthest-ahead reading is the true one.
+                if (!fromTimestamp && seen.size >= HEAD_READINGS) return seen.max().roundToLong()
+            }
+            waitForSignal(8L, next, exo) { false }
         }
-        seen.sort()
-        return seen[readings / 2].roundToLong()
+        return null
     }
 
     private companion object {
@@ -332,6 +346,12 @@ internal class EngineMidSongSwitch(
         const val MAX_SEEK_AHEAD_MS = 1_500L
         /** Attempts that ask for [alignTightToleranceMs] before [positionToleranceMs] will do. */
         const val TIGHT_ALIGN_ATTEMPTS = 5
+        /** The first frames after a flush carry unsettled timestamps. */
+        const val HEARD_SETTLE_FRAMES = 2_400L
+        const val TIMESTAMP_READINGS = 5
+        /** 8 ms apart: over two 43 ms head steps. */
+        const val HEAD_READINGS = 13
+        const val MAX_HEARD_POLLS = 100
     }
 
     private fun valid(exo: ExoPlayer, item: MediaItem, startSeekEpoch: Long): Boolean =

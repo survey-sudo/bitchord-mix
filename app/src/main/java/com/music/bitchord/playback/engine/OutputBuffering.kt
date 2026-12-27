@@ -67,6 +67,9 @@ internal object OutputBuffering {
     /** Stretch from which the head-minus-heard delta is sampled as the latency estimate (it then follows the delta up to convergence). */
     const val LATENCY_SAMPLE_FRAMES = 4_800L // 100 ms @ 48 kHz
 
+    /** Some phones move the playback head 2,048 frames at a time; heard audio may be this far past a reading of it. */
+    const val MAX_HEAD_STEP_FRAMES = 4_096L
+
     data class TrackProfile(val performanceMode: Int, val targetFrames: Int, val bufferBytes: Int)
 
     /**
