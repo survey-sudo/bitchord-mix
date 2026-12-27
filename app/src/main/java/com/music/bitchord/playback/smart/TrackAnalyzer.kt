@@ -2276,9 +2276,17 @@ class TrackAnalyzer(
     )? = null
 
     init {
+        // In the cache folder: Android may clear it, and the next song rebuilds it. Lazy, because the
+        // context has no cache folder yet while this class is being constructed.
+        val splitBeatModel by lazy {
+            BeatModelSplit(File(requireNotNull(context.cacheDir), BeatModelSplit.FILE)) {
+                context.assets.open(BeatModelSplit.PATCH_ASSET)
+            }
+        }
         beatGridVerifier = BeatThisGridVerifier(
             modelPath = {
-                AutomixModels.verifiedPathOrNull(AutomixModels.BEAT) ?: beatVerifierModelPath()
+                val original = AutomixModels.verifiedPathOrNull(AutomixModels.BEAT) ?: beatVerifierModelPath()
+                runCatching { splitBeatModel.pathFor(original) }.getOrDefault(original)
             },
             inferenceThreads = { NpuSession.analysisIntraOpThreads(concurrentSibling = false) },
         )
