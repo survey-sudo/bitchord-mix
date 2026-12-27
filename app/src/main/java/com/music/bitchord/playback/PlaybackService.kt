@@ -1364,7 +1364,7 @@ class PlaybackService : MediaLibraryService() {
             // Taken before the engine is released, so foreground focus is held throughout, as in [handBackToExo].
             exo.setAudioAttributes(AUDIO_ATTRIBUTES, true)
             AutomixTelemetry.event("engine.hand_back", mapOf("outcome" to (failure ?: "aligned"),
-                "offsets" to handBack.offsets.toString(), "tookMs" to SystemClock.uptimeMillis() - started))
+                "offsets" to handBack.offsets.toString(), "trace" to handBack.trace.toString(), "tookMs" to SystemClock.uptimeMillis() - started))
         }
         return failure == null
     }

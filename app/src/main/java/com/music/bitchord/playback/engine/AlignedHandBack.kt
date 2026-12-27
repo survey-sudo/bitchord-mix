@@ -30,6 +30,9 @@ internal class AlignedHandBack(
     /** ExoPlayer minus engine in ms, one per attempt. For telemetry. */
     val offsets = ArrayList<Long>()
 
+    /** The same difference every 100 ms, with -9999 where an attempt starts: how a phone's clocks really behave. */
+    val trace = ArrayList<Long>()
+
     suspend fun run(): String? {
         val deadline = nowMs() + BUDGET_MS
         // ExoPlayer needs time to sound after a seek. The first aim is a guess. A landing falls on a codec frame,
@@ -53,15 +56,19 @@ internal class AlignedHandBack(
     /**
      * ExoPlayer minus engine once ExoPlayer's clock can be trusted. After a seek it first counts written frames,
      * then moves to the device's timestamps and spreads the correction over about a second, so an early reading can
-     * be tens of ms wrong while looking calm. Only two neighbouring windows that agree count.
+     * be tens of ms wrong while looking calm. On the M6 it also wanders by 10 to 20 ms for seconds. So: wait, take
+     * long windows, and believe two neighbours that agree. The listener hears the engine all along.
      */
     private suspend fun settledOffsetMs(target: Long, deadline: Long): Double? {
         var previous: Double? = null
         val window = ArrayList<Double>(WINDOW)
+        var samples = 0
+        trace += -9_999L
         while (nowMs() < deadline) {
             if (stopReason() != null) return null
             val exo = exoHeardMs()
             val engine = engineHeardMs()
+            if (exo != null && engine != null && samples++ % TRACE_EVERY == 0) trace += (exo - engine).roundToLong()
             if (exo != null && engine != null && exo - target >= SETTLE_MS) {
                 window += exo - engine
                 if (window.size == WINDOW) {
@@ -91,17 +98,18 @@ internal class AlignedHandBack(
 
     companion object {
         /** Longest the listener waits for the change. The song goes on untouched meanwhile. */
-        const val BUDGET_MS = 10_000L
+        const val BUDGET_MS = 25_000L
         const val ATTEMPTS = 5
-        const val TIGHT_ATTEMPTS = 2
+        const val TIGHT_ATTEMPTS = 3
         const val TIGHT_MS = 8.0
         const val LOOSE_MS = 20.0
         const val FIRST_AHEAD_MS = 120.0
         const val MAX_AHEAD_MS = 1_500.0
-        const val SETTLE_MS = 600.0
-        const val WINDOW = 21
+        const val SETTLE_MS = 1_500.0
+        const val WINDOW = 81
         const val SAMPLE_MS = 10L
-        const val STEADY_MS = 1.5
+        const val STEADY_MS = 4.0
+        const val TRACE_EVERY = 10
         const val FADE_STEPS = 5
         const val FADE_STEP_MS = 5L
     }

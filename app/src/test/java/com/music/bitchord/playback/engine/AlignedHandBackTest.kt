@@ -2,7 +2,9 @@ package com.music.bitchord.playback.engine
 
 import java.util.Random
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.floor
+import kotlin.math.sin
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -17,9 +19,12 @@ class AlignedHandBackTest {
         val clockErrorMs: Double = 40.0,
         val frameMs: Double = 26.12,
         val delayJitterMs: Int = 0,
+        /** The M6 (28 Dec): ExoPlayer's position wanders by 10 to 20 ms for seconds after a seek. */
+        val wanderMs: Double = 18.0,
         seed: Long = 1,
     ) {
         val random = Random(seed)
+        val phase = random.nextDouble() * 6.28
         var now = 0L
         var stop: String? = null
         var engineStart = 60_000.0
@@ -44,7 +49,8 @@ class AlignedHandBackTest {
                     val age = now - exoStarts
                     // The device's timestamps arrive after 200 ms; the error then fades over a second.
                     val wrong = clockErrorMs * (1.0 - ((age - 200) / 1_000.0).coerceIn(0.0, 1.0))
-                    floor(real + wrong + jitter())
+                    val wander = wanderMs * sin(phase + age / 140.0) * exp(-age / 2_500.0)
+                    floor(real + wrong + wander + jitter())
                 }
             },
             startExoAt = { target ->
