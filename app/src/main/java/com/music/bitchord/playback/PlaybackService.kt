@@ -83,6 +83,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.guava.future
 import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.engine.AlignedHandBack
 import com.music.bitchord.playback.engine.EnginePlayer
 import com.music.bitchord.playback.engine.EngineEntryCoordinator
 import com.music.bitchord.playback.engine.EngineFocus
@@ -1222,7 +1223,7 @@ class PlaybackService : MediaLibraryService() {
      * its generation and closes the native engine, so no prepared script can run against whatever
      * source ExoPlayer plays next. [then] runs once ExoPlayer owns playback, immediately if it already does.
      */
-    private fun yieldEngineToExo(reason: String, then: (() -> Unit)? = null, sounding: Boolean = false) {
+    private fun yieldEngineToExo(reason: String, sounding: Boolean = false, then: (() -> Unit)? = null) {
         val live = engine
         if (live == null) { then?.invoke(); return }
         val index = live.currentMediaItemIndex
@@ -1264,7 +1265,7 @@ class PlaybackService : MediaLibraryService() {
                     // The setting may have been put back, or a mix may have started, while it loaded.
                     val now = settingsRefusal()
                     if (sounding || engineSettingsYield(now, live.transitionCommitted()) == SettingsYield.NOW) {
-                        yieldEngineToExo("setting_changed($now)", after, sounding)
+                        yieldEngineToExo("setting_changed($now)", sounding, after)
                     } else if (loaded != null && player === loaded) {
                         loaded.stop()
                         loaded.clearMediaItems()
