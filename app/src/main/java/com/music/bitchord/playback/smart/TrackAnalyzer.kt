@@ -393,7 +393,16 @@ class TrackAnalyzer(
             npuVendor = { npuStemBridge.npuVendor },
             npuBackendPath = { npuStemBridge.npuBackendPath },
             npuCacheDir = { npuStemBridge.npuCacheDir },
+            openPath = { file ->
+                val scnet = file.name == StemModels.SCNET_INT8.files.single().fileName
+                (if (scnet) runCatching { lowMemoryStemModel.pathFor(file.absolutePath) }.getOrNull() else null)
+                    ?: file.absolutePath
+            },
         )
+    }
+    // In the cache folder, like the beat model: Android may clear it, and the next separation rebuilds it.
+    private val lowMemoryStemModel by lazy {
+        ModelPatch(requireNotNull(context.cacheDir), ModelPatch.Kind.SCNET, context.assets::open)
     }
     // Held as an explicit delegate so the idle reap can trim the separator
     // only when stems were actually used this process — touching the lazy
@@ -2279,9 +2288,7 @@ class TrackAnalyzer(
         // In the cache folder: Android may clear it, and the next song rebuilds it. Lazy, because the
         // context has no cache folder yet while this class is being constructed.
         val splitBeatModel by lazy {
-            BeatModelSplit(File(requireNotNull(context.cacheDir), BeatModelSplit.FILE)) {
-                context.assets.open(BeatModelSplit.PATCH_ASSET)
-            }
+            ModelPatch(requireNotNull(context.cacheDir), ModelPatch.Kind.BEAT_THIS, context.assets::open)
         }
         beatGridVerifier = BeatThisGridVerifier(
             modelPath = {

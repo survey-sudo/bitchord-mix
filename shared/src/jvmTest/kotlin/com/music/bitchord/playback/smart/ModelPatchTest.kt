@@ -15,11 +15,11 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 
-class BeatModelSplitTest {
-    private val dir = Files.createTempDirectory("beat-split").toFile()
+class ModelPatchTest {
+    private val dir = Files.createTempDirectory("model-patch").toFile()
     private val source = ByteArray(200_000) { (it * 31 % 251).toByte() }
     private val original = File(dir, "beat_this_final0_q8.onnx").apply { writeBytes(source) }
-    private val target = File(dir, "cache/${BeatModelSplit.FILE}")
+    private val target = File(dir, "cache/${ModelPatch.Kind.BEAT_THIS.fileName}")
     private val inserted = "new nodes".toByteArray()
     private val wanted = source.copyOfRange(150_000, 190_000) + inserted + source.copyOfRange(0, 100_000)
     private var patchReads = 0
@@ -37,7 +37,7 @@ class BeatModelSplitTest {
 
     private fun split(sha: String = sha(wanted), bytes: ByteArray = patch(), open: () -> InputStream = {
         patchReads++; ByteArrayInputStream(bytes)
-    }) = BeatModelSplit(target, sha, open)
+    }) = ModelPatch(target, sha, open)
 
     private fun sha(bytes: ByteArray) =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
@@ -64,7 +64,7 @@ class BeatModelSplitTest {
     }
 
     @Test fun anythingUnexpectedKeepsTheOriginalModel() {
-        fun refused(split: BeatModelSplit) {
+        fun refused(split: ModelPatch) {
             assertEquals(original.path, split.pathFor(original.path))
             assertFalse(target.exists())
             assertFalse(File(target.path + ".tmp").exists())
@@ -76,5 +76,16 @@ class BeatModelSplitTest {
         original.writeBytes(source.copyOf(120_000))            // A copy range past the end.
         refused(split())
         assertEquals(null, split().pathFor(null))
+    }
+
+    /** The app picks session settings, and recognises the models, by file name. */
+    @Test fun patchedNamesKeepTheirModelsSettings() {
+        val beat = ModelPatch.Kind.BEAT_THIS.fileName
+        val stems = ModelPatch.Kind.SCNET.fileName
+        assertEquals(NpuSession.isXnnpackModel("beat_this_final0_q8.onnx"), NpuSession.isXnnpackModel(beat))
+        assertEquals(NpuRuntime.isCpuOnlyModel("scnet.int8.onnx"), NpuRuntime.isCpuOnlyModel(stems))
+        assertEquals(NpuSession.isXnnpackModel("scnet.int8.onnx"), NpuSession.isXnnpackModel(stems))
+        assertFalse(NpuSession.useCpuArenaAllocator(beat))
+        assertFalse(NpuSession.useCpuArenaAllocator(stems))
     }
 }
