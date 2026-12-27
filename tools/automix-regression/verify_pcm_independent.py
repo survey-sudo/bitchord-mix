@@ -95,7 +95,7 @@ def _rms(samples: Sequence[float]) -> float:
     return math.sqrt(acc / len(samples))
 
 
-def _read_wav_stdlib(path: str | Path) -> Tuple[int, int, List[List[float]]]:
+def _read_wav_stdlib(path: str | Path) -> Tuple[int, int, List[Sequence[float]]]:
     """Read RIFF/WAVE into (sample_rate, num_channels, channels[ch][frame]) float in [-1, 1]+."""
     raw = Path(path).read_bytes()
     if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
@@ -139,7 +139,8 @@ def _read_wav_stdlib(path: str | Path) -> Tuple[int, int, List[List[float]]]:
     if block_align < channels * bytes_per_sample:
         raise ValueError(f"Invalid block_align={block_align} in {path}")
 
-    ch_data: List[List[float]] = [[0.0] * num_frames for _ in range(channels)]
+    # Packed doubles: the same values in a quarter of a list's memory. A pair of songs took over 3 GB.
+    ch_data = [array.array("d", bytes(8 * num_frames)) for _ in range(channels)]
 
     if fmt_tag == 1:  # Integer PCM
         if bits_per_sample == 8:
@@ -190,14 +191,14 @@ def _read_wav_stdlib(path: str | Path) -> Tuple[int, int, List[List[float]]]:
     return sample_rate, channels, ch_data
 
 
-def _to_mono(channels: List[List[float]]) -> List[float]:
+def _to_mono(channels: Sequence[Sequence[float]]) -> Sequence[float]:
     if not channels:
         return []
     n = len(channels[0])
     if len(channels) == 1:
-        return list(channels[0])
+        return channels[0]
     inv = 1.0 / len(channels)
-    return [sum(ch[i] for ch in channels) * inv for i in range(n)]
+    return array.array("d", (sum(ch[i] for ch in channels) * inv for i in range(n)))
 
 
 # What the app always does to the phone speaker (AudioOutputStatus.PHONE_*, club_dsp_rack.h).
@@ -879,6 +880,7 @@ def verify_transition(
     sr = tr_sr
     out_mono = _to_mono(out_ch)
     in_mono = _to_mono(in_ch)
+    del out_ch, in_ch
     if route == "speaker":
         out_mono, in_mono = _speaker_path(out_mono, sr), _speaker_path(in_mono, sr)
     tr_mono = _to_mono(tr_ch)
