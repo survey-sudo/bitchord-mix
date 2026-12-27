@@ -220,7 +220,7 @@ class StemResidualContractTest {
         // Memory holds exactly 3 int16 stems (V/D/B) + scales + probes; OTHER is never stored.
         val stride = maxOf(1, frames / 256)
         val probeCount = (frames - 1) / stride + 1
-        val expectedInt16Bytes = 3 * 2 * frames * 2L + 3 * 2 * 4L + probeCount * 4L
+        val expectedInt16Bytes = 3 * 2 * frames * 2L + 3 * 2 * 4L + 2 * probeCount * 4L
         assertEquals(expectedInt16Bytes, cache.memoryBytesHeld)
 
         val memoryHit = assertNotNull(cache.lookup("track-four", "scnet", dryL, dryR, rate, 0.0))
@@ -277,7 +277,7 @@ class StemResidualContractTest {
 
         val stride = maxOf(1, frames / 256)
         val probeCount = (frames - 1) / stride + 1
-        assertEquals(1 * 2 * frames * 2L + 1 * 2 * 4L + probeCount * 4L, cache.memoryBytesHeld)
+        assertEquals(1 * 2 * frames * 2L + 1 * 2 * 4L + 2 * probeCount * 4L, cache.memoryBytesHeld)
 
         for (hit in listOf(
             assertNotNull(cache.lookup("track-two", StemSeparator.LEGACY_TAG, dryL, dryR, rate, 0.0)),

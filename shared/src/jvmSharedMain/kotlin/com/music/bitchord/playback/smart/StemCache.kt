@@ -81,7 +81,7 @@ class StemCache(
     ) {
         val bytes: Long
             get() = (left.sumOf { it.size.toLong() } + right.sumOf { it.size.toLong() }) * 2L +
-                (scaleLeft.size + scaleRight.size) * 4L + probe.size * 4L
+                (scaleLeft.size + scaleRight.size + probe.size + rightProbe.size) * 4L
     }
 
     private class Quantized(val samples: ShortArray, val scale: Float)
@@ -93,7 +93,7 @@ class StemCache(
     /** Memory entries currently held (tests / telemetry). */
     val memoryEntries: Int get() = synchronized(memory) { memory.size }
 
-    /** Exact bytes the in-RAM entries occupy (tests / telemetry). */
+    /** Bytes of sample, scale and stereo probe arrays held in RAM (tests / telemetry). */
     val memoryBytesHeld: Long get() = synchronized(memory) { memoryBytes }
 
     fun clearMemory() {

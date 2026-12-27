@@ -101,9 +101,9 @@ class StemCacheInt16Test {
         val stride = maxOf(1, frames / 256)
         val probeCount = (frames - 1) / stride + 1
         val scaleBytes = storedChannels * 4L
-        val expected = int16Payload + scaleBytes + probeCount * 4L
-        assertEquals("entryBytes must report the exact int16 + scale + probe footprint", expected, cache.memoryBytesHeld)
-        // Even with probe + scales the entry stays below float32 payload + 4 kB of metadata.
+        val expected = int16Payload + scaleBytes + 2 * probeCount * 4L
+        assertEquals("entryBytes must report the exact int16 + scale + stereo probe footprint", expected, cache.memoryBytesHeld)
+        // Both probes and the scales add less than 4 KiB to the int16 payload.
         assertTrue(cache.memoryBytesHeld < float32Payload / 2L + 4096L)
     }
 
