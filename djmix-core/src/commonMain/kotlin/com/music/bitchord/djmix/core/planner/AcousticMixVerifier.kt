@@ -124,6 +124,9 @@ internal fun TrackAnalysisV3.bassAt(ms: Long): Double? {
 
 /** Top of the telephone voice band: below it a low-passed voice is muffled. */
 private const val VOICE_BAND_TOP_HZ = 3_400f
+
+/** A high-pass from here up leaves no body of a voice: the clash double drop starts A at 1.7 kHz. */
+private const val TOP_ONLY_HZ = 1_650f
 private const val BASS_TAIL_ABOVE_LUFS_DB = 6.0
 
 internal fun TrackAnalysisV3.shortTermLufsAt(ms: Long): Double? {
@@ -454,6 +457,12 @@ object AcousticMixVerifier {
             val hz = ChoreoGuard.evaluateLaneAt(lane, tMs / 1000)
             return if (lane.kind == EnvelopeKind.LOW_PASS_HZ) hz < VOICE_BAND_TOP_HZ else hz > VOICE_BAND_TOP_HZ
         }
+        // After a clashing-keys drop A keeps only its top end: consonants and air, not a second singer. The owner
+        // heard 17 s of both songs singing in this shape (27 Dec) and liked it.
+        val topOnlyFilter = curves?.takeIf { plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM] == 1.0 }
+            ?.filterLane(DeckTarget.OUT)
+        fun topOnly(tMs: Double): Boolean = topOnlyFilter != null &&
+            ChoreoGuard.evaluateLaneAt(topOnlyFilter, tMs / 1000) >= TOP_ONLY_HZ
         fun alignedBaseline(window: AcousticProbeWindow): Double? {
             val t = (window.startFrame + window.frameCount / 2.0) * scale
             val progress = ((t - plan.approachMs) / (duration - plan.approachMs).coerceAtLeast(1.0)).coerceIn(0.0, 1.0)
@@ -505,7 +514,8 @@ object AcousticMixVerifier {
             if (span <= 0) continue
             val t = (start + end) / 2
             val outVocalActive = if (outVocalStemmed) window.outgoingVocalRms > amp(-22.0)
-                else outgoingLyrics.any { it.contains(plan.outgoingRhythmAt(t)) } && window.outgoingDryRms > amp(-30.0)
+                else outgoingLyrics.any { it.contains(plan.outgoingRhythmAt(t)) } && window.outgoingDryRms > amp(-30.0) &&
+                    !topOnly(t)
             val inVocalActive = if (inVocalStemmed) window.incomingVocalRms > amp(-22.0)
                 else incomingLyrics.any { it.contains(plan.incomingAt(t)) } && window.incomingDryRms > amp(-30.0) &&
                     !voiceFiltered(t)

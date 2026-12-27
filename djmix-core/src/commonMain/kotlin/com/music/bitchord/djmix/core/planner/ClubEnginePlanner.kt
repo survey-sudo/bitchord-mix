@@ -2451,7 +2451,20 @@ internal object ClubEnginePlanner {
             // Freeze source/event identity as well as a wall-clock timestamp.
             // Final render geometry can then prove that it plays the chosen
             // musical event, including native-rate/open-format arrivals.
-            val eventPlan = MusicalEventAlignment.freeze(plan, out, incoming)
+            var eventPlan = MusicalEventAlignment.freeze(plan, out, incoming)
+            if (clashDD) {
+                // The gradual opening lets B's voice through in the last two bars. If both songs sing there,
+                // B stays in the tunnel until the drop instead.
+                val from = (beforeStrike - 2 * bar).toDouble() + planApproach
+                val to = swap.toDouble()
+                val aFrom = eventPlan.outgoingRhythmAt(from); val aTo = eventPlan.outgoingRhythmAt(to)
+                val bFrom = eventPlan.incomingAt(from); val bTo = eventPlan.incomingAt(to)
+                if (out.lyricSpans.any { it.startMs < aTo && it.endMs > aFrom } &&
+                    incoming.lyricSpans.any { it.startMs < bTo && it.endMs > bFrom }) {
+                    eventPlan = eventPlan.copy(recipeParams = eventPlan.recipeParams +
+                        (ForbiddenFxGuard.DOUBLE_DROP_TUNNEL_PARAM to 1.0))
+                }
+            }
             var closeIncoming = false
             val safePlan = if (roll || move.technique == DjTechnique.HARMONIC_RISER) {
                 val curves = ClubEngineCurves(eventPlan, localMove)

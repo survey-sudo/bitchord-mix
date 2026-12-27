@@ -9,7 +9,7 @@ import kotlin.test.assertTrue
 
 class TrueDoubleDropCurvesTest {
 
-    private fun plan(stamped: Boolean, energy: Int = 85, clash: Boolean = false) = TransitionPlanV1(
+    private fun plan(stamped: Boolean, energy: Int = 85, clash: Boolean = false, tunnel: Boolean = false) = TransitionPlanV1(
         planId = "true-dd-test", generation = 1, outTrackId = "a", inTrackId = "b",
         djLevel = DjLevel.FESTIVAL, mixEnergy = energy, geometry = TransitionGeometry.STRAIGHT,
         frozenExitMs = 144_000, frozenEntryMs = 23_000, swapDownbeatMs = 160_000,
@@ -19,15 +19,16 @@ class TrueDoubleDropCurvesTest {
             "incomingBeatSec" to .47619) + if (stamped) mapOf(
             ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM to 1.0,
             ForbiddenFxGuard.DROP_PAYOFF_VERIFIED_PARAM to 1.0) +
-            (if (clash) mapOf(ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM to 1.0) else emptyMap())
+            (if (clash) mapOf(ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM to 1.0) else emptyMap()) +
+            (if (tunnel) mapOf(ForbiddenFxGuard.DOUBLE_DROP_TUNNEL_PARAM to 1.0) else emptyMap())
             else emptyMap(),
         choreography = Vc108Choreography(DjTechnique.DOUBLE_DROP, outgoingRate = 1.0,
             incomingRate = 120.0 / 126.0, approachSeconds = 0.0, beatMatched = true,
             tempoGlide = SharedTempoGlide(120.0, 1.0, 120.0 / 126.0, 0.0, 24.0)),
     )
 
-    private fun curves(stamped: Boolean, energy: Int = 85, clash: Boolean = false): ClubEngineCurves {
-        val plan = plan(stamped, energy, clash)
+    private fun curves(stamped: Boolean, energy: Int = 85, clash: Boolean = false, tunnel: Boolean = false): ClubEngineCurves {
+        val plan = plan(stamped, energy, clash, tunnel)
         return ClubEngineCurves(plan, requireNotNull(plan.choreography))
     }
 
@@ -71,25 +72,33 @@ class TrueDoubleDropCurvesTest {
         assertEquals(.95f, quietGate.values.max(), 1e-4f)
     }
 
-    @Test fun clashingKeysShapeHatsTeaseAndTopOnlyRide() {
+    @Test fun clashingKeysShapeEasesInAndRidesTopOnly() {
         val curves = curves(stamped = true, clash = true)
         val bar = 4 * curves.beat
-        // B teases hats only (HPF 4200) before the drop, fully open from the strike.
+        // B is muffled at first and opens step by step, fully open from the strike.
         val inFilter = assertNotNull(curves.filterLane(DeckTarget.IN))
-        assertEquals(EnvelopeKind.HIGH_PASS_HZ, inFilter.kind)
-        assertEquals(4200f, at(inFilter, curves.strike - 2 * bar), 1e-3f)
-        assertEquals(20f, at(inFilter, curves.strike + bar), 1e-3f)
+        assertEquals(EnvelopeKind.LOW_PASS_HZ, inFilter.kind)
+        assertEquals(700f, at(inFilter, curves.strike - 4 * bar), 1f)
+        assertEquals(1800f, at(inFilter, curves.strike - 2 * bar), 1f)
+        assertEquals(20000f, at(inFilter, curves.strike + bar), 1f)
         // A rides top-only after the drop: HPF 1700 -> 2300 by bar 8 -> 5000 at release.
         val outFilter = assertNotNull(curves.filterLane(DeckTarget.OUT))
         assertEquals(1700f, at(outFilter, curves.strike), 1.0f)
         assertEquals(2300f, at(outFilter, curves.strike + 8 * bar), 25f)
         assertEquals(5000f, at(outFilter, curves.release), 1e-3f)
-        // B hats buried at entry, opening toward the air; A top at +5 dB on the strike.
+        // No sudden reveal: B never jumps by more than 6 dB in half a beat up to the drop, and no air gap.
         val inFader = curves.fader(DeckTarget.IN)
-        assertTrue(at(inFader, curves.strike - 7 * bar) in .39f.. .50f,
-            "hats open by bar -7: ${at(inFader, curves.strike - 7 * bar)}")
-        assertEquals(1.0f, at(inFader, curves.strike - .6 * curves.beat), 1e-3f)
-        assertEquals(1.259f, at(curves.fader(DeckTarget.OUT), curves.strike), 1e-3f)
+        val outFader = curves.fader(DeckTarget.OUT)
+        val heard = generateSequence(curves.strike - 7 * bar) { it + curves.beat / 2 }.takeWhile { it <= curves.strike }.toList()
+        for ((a, b) in heard.zipWithNext()) {
+            assertTrue(at(inFader, a) > .1f && at(outFader, a) > .1f, "both songs sound at $a")
+            assertTrue(at(inFader, b) / at(inFader, a) in .9f..2f, "B moves smoothly at $b")
+        }
+        assertEquals(1.259f, at(outFader, curves.strike), 1e-3f)
+        val inLow = curves.rackLanes(DeckTarget.IN).single { it.kind == Vc109LaneKind.LR4_LOW_GAIN }
+        assertEquals(0f, rackAt(inLow, curves.strike - .5 * curves.beat), 1e-3f, "B's bass belongs to the drop")
+        assertEquals(1f, rackAt(inLow, curves.strike), 1e-3f)
+        assertEquals(.38f, curves.creativeFxLanes().single { it.kind == EnvelopeKind.GATE_DEPTH }.values.max(), 1e-3f)
         // M1 rebalance: B bands boosted over the drop (approved balance), easing to
         // unity by the release; A top bands carry over it (2.5 at the strike).
         val lowMid = curves.rackLanes(DeckTarget.IN)
@@ -102,6 +111,24 @@ class TrueDoubleDropCurvesTest {
             .single { it.kind == Vc109LaneKind.LR4_HIGH_MID_GAIN }
         assertEquals(1.95f, rackAt(outHighMid, curves.strike), 1e-3f)
         assertEquals(1f, rackAt(outHighMid, curves.release), 1e-3f)
+    }
+
+    @Test fun tunnelKeepsTheIncomingSongMuffledUpToTheDrop() {
+        val curves = curves(stamped = true, clash = true, tunnel = true)
+        val bar = 4 * curves.beat
+        val inFilter = assertNotNull(curves.filterLane(DeckTarget.IN))
+        assertEquals(EnvelopeKind.LOW_PASS_HZ, inFilter.kind)
+        assertEquals(520f, at(inFilter, curves.strike - bar), 1f)
+        assertTrue(at(inFilter, curves.strike - .2 * curves.beat) < 3_400f)
+        assertEquals(20000f, at(inFilter, curves.strike), 1f)
+        // A's top sinks into the hall and returns with the drop.
+        val air = curves.rackLanes(DeckTarget.OUT).single { it.kind == Vc109LaneKind.LR4_AIR_GAIN }
+        assertEquals(.03f, rackAt(air, curves.strike - .5 * curves.beat), 1e-3f)
+        assertEquals(2.25f, rackAt(air, curves.strike), 1e-3f)
+        val hall = curves.landingSend(EnvelopeKind.REVERB_SEND)
+        assertEquals(.8f, at(hall, curves.strike - curves.beat), 1e-3f)
+        assertEquals(0f, at(hall, curves.strike + bar), 1e-3f)
+        assertEquals(0f, curves(stamped = true, clash = true).landingSend(EnvelopeKind.REVERB_SEND).values.max())
     }
 
     @Test fun unstampedPlansKeepBuildCLanesExactly() {
