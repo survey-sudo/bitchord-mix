@@ -398,7 +398,13 @@ class TrackAnalyzer(
                 (if (scnet) runCatching { lowMemoryStemModel.pathFor(file.absolutePath) }.getOrNull() else null)
                     ?: file.absolutePath
             },
+            stagedPath = { file ->
+                if (file.name == StemModels.SCNET_INT8.files.single().fileName) stagedStemModel.builtPathFor(file.absolutePath) else null
+            },
         )
+    }
+    private val stagedStemModel by lazy {
+        ModelPatch(requireNotNull(context.cacheDir), ModelPatch.Kind.SCNET_STAGES, context.assets::open)
     }
     // In the cache folder, like the beat model: Android may clear it, and the next separation rebuilds it.
     private val lowMemoryStemModel by lazy {

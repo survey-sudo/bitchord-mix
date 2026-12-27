@@ -8,8 +8,11 @@ import hashlib
 import struct
 
 
-def patch(original, target, model):
-    """Copy every serialized node and tensor the original also has; the rest goes in the patch."""
+def patch(original, target, *models):
+    """Copy every serialized node and tensor the original also has; the rest goes in the patch.
+
+    [target] may hold several models one after the other, given in that order.
+    """
     ops, at, pos = [], 0, 0
 
     def emit(offset, length, data=b""):
@@ -21,7 +24,7 @@ def patch(original, target, model):
         else:
             ops.append([offset, length, data])
 
-    for item in list(model.graph.node) + list(model.graph.initializer):
+    for item in [i for m in models for i in [*m.graph.node, *m.graph.initializer]]:
         raw = item.SerializeToString()
         start = target.index(raw, at)
         emit(-1, start - at, target[at:start]) if start > at else None

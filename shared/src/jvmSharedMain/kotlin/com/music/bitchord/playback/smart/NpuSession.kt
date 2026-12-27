@@ -487,6 +487,23 @@ object NpuSession {
     @Suppress("UNUSED_PARAMETER")
     internal fun useCpuArenaAllocator(fileName: String): Boolean = false
 
+    /** One stage of [StagedStemModel]: the CPU session the whole model gets, from bytes. Close it with [close]. */
+    internal fun openCpuStage(model: ByteArray, threads: Int): OrtSession {
+        val options = OrtSession.SessionOptions()
+        try {
+            options.setIntraOpNumThreads(threads.coerceIn(1, 4))
+            options.setInterOpNumThreads(1)
+            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            options.setCPUArenaAllocator(false)
+            options.setMemoryPatternOptimization(false)
+            runCatching { options.addConfigEntry("session.intra_op.allow_spinning", "0") }
+            return OrtEnvironment.getEnvironment().createSession(model, options).also { retainOptions(it, options) }
+        } catch (failure: Throwable) {
+            runCatching { options.close() }
+            throw failure
+        }
+    }
+
     private fun createSession(modelPath: String, ortThreads: Int, xnnThreads: Int?): OrtSession {
         val options = OrtSession.SessionOptions()
         try {

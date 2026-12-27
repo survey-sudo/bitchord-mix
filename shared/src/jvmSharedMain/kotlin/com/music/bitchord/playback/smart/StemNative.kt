@@ -65,6 +65,9 @@ object StemNative : StemDsp {
         out3: ByteBuffer?,
     ): Boolean = job != 0L && nativeConsumeChunk(job, index, input, out0, out1, out2, out3)
 
+    override fun consumeFrames(job: Long, index: Int, from: Int, to: Int, output: ByteBuffer): Boolean =
+        job != 0L && nativeConsumeFrames(job, index, from, to, output)
+
     override fun residualRatio(job: Long): Double = if (job == 0L) -1.0 else nativeResidualRatio(job)
 
     override fun copyStem(job: Long, stem: Int, channel: Int, out: FloatArray): Boolean =
@@ -102,6 +105,7 @@ object StemNative : StemDsp {
         out2: ByteBuffer?,
         out3: ByteBuffer?,
     ): Boolean
+    @JvmStatic private external fun nativeConsumeFrames(job: Long, index: Int, from: Int, to: Int, output: ByteBuffer): Boolean
     @JvmStatic private external fun nativeResidualRatio(job: Long): Double
     @JvmStatic private external fun nativeCopyStem(job: Long, stem: Int, channel: Int, out: FloatArray): Boolean
     @JvmStatic private external fun nativeAllocate(floats: Int): ByteBuffer?

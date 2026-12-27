@@ -63,6 +63,8 @@ interface StemDsp {
         out2: ByteBuffer?,
         out3: ByteBuffer?,
     ): Boolean
+    /** Frames [from, to) of the output, in order; the whole chunk counts only after its last frame. Needs [POST_DIRECT]. */
+    fun consumeFrames(job: Long, index: Int, from: Int, to: Int, output: ByteBuffer): Boolean = false
     fun residualRatio(job: Long): Double
     fun copyStem(job: Long, stem: Int, channel: Int, out: FloatArray): Boolean
     fun allocate(floats: Int): ByteBuffer?
@@ -94,6 +96,8 @@ class OrtStemEngine(
     private val npuCacheDir: () -> File? = { null },
     /** The file to open for a verified model, for example its low-memory form. Called where the session opens. */
     private val openPath: (File) -> String = { it.absolutePath },
+    /** The staged form of a verified model ([StagedStemModel]), or null to run it whole. */
+    private val stagedPath: (File) -> String? = { null },
 ) : StemEngine {
 
     override val tag: String get() = spec.cacheTag
@@ -149,7 +153,9 @@ class OrtStemEngine(
     private fun separateInternal(left: FloatArray, right: FloatArray, shouldStop: () -> Boolean): RawStems? {
         if (shouldStop() || releasePending || Thread.currentThread().isInterrupted ||
             !dsp.available || left.isEmpty() || left.size != right.size) return null
-        val active = acquireSessions() ?: return null
+        val staged = stagedModel()
+        val active = if (staged != null) { synchronized(lock) { releasePending = false; inFlight++ }; emptyList() }
+            else acquireSessions() ?: return null
         val post = when (spec.layout) {
             StemLayout.SCNET_CAC -> if (AutomixV2Stems.scnetWiener) StemDsp.POST_WIENER_EM1 else StemDsp.POST_DIRECT
             StemLayout.UMX_MAGNITUDE -> if (AutomixV2Stems.umxWiener) StemDsp.POST_WIENER_EM1 else StemDsp.POST_DIRECT
@@ -174,7 +180,18 @@ class OrtStemEngine(
             qaNativeAfterCreateKb = qaNativeHeapKb()
             val chunks = dsp.chunkCount(job)
             if (chunks < 0) return null
-            if (chunks > 0) {
+            if (staged != null) {
+                val workers = stemWorkerThreads(inferenceThreads())
+                val stop = { shouldStop() || releasePending || Thread.currentThread().isInterrupted }
+                for (index in 0 until chunks) {
+                    val chunkStarted = System.currentTimeMillis()
+                    val done = staged.run(workers, dsp, stop, { dsp.prepareChunk(job, index, it) }) { from, to, output ->
+                        dsp.consumeFrames(job, index, from, to, output)
+                    }
+                    if (!done) return null
+                    AnalysisLog.warn("stem chunk ${index + 1}/$chunks (${spec.id}, staged) in ${System.currentTimeMillis() - chunkStarted}ms")
+                }
+            } else if (chunks > 0) {
                 val inFloats = dsp.inputFloats(job)
                 val outFloats = dsp.outputFloats(job)
                 val buffers = dsp.outputBuffers(job)
@@ -301,6 +318,14 @@ class OrtStemEngine(
             }
         }
         return true
+    }
+
+    /** The staged model when this device has it and the output is used frame by frame (the Wiener filter needs it whole). */
+    private fun stagedModel(): StagedStemModel? {
+        if (spec.layout != StemLayout.SCNET_CAC || AutomixV2Stems.scnetWiener || AutomixV2Stems.allowNpu) return null
+        val path = runCatching { stagedPath(files.single()) }.getOrNull() ?: return null
+        return runCatching { StagedStemModel(File(path)) }
+            .onFailure { AnalysisLog.warn("staged stem model unreadable", it) }.getOrNull()
     }
 
     private fun acquireSessions(): List<OrtSession>? {
@@ -494,6 +519,7 @@ class StemEngines(
     private val npuBackendPath: () -> String? = { null },
     private val npuCacheDir: () -> File? = { null },
     private val openPath: (File) -> String = { it.absolutePath },
+    private val stagedPath: (File) -> String? = { null },
 ) {
     private val lock = Any()
     private var engine: OrtStemEngine? = null
@@ -513,7 +539,7 @@ class StemEngines(
             engine?.release()
             val created = OrtStemEngine(
                 spec, files, native, inferenceThreads, npuConfig, npuVendor, npuBackendPath, npuCacheDir,
-                openPath,
+                openPath, stagedPath,
             )
             engine = created
             engineKey = key

@@ -35,6 +35,9 @@ class ModelPatch(
          */
         SCNET("scnet_low_memory.bin", "scnet.int8.low_memory.onnx",
             "3b1076d478f73cffeec6443725304bb8ae2932f13a8ee01a3ee2085f94a6ab1a"),
+        /** The model above in 11 stages for [StagedStemModel]. 298 -> 136 MB on the M6, output bit-identical to it. */
+        SCNET_STAGES("scnet_stages.bin", "scnet.int8.stages.bin",
+            "bcb7c972b297fc19736652ea47dfc582d8658c6800c4edce01becdfa7b225c84"),
         /** Karaoke's own export of the same network: batch size hidden, gates cut. 731 -> 191 MB on a host, bit-identical. */
         KARAOKE("karaoke_low_memory.bin", "stems_scnet_q8.low_memory.onnx",
             "1f4a926980434843a26c9b6ae7822815ff6474f15f2b42497ceac09d78f2b4e1"),
@@ -51,6 +54,9 @@ class ModelPatch(
         settled = original to path
         return path
     }
+
+    /** The patched model's path, or null when it cannot be built. For a form the original cannot stand in for. */
+    fun builtPathFor(original: String?): String? = pathFor(original)?.takeIf { it != original }
 
     /** Gives the space back, once the model isn't wanted any more. */
     @Synchronized
