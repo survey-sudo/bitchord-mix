@@ -145,4 +145,5 @@ def main():
     model_patch.write(source, model, *sys.argv[2:4])
 
 
-main()
+if __name__ == "__main__":
+    main()
