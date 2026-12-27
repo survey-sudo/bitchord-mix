@@ -2435,7 +2435,7 @@ class EngineEntryCoordinatorTest {
                     )
                     midSongInFlight++
                     try {
-                        switch.switch(p, target)
+                        switch.switch(p, target).also { println("ALIGN ${it ?: "took over"} ${switch.alignment}") }
                     } finally {
                         midSongInFlight--
                     }
