@@ -1,0 +1,67 @@
+name: Section feature comparison
+on:
+  push:
+    branches: [test/section-feature-memory]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Compile both versions for offline comparison
+        run: |
+          set -euo pipefail
+          git show 33a8a4aa1beb390f802f4ba0ceabec553434098f:native/analyzer/section_features.cpp > /tmp/old.cpp
+          cat > /tmp/sections.cpp <<'CPP'
+          #include "section_features.h"
+          #include <cstdio>
+          #include <sys/resource.h>
+          using namespace bitchord::smart;
+          int main() {
+            int format, n, count;
+            if (std::scanf("%d %d %d", &format, &n, &count) != 3 || std::getchar() != '\n') return 1;
+            if (n < 1 || n > 22050 * 600 || count < 2 || count > 10000) return 2;
+            std::vector<double> beats(count);
+            if (std::fread(beats.data(), sizeof(double), count, stdin) != beats.size()) return 3;
+            std::vector<float> pcm;
+            std::vector<int16_t> shorts;
+            if (format == 16) {
+              shorts.resize(n);
+              if (std::fread(shorts.data(), sizeof(int16_t), n, stdin) != shorts.size()) return 4;
+            } else {
+              pcm.resize(n);
+              if (std::fread(pcm.data(), sizeof(float), n, stdin) != pcm.size()) return 5;
+            }
+            rusage initial{}, end{};
+            getrusage(RUSAGE_SELF, &initial);
+            auto out = format == 16 ? SectionFeaturesInt16(shorts.data(), n, 22050, beats)
+                                    : SectionFeatures(pcm.data(), n, 22050, beats);
+            getrusage(RUSAGE_SELF, &end);
+            std::fprintf(stderr, "%zu %ld %ld\n", out.size(), initial.ru_maxrss, end.ru_maxrss);
+            if (out.size() != beats.size() * kSectionWidth) return 6;
+            if (std::fwrite(out.data(), sizeof(float), out.size(), stdout) != out.size()) return 7;
+            return std::fflush(stdout) != 0;
+          }
+          CPP
+          flags='-O3 -fno-fast-math -ffp-contract=off -I native/third_party'
+          gcc $flags -c native/third_party/pffft/{pffft,pffft_common}.c
+          for rev in before after; do
+            src=native/analyzer/section_features.cpp
+            if [ "$rev" = before ]; then src=/tmp/old.cpp; fi
+            g++ $flags -std=c++17 -DSIGNALSMITH_USE_PFFFT -I native/analyzer -static /tmp/sections.cpp "$src" pffft.o pffft_common.o -o "$rev"
+            python3 -c 'import struct,sys; sys.stdout.buffer.write(b"16 10584000 960\n"+struct.pack("<960d",*[i/2 for i in range(960)])+bytes(21168000))' | ./"$rev" > /tmp/"$rev".out
+          done
+          cmp /tmp/before.out /tmp/after.out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: section-features
+          if-no-files-found: error
+          path: |
+            before
+            after
+          retention-days: 1
