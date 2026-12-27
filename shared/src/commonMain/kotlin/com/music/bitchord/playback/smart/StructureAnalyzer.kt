@@ -379,7 +379,7 @@ object StructureAnalyzer {
         val monoSize = resampledSize(pcm.size, sampleRate, RATE)
         val batch = frameProvider?.extract(pcm, sampleRate, AutomixV2Structure.enabled && v2HasBudget())
         val frames = batch?.let { unpackLegacyFrames(it.legacyRows, monoSize) }
-            ?: frames(if (sampleRate == RATE) pcm else resample(pcm, sampleRate, RATE))
+            ?: frames(pcm, sampleRate, monoSize)
         checkTime(startedMs, now)
         val pcmDurationSec = monoSize / RATE.toDouble()
         val effectiveDuration = if (fullTrackDurationSec > 0.0) maxOf(pcmDurationSec, fullTrackDurationSec) else pcmDurationSec
@@ -1093,12 +1093,14 @@ object StructureAnalyzer {
         }
     }
 
-    private fun frames(mono: FloatArray): List<Frame> {
-        if (mono.size < FRAME) return listOf(silentFrame())
+    private fun frames(pcm: FloatArray, sampleRate: Int, monoSize: Int): List<Frame> {
+        if (monoSize < FRAME) return listOf(silentFrame())
+        val linear = if (sampleRate > 0 && sampleRate != RATE) FloatArray(FRAME) else null
+        val ratio = sampleRate.toDouble() / RATE
         val fft = Fft(FRAME)
         val window = FloatArray(FRAME) { (0.5f - 0.5f * cos(2.0 * PI * it / (FRAME - 1))).toFloat() }
         val mel = melBankCache
-        val out = ArrayList<Frame>(mono.size / HOP)
+        val out = ArrayList<Frame>(monoSize / HOP)
         // Reused across hops: the FFT and mel scratch is overwritten every hop,
         // so hoisting it turns ~5 temporaries per hop into 5 arrays per call.
         val real = FloatArray(FRAME)
@@ -1108,10 +1110,13 @@ object StructureAnalyzer {
         val prev = FloatArray(40)
         var havePrev = false
         var at = 0
-        while (at + FRAME <= mono.size) {
+        while (at <= monoSize - FRAME) {
+            if (linear != null) fillResampledFrame(pcm, ratio, at, linear)
+            val mono = linear ?: pcm
+            val offset = if (linear == null) at else 0
             var meanSq = 0.0
             for (i in 0 until FRAME) {
-                val sample = mono[at + i].toDouble()
+                val sample = mono[offset + i].toDouble()
                 meanSq += sample * sample
                 real[i] = (sample * window[i]).toFloat()
             }
@@ -1258,20 +1263,18 @@ object StructureAnalyzer {
     private fun resampledSize(size: Int, from: Int, to: Int): Int =
         if (size == 0 || from <= 0 || from == to) size else (size.toLong() * to / from).toInt().coerceAtLeast(1)
 
-    private fun resample(input: FloatArray, from: Int, to: Int): FloatArray {
-        if (from <= 0 || input.isEmpty()) return input
-        val n = resampledSize(input.size, from, to)
-        val out = FloatArray(n)
-        val ratio = from.toDouble() / to
-        for (i in 0 until n) {
-            val x = i * ratio
+    // As in the native path, compute each new sample once at its absolute position.
+    private fun fillResampledFrame(input: FloatArray, ratio: Double, start: Int, out: FloatArray) {
+        val keep = if (start == 0) 0 else FRAME - HOP
+        if (keep > 0) out.copyInto(out, startIndex = HOP)
+        for (i in keep until FRAME) {
+            val x = (start + i) * ratio
             val j = x.toInt()
             val f = (x - j).toFloat()
             val a = input[j.coerceIn(0, input.lastIndex)]
             val b = input[(j + 1).coerceIn(0, input.lastIndex)]
             out[i] = a + (b - a) * f
         }
-        return out
     }
 
     private class Fft(private val n: Int) {

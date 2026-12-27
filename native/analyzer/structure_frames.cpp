@@ -192,20 +192,8 @@ StructureFrames ComputeStructureFrames(const float* pcm, size_t samples, int rat
   // (box-decimated above 24 kHz when it can drop an integer factor).
   const auto legacy_samples = rate == kRate ? samples : std::max<uint64_t>(1, uint64_t(samples) * kRate / rate);
   const size_t legacy_count = Count(legacy_samples, kLegacySize, kLegacyHop);
-  std::vector<float> linear;
-  const float* legacy_source = pcm;
-  if (legacy_count != 0 && rate != kRate) {
-    linear.resize(legacy_samples);
-    const double ratio = static_cast<double>(rate) / kRate;
-    for (size_t i = 0; i < legacy_samples; ++i) {
-      const double pos = i * ratio;
-      const size_t j = static_cast<size_t>(pos);
-      const float a = pcm[std::min(j, samples - 1)];
-      const float b = pcm[std::min(j + 1, samples - 1)];
-      linear[i] = a + (b - a) * static_cast<float>(pos - j);
-    }
-    legacy_source = linear.data();
-  }
+  std::vector<float> linear(rate != kRate && legacy_count ? kLegacySize : 0);
+  const double ratio = static_cast<double>(rate) / kRate;
 
   const int factor = rate > 24'000 ? std::max(1, rate / kRate) : 1;
   const int v2_rate = rate / factor;
@@ -243,7 +231,23 @@ StructureFrames ComputeStructureFrames(const float* pcm, size_t samples, int rat
   while (a < legacy_count || b < v2_count) {
     if (a < legacy_count && (b == v2_count ||
         uint64_t(a) * kLegacyHop * v2_rate <= uint64_t(b) * v2_hop * kRate)) {
-      const float* source = legacy_source + a * kLegacyHop;
+      const size_t start = a * kLegacyHop;
+      const float* source;
+      if (rate == kRate) {
+        source = pcm + start;
+      } else {
+        // Retain the overlap. Absolute positions preserve the original interpolation
+        // without allocating a second whole song (40 MiB for eight minutes).
+        if (start) std::copy(linear.begin() + kLegacyHop, linear.end(), linear.begin());
+        for (size_t i = start ? kLegacySize - kLegacyHop : 0; i < linear.size(); ++i) {
+          const double pos = (start + i) * ratio;
+          const size_t j = static_cast<size_t>(pos);
+          const float left = pcm[std::min(j, samples - 1)];
+          const float right = pcm[std::min(j + 1, samples - 1)];
+          linear[i] = left + (right - left) * static_cast<float>(pos - j);
+        }
+        source = linear.data();
+      }
       dsp::FillWindow(fft->Input(), source, window);
       fft->Forward();
       LegacyFrame(*legacy, source, fft->Packed(), out.legacy.data() + a * 28);
