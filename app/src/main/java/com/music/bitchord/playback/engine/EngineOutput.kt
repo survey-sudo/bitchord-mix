@@ -499,22 +499,21 @@ internal class EngineOutput(
             // the output latency. Published before the presentation commit point below.
             val tsOk = runCatching { device.getTimestamp(timestampProbe) }.getOrDefault(false)
             val nowNs = System.nanoTime()
-            val fromTimestamp = tsOk && timestampProbe.nanoTime > 0L
-            heardPlayed = if (fromTimestamp) {
-                // The timestamp was valid at nanoTime, up to a mixer step ago: age it forward
-                // (Media3's AudioTimestampPoller does the same) or the latency reads too large.
-                val agedFrames = ((nowNs - timestampProbe.nanoTime).coerceAtLeast(0L) * 48L / 1_000_000L)
-                (played - (low - (timestampProbe.framePosition + agedFrames))).coerceIn(trackStartFrames, played)
-            } else {
-                // No sane timestamp: estimate heard as the raw head minus the output latency
-                // (reported latency minus buffer, else one HAL buffer; as Media3 falls back).
-                (played - latencyFallbackFrames).coerceAtLeast(trackStartFrames)
-            }
-            // Converged latency only reads true once the head has run past the backlog since
-            // the flush; before that the delta is still opening up toward the true latency.
-            // Sample from 100 ms of stretch on: the estimate then follows the delta up to
-            // convergence (callers wait for it to stop moving — only trusted from timestamps).
-            if (played - trackStartFrames >= OutputBuffering.LATENCY_SAMPLE_FRAMES) {
+            // The timestamp was valid at nanoTime, up to a mixer step ago: age it forward
+            // (Media3's AudioTimestampPoller does the same) or the latency reads too large.
+            val agedFrames = ((nowNs - timestampProbe.nanoTime).coerceAtLeast(0L) * 48L / 1_000_000L)
+            val aheadOfHead = timestampProbe.framePosition + agedFrames - low
+            // Heard may pass a head that moves in device steps, but never by more than a step or two:
+            // beyond that the timestamp is left over from before a flush.
+            val fromTimestamp = tsOk && timestampProbe.nanoTime > 0L && aheadOfHead <= OutputBuffering.MAX_HEAD_STEP_FRAMES
+            // Without a sane timestamp: the raw head minus the output latency (reported latency
+            // minus buffer, else one HAL buffer; as Media3 falls back).
+            val heardExact = if (fromTimestamp) played + aheadOfHead else played - latencyFallbackFrames
+            heardPlayed = heardExact.coerceIn(trackStartFrames, played)
+            // Until audio written since the flush is really sounding, heardPlayed stands at the
+            // start and head-minus-heard is only the stretch so far, not the latency.
+            if (heardExact >= trackStartFrames &&
+                played - trackStartFrames >= OutputBuffering.LATENCY_SAMPLE_FRAMES) {
                 latencyEstimateFrames = played - heardPlayed
                 latencyFromTimestamp = fromTimestamp
             }
@@ -525,7 +524,8 @@ internal class EngineOutput(
             // The same pass's wall instant, published last as the commit point: one volatile
             // read by a controller-facing reader returns head, source and incoming from this
             // pass alone, plus when the pass read the device head.
-            presentation = AudioPresentation(played, own, next, sampledAt, if (running && !dead) cursor - played else 0L)
+            presentation = AudioPresentation(played, own, next, sampledAt, if (running && !dead) cursor - played else 0L,
+                heardExact.coerceAtMost(cursor), nowNs, fromTimestamp)
             // QA render-probe runway: frames still in flight in the AudioTrack, sampled by the
             // render thread at each block start. Only while running: a priming or paused device
             // legitimately holds near-zero and must not become the window minimum. No-op in prod.
