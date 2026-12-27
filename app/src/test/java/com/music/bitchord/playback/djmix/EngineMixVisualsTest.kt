@@ -5,6 +5,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import com.music.bitchord.data.model.QueueEntryIdentity
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.MixBlend
 import com.music.bitchord.data.settings.MixVisualState
 import com.music.bitchord.playback.AutoMixVisualFeed
 import com.music.bitchord.playback.AutoMixVisualPhase
@@ -194,6 +195,27 @@ class EngineMixVisualsTest {
         current = 1
         tick(null, 102_010L)
         assertEquals(AutoMixVisualPhase.CANCELLED, feed.phase)
+    }
+
+    @Test fun releaseResetsFlagsRaisedWithoutThisInstancePublishing() {
+        // CrossfadeController.release routes here now: flags a legacy writer raised must still
+        // reset even though this visuals instance never published (mixing == false).
+        AppSettings.mixVisual.value = MixVisualState(inProgress = true, blend = MixBlend(beatMs = 500f, beatAnchorNanos = 0L, playing = true))
+        visuals.release()
+        assertFalse(glowing)
+        assertEquals(null, AppSettings.smartMixBlend.value)
+    }
+
+    @Test fun releaseDropsALandedHold() {
+        val mix = mix(outSilent = 118)
+        playTo(mix, 110_030L)
+        current = 1
+        tick(mix, 110_040L)
+        assertHeldOnB()
+        visuals.release()
+        assertFalse(visuals.holdsLanding)
+        assertFalse(glowing)
+        assertEquals(null, AppSettings.smartMixBlend.value)
     }
 
     @Test fun theHandbackToExoPlayerKeepsTheHold() {

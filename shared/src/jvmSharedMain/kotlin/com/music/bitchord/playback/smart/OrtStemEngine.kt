@@ -92,6 +92,8 @@ class OrtStemEngine(
     private val npuVendor: () -> NpuSupport.Vendor = { NpuSupport.Vendor.NONE },
     private val npuBackendPath: () -> String? = { null },
     private val npuCacheDir: () -> File? = { null },
+    /** The file to open for a verified model, for example its low-memory form. Called where the session opens. */
+    private val openPath: (File) -> String = { it.absolutePath },
 ) : StemEngine {
 
     override val tag: String get() = spec.cacheTag
@@ -316,7 +318,7 @@ class OrtStemEngine(
                     // NpuSession caches its QNN context as <cacheDir>/ctx.onnx: one dir per graph.
                     val cache = npuCacheDir()?.let { File(it, "stems_${spec.cacheTag}_$index").apply { mkdirs() } }
                     val session = NpuSession.open(
-                        file.absolutePath, workers, npuConfig(), vendor, npuBackendPath(), cache,
+                        openPath(file), workers, npuConfig(), vendor, npuBackendPath(), cache,
                         legacyVocalOk = true,
                     )
                     opened += session
@@ -491,6 +493,7 @@ class StemEngines(
     private val npuVendor: () -> NpuSupport.Vendor = { NpuSupport.Vendor.NONE },
     private val npuBackendPath: () -> String? = { null },
     private val npuCacheDir: () -> File? = { null },
+    private val openPath: (File) -> String = { it.absolutePath },
 ) {
     private val lock = Any()
     private var engine: OrtStemEngine? = null
@@ -510,6 +513,7 @@ class StemEngines(
             engine?.release()
             val created = OrtStemEngine(
                 spec, files, native, inferenceThreads, npuConfig, npuVendor, npuBackendPath, npuCacheDir,
+                openPath,
             )
             engine = created
             engineKey = key

@@ -116,12 +116,15 @@ object ForbiddenFxGuard {
     const val DOUBLE_DROP_MIN_SUB_RISE_DB: Float = 5.6f
 
     /**
-     * Reserved (not yet stamped by any planner): the clashing-keys shape. When the lead
-     * confirms it by ear, a stamped plan carries this at 1.0 and the true-double-drop curves
-     * branch: incoming teases hats/percussion only (high-pass about 4.2 kHz) before the drop,
-     * outgoing keeps only its top end (high-pass about 1.7 kHz rising to 5 kHz) after it.
+     * The clashing-keys shape. The incoming song eases in muffled and without its bass, opening either
+     * over the last bars (the outgoing song thins away) or, with [DOUBLE_DROP_TUNNEL_PARAM], only at the
+     * drop. After the drop the outgoing song keeps only its top end (high-pass about 1.7 kHz rising to
+     * 5 kHz). A hats-only tease (high-pass 4.2 kHz) came before: its reveal was too sudden for the owner.
      */
     const val DOUBLE_DROP_CLASH_PARAM: String = "doubleDropClashShape"
+
+    /** Clash shape whose incoming song stays muffled up to the drop: both songs sing right before it. */
+    const val DOUBLE_DROP_TUNNEL_PARAM: String = "doubleDropTunnel"
 
     /** Today's GATE_DEPTH swell peak ceiling: tension*(.35+.20*tension) at tension=1. */
     const val GATE_SWELL_MAX_PEAK: Float = 0.55f
@@ -628,8 +631,8 @@ object ForbiddenFxGuard {
     /**
      * Clashing-keys variant eligibility (owner-approved python CL branch): the same verified
      * drops and tempo fit as [doubleDropPairVerified], but the keys do not fit — they clash
-     * (circular distance > 1) or either key cannot be read. The shape keeps B hats-only
-     * before the drop and A top-only after it, so the keys never sound together. Fitting
+     * (circular distance > 1) or either key cannot be read. The shape keeps B muffled and
+     * bassless before the drop and A top-only after it, so the two basses never meet. Fitting
      * keys take the aligned shape; the aligned shape never runs on clashing keys.
      */
     fun doubleDropClashVerified(out: TrackAnalysisV3, incoming: TrackAnalysisV3): Boolean {

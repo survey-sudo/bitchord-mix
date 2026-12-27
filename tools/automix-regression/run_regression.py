@@ -9,7 +9,8 @@ What it does
      object per ordered out/in pair, as in v166/s-b.jsonl and s-d.jsonl) with
      general invariants only: coverage, new refusals / NONE plans, A-loop count
      and per-track delta, worst-tail statistics, overlap collapse and control
-     pairs.  There are no song-specific rules.
+     pairs.  Non-planned rows also carry a typed E_* empty-reason code
+     (`empty_reason_code`, reporting only).  There are no song-specific rules.
   3. Optionally audits rendered `<out>--<in>/` directories (plan.json,
      geometry.json, transition.wav): worst-tail statistics over the native
      acoustic metrics and the independent PCM verifier verdicts.
@@ -258,6 +259,38 @@ def plan_status(row):
     return "PLANNED", plan
 
 
+def empty_reason_code(row):
+    """Typed E_* reason for a non-PLANNED survey row; None when planned. Reporting only:
+    no gate or threshold reads this. Derived from the survey producer's own fields
+    (PlanSurveyCli/PlanSurvey): `error` rows, the WAITING_ON_ANALYSIS refusal written for a
+    missing analysis file, `generated` vs admitted `rows` (generated > 0 with no admitted row
+    means every candidate was pruned in scoring), a NONE/empty technique row, and the refusal
+    reason head otherwise. Head matching upper-cases first, so a lowercase refusal still gets
+    a code here while the holdout `untyped_empty` count keeps its case-sensitive rule."""
+    status, _plan = plan_status(row)
+    if status == "PLANNED":
+        return None
+    if row.get("error"):
+        return "E_SURVEY_ERROR"
+    head = str(row.get("refusal") or "").split(":")[0].strip().upper()
+    if head == "WAITING_ON_ANALYSIS":
+        return "E_MISSING_ANALYSIS"
+    if status == "NONE":
+        return "E_NONE_PLAN"
+    if not (row.get("rows") or []):
+        generated = number(row.get("generated"))
+        if generated is not None and generated > 0:
+            return "E_ALL_CANDIDATES_PRUNED"
+        if generated is not None:
+            return "E_NO_CANDIDATES_GENERATED"
+        if re.fullmatch(r"[A-Z][A-Z_0-9]*", head):
+            return f"E_REFUSED_{head}"
+        return "E_EMPTY_NO_DETAIL"
+    if re.fullmatch(r"[A-Z][A-Z_0-9]*", head):
+        return f"E_REFUSED_{head}"
+    return "E_REFUSED_NO_DETAIL"
+
+
 def number(value):
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
@@ -274,12 +307,16 @@ def is_aloop(plan):
 
 def summarize_survey(rows):
     techniques, status_counts = {}, {}
+    empty_reasons = {}
     aloops_by_track, bloops = {}, 0
     values = {name: [] for name in TAIL_METRICS}
     planned = 0
     for row in rows:
         status, plan = plan_status(row)
         status_counts[status] = status_counts.get(status, 0) + 1
+        code = empty_reason_code(row)
+        if code is not None:
+            empty_reasons[code] = empty_reasons.get(code, 0) + 1
         if status != "PLANNED":
             continue
         planned += 1
@@ -303,6 +340,7 @@ def summarize_survey(rows):
         "coverage": {"planned": planned, "total": total, "ratio": (planned / total) if total else 0.0,
                      "refused": status_counts.get("REFUSED", 0), "empty": status_counts.get("EMPTY", 0),
                      "none": status_counts.get("NONE", 0)},
+        "empty_reason_codes": dict(sorted(empty_reasons.items())),
         "technique_distribution": dict(sorted(techniques.items(), key=lambda kv: (-kv[1], kv[0]))),
         "a_loops": {"total": sum(len(v) for v in aloops_by_track.values()),
                     "by_track": {k: len(v) for k, v in sorted(aloops_by_track.items())}, "b_loops_info": bloops},
@@ -354,7 +392,8 @@ def compare_surveys(baseline_rows, candidate_rows, tolerances=None, controls=Non
         if b_status == "PLANNED" and c_status != "PLANNED":
             new_refusals += 1
             why = c_row.get("refusal") or c_status
-            flag("NEW_REFUSAL", "FAIL", f"{pair} was planned and is now {c_status} ({why})", pair=pair)
+            flag("NEW_REFUSAL", "FAIL", f"{pair} was planned and is now {c_status} ({why})", pair=pair,
+                 reason_code=empty_reason_code(c_row))
             control_viol += is_control or is_sweep
             continue
         if b_status != "PLANNED" or c_status != "PLANNED":
@@ -857,9 +896,11 @@ def tail_table(tails):
 
 def survey_md(title, summary):
     cov = summary["coverage"]
+    reasons = summary.get("empty_reason_codes") or {}
+    reasons_text = f"; empty reasons {', '.join(f'{k} {v}' for k, v in reasons.items())}" if reasons else ""
     lines = [f"### {title}", "",
              f"- Coverage: **{cov['planned']}/{cov['total']}** planned ({cov['ratio']:.1%}); refused {cov['refused']}, "
-             f"empty {cov['empty']}, NONE {cov['none']}",
+             f"empty {cov['empty']}, NONE {cov['none']}{reasons_text}",
              f"- A-loops: **{summary['a_loops']['total']}** (B-loops, info: {summary['a_loops']['b_loops_info']})",
              "- Techniques: " + (", ".join(f"{k} {v}" for k, v in summary["technique_distribution"].items()) or "-"), ""]
     lines += tail_table(summary["tails"]) if summary["tails"] else ["(no tail metrics)"]

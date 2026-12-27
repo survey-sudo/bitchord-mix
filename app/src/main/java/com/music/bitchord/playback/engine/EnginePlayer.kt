@@ -543,6 +543,34 @@ internal class EnginePlayer(
     /** Heard source position without the controller-facing wall-clock extrapolation, for switch alignment. */
     internal val rawPositionMs: Long get() = position()
 
+    /** What the listener hears at one instant; see [heardReading]. */
+    internal class HeardReading(
+        val positionMs: Double,
+        /** Frames that have sounded since the last flush or start. */
+        val soundedFrames: Long,
+        /** False: worked out from the playback head, which some phones move in 2,048-frame steps. */
+        val fromTimestamp: Boolean,
+    )
+
+    /**
+     * What the listener hears right now, in ms of the current song. Built on the AudioTrack timestamp and carried
+     * to this instant, so it moves smoothly. [rawPositionMs] follows the playback head, which some phones move in
+     * 2,048-frame steps: one reading of it can be 43 ms old. Null while nothing is sounding yet, and when the
+     * writer has not looked at the device lately: carrying an old reading forward would be a guess.
+     */
+    internal fun heardReading(): HeardReading? {
+        val out = output ?: return null
+        if (state != Player.STATE_READY || inPlaceSeeking) return null
+        val reading = out.presentation
+        if (reading.queuedFrames <= 0L || reading.heardAtNanos <= 0L) return null
+        val sinceNanos = (System.nanoTime() - reading.heardAtNanos).coerceAtLeast(0L)
+        if (sinceNanos > HEARD_READING_MAX_AGE_NS) return null
+        val sounded = reading.heardFrames - out.trackStartFrames
+        if (sounded <= 0L) return null
+        val source = ownSource(reading.sourceFrames, reading.headFrames) - (reading.headFrames - reading.heardFrames)
+        return HeardReading((source + sinceNanos * 48L / 1_000_000L) / 48.0, sounded, reading.heardFromTimestamp)
+    }
+
     /**
      * Output latency in ms (raw head minus heard head over a continuous stretch, else the
      * HAL estimate). Mid-song alignment aims the raw head this far ahead of ExoPlayer's
@@ -2284,6 +2312,8 @@ internal class EnginePlayer(
         val sharedDecodeLane = Dispatchers.IO.limitedParallelism(1)
         const val LATENCY = 144L // 3 ms at the fixed engine rate
         const val HOLD_MS = 120L
+        /** The writer looks at the device every block or so; an older reading means it stalled. */
+        const val HEARD_READING_MAX_AGE_NS = 60_000_000L
         /** Frames written past a seek target before it plays: TapeStore's publish threshold (kPrebufferFrames). */
         const val LIVE_PREBUFFER_FRAMES = 24_000L
         const val DIRECT_GATE_ACTIVE_TIMEOUT_MS = 3000L

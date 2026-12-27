@@ -98,6 +98,13 @@ internal class TickEngine(private val host: TickEngineHost) {
 
     private var pausedMarkerAt = 0L
 
+    /**
+     * CrossfadeController.release: reset both mix flags through their owner ([EngineMixVisuals]),
+     * replacing its old direct write. Touching the lazy visuals here is harmless — release only
+     * clears its state and the shared flags.
+     */
+    fun releaseMixVisuals() = engineMixVisuals.release()
+
     fun start() {
         with(host) {
                     pairPreparer?.attachExecutionBridge(

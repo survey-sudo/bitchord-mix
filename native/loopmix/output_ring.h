@@ -83,8 +83,9 @@ class OutputRing {
 
   bool produce() {
     const auto first = ready.load(std::memory_order_relaxed);
-    if (first + kBlock > played.load(std::memory_order_acquire) + kFrames) return false;
-    probe.begin(engine);
+    const auto playedNow = played.load(std::memory_order_acquire);
+    if (first + kBlock > playedNow + kFrames) return false;
+    probe.begin(engine, first - playedNow);
     const auto callbackStarted = std::chrono::steady_clock::now();
     const auto slot = first % kFrames;
     auto* dst = pcm_.data() + 2 * slot;

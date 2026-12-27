@@ -79,6 +79,34 @@ void checks() {
   check(rg[0] == 4000 && rg[3] > 0, "ring gap probe saw every produced block");
 }
 
+void windowChecks() {
+  // No reader thread here: a snapshot resets the window minima, so the window is this phase alone.
+  // The writer notes a falling AudioTrack in-flight count before each block; nothing advances the
+  // playhead, so ring queued at block i's start is i blocks and must pair with that block's note.
+  OutputRing ring;
+  ring.probe.threadStarted();
+  ring.requestMove(tone(), 0, false);
+  check(ring.flushMove(), "window move");
+  for (int i = 0; i < 20; ++i) {
+    ring.probe.noteAudioTrackInflight(7000 - i * 100);
+    check(ring.produce(), "window produce");
+  }
+  int64_t w[P::kExport] = {};
+  const int n = ring.probe.snapshot(w);
+  check(w[6] == 0, "window min queued is the first block's zero");
+  check(w[7] == 7000 - 19 * 100, "window min in flight is the last note");
+  check(w[0] == 20, "block count stays cumulative across windows");
+  for (int e = 0; e < w[5]; ++e) {
+    const int64_t* row = w + P::kHeader + e * P::kFields;
+    check(row[P::kRingQueuedFrames] == row[P::kBlockIndex] * OutputRing::kBlock, "queued pairs with its block");
+    check(row[P::kAudioTrackInflightFrames] == 7000 - row[P::kBlockIndex] * 100, "in flight pairs with its block");
+  }
+  int64_t again[P::kExport] = {};
+  ring.probe.snapshot(again);
+  check(again[6] == -1 && again[7] == -1, "snapshot resets both window minima");
+  (void)n;
+}
+
 template <class F> double nsPer(F f, int n = 200000) {
   const auto t = Clock::now();
   for (int i = 0; i < n; ++i) f();
@@ -94,14 +122,15 @@ void bench() {
       nsPer([&] { sink = getpriority(PRIO_PROCESS, 0); }));
   OutputRing ring;
   std::printf("ordinary block (begin + end) %.0f ns; top-N block %.0f ns\n",
-      nsPer([&] { ring.probe.begin(ring.engine); ring.probe.end(ring.engine, 0); }),
-      [&] { int64_t wall = 1; return nsPer([&] { ring.probe.begin(ring.engine); ring.probe.end(ring.engine, ++wall); }); }());
+      nsPer([&] { ring.probe.begin(ring.engine, 0); ring.probe.end(ring.engine, 0); }),
+      [&] { int64_t wall = 1; return nsPer([&] { ring.probe.begin(ring.engine, 0); ring.probe.end(ring.engine, ++wall); }); }());
 }
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc > 1 && !std::strcmp(argv[1], "--bench")) { bench(); return 0; }
   checks();
+  windowChecks();
   std::printf("render_probe_test failures=%d\n", failures);
   return failures ? 1 : 0;
 }

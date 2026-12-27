@@ -9,6 +9,7 @@ import com.music.bitchord.playback.smart.AudioDecoder
 import com.music.bitchord.playback.smart.AutomixModels
 import com.music.bitchord.playback.smart.LocalAudioSource
 import com.music.bitchord.playback.smart.MelSpectrogram
+import com.music.bitchord.playback.smart.ModelPatch
 import com.music.bitchord.playback.karaoke.TrackMasks.Result
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,8 +33,11 @@ class KaraokeMasks(context: Context) {
     data class Item(val id: String, val uri: Uri, val durationSeconds: Double)
 
     private val resolver = context.applicationContext.contentResolver
+    private val lowMemory = context.applicationContext.let { app ->
+        ModelPatch(requireNotNull(app.cacheDir), ModelPatch.Kind.KARAOKE, app.assets::open)
+    }
     private val separator = StemSeparator(
-        modelPath = { AutomixModels.path(AutomixModels.STEMS) },
+        modelPath = { AutomixModels.path(AutomixModels.STEMS).let { lowMemory.pathFor(it) ?: it } },
         // Two threads: on a Galaxy S25 one ran a segment at 1.8x real time, two at 3x, and
         // four were no faster than two.
         threads = 2,
@@ -112,6 +116,7 @@ class KaraokeMasks(context: Context) {
             KaraokeDevice.Verdict.TooSlow
         ) {
             AutomixModels.deleteKaraoke()
+            lowMemory.discard()
             return Result.Failed
         }
         return Result.Ready(TrackMasks.Window(realStart, result.stems))

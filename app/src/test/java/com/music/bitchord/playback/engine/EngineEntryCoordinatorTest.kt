@@ -701,7 +701,7 @@ class EngineEntryCoordinatorTest {
             // segment already delivered before the commit instant). Its source must match
             // Exo's position when that frame was delivered.
             val deliveredSinceFlush = maxOf(0L, rig.pushedSinceFlushAtCommit - Speaker.latencyFrames)
-            val segmentStartIndex = rig.heardFrameIndexAtCommit - (2 * deliveredSinceFlush).toInt()
+            val segmentStartIndex = rig.heardFrameIndexAtCommit - deliveredSinceFlush.toInt()
             // Exo's would-be position when that first segment frame is delivered: it advances
             // (latency - pushedSinceFlush) further frames between commit and that delivery.
             val expectedMs = exoPos + (Speaker.latencyFrames - rig.pushedSinceFlushAtCommit) / 48.0
@@ -728,7 +728,7 @@ class EngineEntryCoordinatorTest {
                 rig.commitPosDiffMs in 25L..55L)
             val exoPos = rig.exoPosAtCommitMs!!
             val deliveredSinceFlush = maxOf(0L, rig.pushedSinceFlushAtCommit - Speaker.latencyFrames)
-            val segmentStartIndex = rig.heardFrameIndexAtCommit - (2 * deliveredSinceFlush).toInt()
+            val segmentStartIndex = rig.heardFrameIndexAtCommit - deliveredSinceFlush.toInt()
             // Exo's would-be position when that first segment frame is delivered: it advances
             // (latency - pushedSinceFlush) further frames between commit and that delivery.
             val expectedMs = exoPos + (Speaker.latencyFrames - rig.pushedSinceFlushAtCommit) / 48.0
@@ -769,7 +769,7 @@ class EngineEntryCoordinatorTest {
     private fun segmentSpliceJumpMs(rig: Rig): Double {
         val exoPos = rig.exoPosAtCommitMs!!
         val deliveredSinceFlush = maxOf(0L, rig.pushedSinceFlushAtCommit - Speaker.latencyFrames)
-        val segmentStartIndex = rig.heardFrameIndexAtCommit - (2 * deliveredSinceFlush).toInt()
+        val segmentStartIndex = rig.heardFrameIndexAtCommit - deliveredSinceFlush.toInt()
         val expectedMs = exoPos + (Speaker.latencyFrames - rig.pushedSinceFlushAtCommit) / 48.0
         val bestFrame = correlateSourceFrame(rig.heardPcm.toFloatArray(), segmentStartIndex, (expectedMs * 48L).toLong(), 9_600)
         return bestFrame / 48.0 - expectedMs
@@ -814,6 +814,33 @@ class EngineEntryCoordinatorTest {
                 rig.commitPosDiffMs in 160L..200L)
             val jump = segmentSpliceJumpMs(rig)
             assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms (repeat)".format(jump), abs(jump) <= 15.0)
+        } finally {
+            rig.close()
+        }
+    }
+
+    /** The M6 moves its playback head 2,048 frames (43 ms) at a time. Every takeover there failed to align. */
+    @Test fun steppedPlaybackHeadStillAlignsMidSongAt20ms() = steppedHeadAligns(latencyFrames = 960)
+    @Test fun steppedPlaybackHeadStillAlignsMidSongAt100ms() = steppedHeadAligns(latencyFrames = 4_800)
+    @Test fun steppedPlaybackHeadStillAlignsMidSongAt180ms() = steppedHeadAligns(latencyFrames = 8_640)
+    @Test fun steppedPlaybackHeadStillAlignsMidSongWithoutTimestamps() =
+        steppedHeadAligns(latencyFrames = 4_800, timestamps = false)
+
+    private fun steppedHeadAligns(latencyFrames: Long, timestamps: Boolean = true) {
+        val rig = Rig()
+        try {
+            rig.trackHeardPcm = true
+            Speaker.headStepFrames = 2_048
+            Speaker.latencyFrames = latencyFrames
+            Speaker.timestampValid = timestamps
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over", maxTicks = 1_500) { rig.activeEngine != null }
+            assertTrue("refused on the way: ${rig.notes}", rig.notes.none { "position_not_aligned" in it })
+            rig.pumpUntil("post-commit PCM heard", maxTicks = 300) { rig.heardFramesAfterCommit() >= 24_000L }
+            val jump = segmentSpliceJumpMs(rig)
+            assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms".format(jump), abs(jump) <= 15.0)
         } finally {
             rig.close()
         }
@@ -1834,6 +1861,7 @@ class EngineEntryCoordinatorTest {
     @Test fun prewarmCostMeasuredAndAbortReleasesResources() {
         val rig = Rig()
         try {
+            System.gc() // What earlier tests left behind must not be freed during the measurement.
             val pssBeforeKb = pssKb()
             val threadsBefore = threadCount()
             rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
@@ -1852,7 +1880,7 @@ class EngineEntryCoordinatorTest {
             if (pssBeforeKb > 0) {
                 assertTrue("prewarm PSS was never sampled while prewarm engine settled", pssPeakKb > 0)
                 val deltaMb = (pssPeakKb - pssBeforeKb) / 1024
-                assertTrue("added prewarm PSS ${deltaMb} MB must stay well within 300-500 MB budget", deltaMb in -50..350)
+                assertTrue("added prewarm PSS ${deltaMb} MB must stay well within 300-500 MB budget", deltaMb <= 350)
             }
         } finally {
             rig.close()
@@ -2398,7 +2426,10 @@ class EngineEntryCoordinatorTest {
                             )
                         },
                         prewarmTimeoutMs = prewarmTimeoutMsForTest,
-                        primeTimeoutMs = 800L,
+                        // The virtual clock runs up to ten times faster than the fake speaker plays and than the
+                        // real writer thread fills it. A stepped head needs 430 of these ms for its first step
+                        // alone, so 800 failed on a fast machine. The app itself waits 1,500 real ms.
+                        primeTimeoutMs = 5_000L,
                         alignAttempts = 12,
                         minRemainingMs = 20_000L,
                         seekEpoch = { fakeExoState.seekEpoch },
@@ -2408,7 +2439,7 @@ class EngineEntryCoordinatorTest {
                     )
                     midSongInFlight++
                     try {
-                        switch.switch(p, target)
+                        switch.switch(p, target).also { println("ALIGN ${it ?: "took over"} ${switch.alignment}") }
                     } finally {
                         midSongInFlight--
                     }

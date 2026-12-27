@@ -762,11 +762,10 @@ class BeatThisGridVerifier(
         val modelRate = MelSpectrogram.sampleRate
         val grid = if (shouldAbort()) {
             null
-        } else if (precomputedSpectrogram != null &&
-            precomputedSpectrogram.frames > 0 &&
-            precomputedSpectrogram.mels > 0 &&
-            abs(request.sampleRate - modelRate) < 0.5
-        ) {
+        } else if (precomputedSpectrogram != null && precomputedSpectrogram.frames > 0 && precomputedSpectrogram.mels > 0) {
+            // A spectrogram is always on the model's own rate. [request]'s rate describes its PCM: 11,025 Hz for
+            // songs over about 196 s. Asking the two to match made exactly those songs rebuild the spectrogram from
+            // half-rate audio, with nothing above 5.5 kHz and up to 40 MB more memory.
             runCatching { tracker.track(precomputedSpectrogram, shouldAbort = shouldAbort) }.getOrNull()
         } else {
             if (request.pcmMono.isEmpty()) {

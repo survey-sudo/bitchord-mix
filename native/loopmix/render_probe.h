@@ -27,12 +27,19 @@ namespace bitchord::loopmix {
 struct RenderProbe {
   static constexpr int kTop = 16;
   // One slow block. Order is the QA contract read by EngineQaMetrics.renderProbeFields.
+  // kRingQueuedFrames is ready-played at the block start; kAudioTrackInflightFrames is the writer's
+  // last noted AudioTrack frames in flight (written minus playback head) at the block start, or
+  // kUnknown before the writer has noted one while running.
   enum Field {
     kWallNs, kCpuNs, kEngineFrame, kBlockIndex, kBootNs, kMinorFaults, kMajorFaults, kVoluntary,
-    kInvoluntary, kCpuBefore, kCpuAfter, kNice, kMixState, kDirectFrames, kPreRenderWaits, kFields
+    kInvoluntary, kCpuBefore, kCpuAfter, kNice, kMixState, kDirectFrames, kPreRenderWaits,
+    kRingQueuedFrames, kAudioTrackInflightFrames, kFields
   };
-  // blocks, blocks >= 1.5 ms, blocks >= 3 ms, nice at render-thread start, scheduler policy at start, entries.
-  static constexpr int kHeader = 6;
+  // blocks, blocks >= 1.5 ms, blocks >= 3 ms, nice at render-thread start, scheduler policy at start,
+  // entries, min queued frames in the output ring over the window since the last snapshot (-1 when
+  // none sampled), min AudioTrack frames in flight over the same window (-1 when none noted).
+  // Reading a snapshot resets the two window minima; the other header values are cumulative.
+  static constexpr int kHeader = 8;
   static constexpr int kExport = kHeader + kTop * kFields;
   static constexpr int64_t kUnknown = INT64_MIN;
 
@@ -45,10 +52,22 @@ struct RenderProbe {
 #endif
   }
 
-  void begin(const ContinuousEngine& engine) {
+  /** Writer thread: the latest AudioTrack frames in flight (frames written to the track minus its
+   * playback head), noted only while the track is running. Relaxed atomic store; sampled by the
+   * render thread at each block start. Negative values are ignored. */
+  void noteAudioTrackInflight(int64_t frames) {
+    if (frames >= 0) audioTrackInflight_.store(frames, std::memory_order_relaxed);
+  }
+
+  /** [queuedFrames] is ready-played at this block's start in the output ring. */
+  void begin(const ContinuousEngine& engine, int64_t queuedFrames) {
     frame_ = engine.engineFrame();
     direct_ = int64_t(engine.soloDirectFallbacks());
     waits_ = int64_t(engine.preRenderWaitEvents());
+    queuedAtStart_ = queuedFrames < 0 ? 0 : queuedFrames;
+    updateWindowMin(minQueuedWindow_, queuedAtStart_);
+    inflightAtStart_ = audioTrackInflight_.load(std::memory_order_relaxed);
+    if (inflightAtStart_ >= 0) updateWindowMin(minInflightWindow_, inflightAtStart_);
     before_ = read();
   }
 
@@ -68,6 +87,12 @@ struct RenderProbe {
     out[2] = over3000_.load(std::memory_order_relaxed);
     out[3] = nice_.load(std::memory_order_relaxed);
     out[4] = policy_.load(std::memory_order_relaxed);
+    // Window minima: exchange resets them for the next telemetry window. A sample racing the
+    // exchange may land in either window; the boundary is the snapshot instant, QA evidence only.
+    const int64_t queuedWindow = minQueuedWindow_.exchange(INT64_MAX, std::memory_order_relaxed);
+    const int64_t inflightWindow = minInflightWindow_.exchange(INT64_MAX, std::memory_order_relaxed);
+    out[6] = queuedWindow == INT64_MAX ? -1 : queuedWindow;
+    out[7] = inflightWindow == INT64_MAX ? -1 : inflightWindow;
     int entries = 0;
     for (const Slot& slot : slots_) {
       int64_t* row = out + kHeader + entries * kFields;
@@ -129,7 +154,8 @@ struct RenderProbe {
         wallNs, after.cpuNs - before_.cpuNs, frame_, index, boot, after.minor - before_.minor,
         after.major - before_.major, after.voluntary - before_.voluntary,
         after.involuntary - before_.involuntary, before_.cpu, after.cpu, nice(), engine.liveMix().state,
-        int64_t(engine.soloDirectFallbacks()) - direct_, int64_t(engine.preRenderWaitEvents()) - waits_};
+        int64_t(engine.soloDirectFallbacks()) - direct_, int64_t(engine.preRenderWaitEvents()) - waits_,
+        queuedAtStart_, inflightAtStart_};
     Slot& slot = slots_[smallest_];
     const uint32_t seq = slot.seq.load(std::memory_order_relaxed);
     slot.seq.store(seq + 1, std::memory_order_relaxed);
@@ -140,17 +166,28 @@ struct RenderProbe {
     for (int i = 0; i < kTop; ++i) if (wall_[i] < wall_[smallest_]) smallest_ = i;
   }
 
+  static void updateWindowMin(std::atomic<int64_t>& window, int64_t sample) {
+    int64_t current = window.load(std::memory_order_relaxed);
+    while (sample < current &&
+           !window.compare_exchange_weak(current, sample, std::memory_order_relaxed)) {}
+  }
+
   // Render thread only (successive render threads are joined before the next starts).
   Reading before_;
-  int64_t frame_ = 0, direct_ = 0, waits_ = 0;
+  int64_t frame_ = 0, direct_ = 0, waits_ = 0, queuedAtStart_ = 0, inflightAtStart_ = kUnknown;
   std::array<int64_t, kTop> wall_{};
   int smallest_ = 0;
   // Published.
   std::array<Slot, kTop> slots_{};
   std::atomic<int64_t> blocks_{0}, over1500_{0}, over3000_{0}, nice_{kUnknown}, policy_{kUnknown};
+  // Written by the AudioTrack writer thread, sampled by the render thread at each block start.
+  std::atomic<int64_t> audioTrackInflight_{kUnknown};
+  // Window minima since the last snapshot; mutable so snapshot() can reset them while const.
+  mutable std::atomic<int64_t> minQueuedWindow_{INT64_MAX}, minInflightWindow_{INT64_MAX};
 #else
   void threadStarted() {}
-  void begin(const ContinuousEngine&) {}
+  void noteAudioTrackInflight(int64_t) {}
+  void begin(const ContinuousEngine&, int64_t) {}
   void end(const ContinuousEngine&, int64_t) {}
   int snapshot(int64_t*) const { return 0; }
 #endif
