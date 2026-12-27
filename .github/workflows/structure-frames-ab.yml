@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - name: Build the old and new feature extractors
         run: |
@@ -39,7 +39,7 @@ jobs:
             if (std::fwrite(a.v2.data(), sizeof(double), a.v2.size(), stdout) != a.v2.size()) return 5;
             return std::fflush(stdout) != 0;
           }
-CPP
+          CPP
           flags='-O3 -fno-fast-math -ffp-contract=off -I native/third_party'
           gcc $flags -c native/third_party/pffft/{pffft,pffft_common}.c
           for rev in before after; do
@@ -52,7 +52,7 @@ CPP
       - uses: actions/upload-artifact@v4
         with:
           name: structure-frames
-if-no-files-found: error
+          if-no-files-found: error
           path: |
             before
             after
