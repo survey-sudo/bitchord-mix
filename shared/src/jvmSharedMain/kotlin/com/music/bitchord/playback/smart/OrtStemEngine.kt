@@ -63,6 +63,8 @@ interface StemDsp {
         out2: ByteBuffer?,
         out3: ByteBuffer?,
     ): Boolean
+    /** Frames [from, to) of the output, in order; the whole chunk counts only after its last frame. Needs [POST_DIRECT]. */
+    fun consumeFrames(job: Long, index: Int, from: Int, to: Int, output: ByteBuffer): Boolean = false
     fun residualRatio(job: Long): Double
     fun copyStem(job: Long, stem: Int, channel: Int, out: FloatArray): Boolean
     fun allocate(floats: Int): ByteBuffer?

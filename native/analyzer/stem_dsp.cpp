@@ -468,6 +468,92 @@ void StemJob::EstimateAt(size_t stem, size_t channel, size_t bin, size_t frame,
   *im = mix_im_[channel][bin] * mask;
 }
 
+void StemJob::AddFrame(size_t t, size_t start, size_t valid, std::vector<float> (&re)[3][kStemChannels],
+                       std::vector<float> (&im)[3][kStemChannels], std::vector<float>& frame_out) {
+  // Overlap-add straight into the region accumulators: dividing each
+  // frame's contribution by the window envelope at its position is the
+  // same linear operation torch.istft performs on the summed frames.
+  const long long origin = static_cast<long long>(t * kStemHop) - static_cast<long long>(kHalf);
+  const long long lo = std::max<long long>(0, -origin);
+  const long long hi = std::min<long long>(static_cast<long long>(kStemFft),
+                                           static_cast<long long>(valid) - origin);
+  if (hi <= lo) return;
+  for (size_t k = 0; k < 3; ++k) {
+    for (size_t c = 0; c < kStemChannels; ++c) {
+      stft_->InverseFrame(re[k][c].data(), im[k][c].data(), frame_out.data());
+      float* acc = acc_[k][c] + start;
+      for (long long i = lo; i < hi; ++i) {
+        const size_t q = static_cast<size_t>(origin + i);
+        const size_t p = t * kStemHop + static_cast<size_t>(i);
+        const float env = std::max(envelope_[p], 1e-11f);
+        acc[q] += static_cast<float>(frame_out[static_cast<size_t>(i)] / env * weights_[q] * std_);
+      }
+    }
+  }
+}
+
+bool StemJob::ConsumeFrames(size_t index, size_t from, size_t to, const float* output) {
+  if (output == nullptr || index >= starts_.size() || consumed_[index]) return false;
+  if (config_.layout != Layout::kScnetCac || config_.post != PostFilter::kDirect) return false;
+  if (from >= to || to > config_.frames) return false;
+  if (from == 0 ? slice_chunk_ != -1 : (slice_chunk_ != static_cast<long>(index) || slice_next_ != from)) return false;
+  if (!BuildSegment(index)) return false;
+
+  const size_t valid = segment_valid_;
+  if (from == 0) {
+    slice_chunk_ = static_cast<long>(index);
+    slice_num_ = slice_den_ = 0.0;
+    for (size_t q = 0; q < valid; ++q) weights_[q] = ChunkWeight(starts_, useful_, index, q);
+  }
+  std::vector<float> spec_re[3][kStemChannels];
+  std::vector<float> spec_im[3][kStemChannels];
+  for (size_t k = 0; k < 3; ++k) {
+    for (size_t c = 0; c < kStemChannels; ++c) {
+      spec_re[k][c].assign(kStemBins, 0.0f);
+      spec_im[k][c].assign(kStemBins, 0.0f);
+    }
+  }
+  std::vector<float> frame_out(kStemFft, 0.0f);
+  const size_t width = to - from;
+  const size_t plane = kPlane * width;
+  for (size_t t = from; t < to; ++t) {
+    // The mixture frame again from the audio: the network's input need not outlive its first stage.
+    for (size_t c = 0; c < kStemChannels; ++c) {
+      stft_->ForwardFrame(segment_[c].data(), valid, samples_, t, mix_re_[c].data(), mix_im_[c].data());
+    }
+    for (size_t f = 0; f < kStemBins; ++f) {
+      const size_t cell = f * width + (t - from);
+      std::complex<double> sum0(0.0, 0.0), sum1(0.0, 0.0);
+      for (size_t k = 0; k < kStemCount; ++k) {
+        std::complex<double> y[kStemChannels];
+        for (size_t c = 0; c < kStemChannels; ++c) {
+          const float* re = output + (kScnetSourceOf[k] * kStemChannels + c) * 2 * plane + cell;
+          y[c] = std::complex<double>(re[0], re[plane]);
+          if (k < 3) {
+            spec_re[k][c][f] = static_cast<float>(y[c].real());
+            spec_im[k][c][f] = static_cast<float>(y[c].imag());
+          }
+        }
+        sum0 += y[0];
+        sum1 += y[1];
+      }
+      const std::complex<double> x0(mix_re_[0][f], mix_im_[0][f]);
+      const std::complex<double> x1(mix_re_[1][f], mix_im_[1][f]);
+      slice_num_ += std::norm(x0 - sum0) + std::norm(x1 - sum1);
+      slice_den_ += std::norm(x0) + std::norm(x1);
+    }
+    AddFrame(t, starts_[index], valid, spec_re, spec_im, frame_out);
+  }
+  slice_next_ = to;
+  if (to == config_.frames) {
+    residual_num_ += slice_num_;
+    residual_den_ += slice_den_;
+    consumed_[index] = true;
+    slice_chunk_ = -1;
+  }
+  return true;
+}
+
 bool StemJob::ConsumeChunk(size_t index, const float* input, float* const* outputs) {
   if (input == nullptr || outputs == nullptr || index >= starts_.size()) return false;
   for (size_t b = 0; b < output_buffers(); ++b) {
@@ -598,26 +684,7 @@ bool StemJob::ConsumeChunk(size_t index, const float* input, float* const* outpu
       }
     }
 
-    // Overlap-add straight into the region accumulators: dividing each
-    // frame's contribution by the window envelope at its position is the
-    // same linear operation torch.istft performs on the summed frames.
-    const long long origin = static_cast<long long>(t * kStemHop) - static_cast<long long>(kHalf);
-    const long long lo = std::max<long long>(0, -origin);
-    const long long hi = std::min<long long>(static_cast<long long>(kStemFft),
-                                             static_cast<long long>(valid) - origin);
-    if (hi <= lo) continue;
-    for (size_t k = 0; k < 3; ++k) {
-      for (size_t c = 0; c < kStemChannels; ++c) {
-        stft_->InverseFrame(spec_re[k][c].data(), spec_im[k][c].data(), frame_out.data());
-        float* acc = acc_[k][c] + start;
-        for (long long i = lo; i < hi; ++i) {
-          const size_t q = static_cast<size_t>(origin + i);
-          const size_t p = t * kStemHop + static_cast<size_t>(i);
-          const float env = std::max(envelope_[p], 1e-11f);
-          acc[q] += static_cast<float>(frame_out[static_cast<size_t>(i)] / env * weights_[q] * std_);
-        }
-      }
-    }
+    AddFrame(t, start, valid, spec_re, spec_im, frame_out);
   }
   residual_num_ += residual_num;
   residual_den_ += residual_den;

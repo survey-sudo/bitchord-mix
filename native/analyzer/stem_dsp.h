@@ -188,6 +188,13 @@ class StemJob {
   bool PrepareChunk(size_t index, float* input);
   /** `outputs` has output_buffers() entries; may be modified in place. */
   bool ConsumeChunk(size_t index, const float* input, float* const* outputs);
+  /**
+   * ConsumeChunk for a network that hands over its output in time slices: frames [from, to) as planar
+   * [16, bins, to - from]. In order and once each, from 0 to config.frames; anything else is refused, and the
+   * chunk counts as consumed only after its last frame. Same samples as ConsumeChunk, bit for bit. Only for
+   * kScnetCac with PostFilter::kDirect: the Wiener filter needs every frame before the first.
+   */
+  bool ConsumeFrames(size_t index, size_t from, size_t to, const float* output);
   /** True once every chunk was consumed (or the region is silent). */
   bool complete() const;
 
@@ -206,6 +213,8 @@ class StemJob {
   StemJob() = default;
   bool BuildSegment(size_t index);
   void MixAt(size_t frame, const float* input);
+  void AddFrame(size_t frame, size_t start, size_t valid, std::vector<float> (&re)[3][kStemChannels],
+                std::vector<float> (&im)[3][kStemChannels], std::vector<float>& frame_out);
   void EstimateAt(size_t stem, size_t channel, size_t bin, size_t frame,
                   float* const* outputs, double* re, double* im) const;
 
@@ -228,6 +237,10 @@ class StemJob {
   std::vector<float> mix_re_[kStemChannels];
   std::vector<float> mix_im_[kStemChannels];
   std::vector<float> weights_;
+  long slice_chunk_ = -1;   // the chunk ConsumeFrames is inside, or -1
+  size_t slice_next_ = 0;   // its next frame
+  double slice_num_ = 0.0;
+  double slice_den_ = 0.0;
   double residual_num_ = 0.0;
   double residual_den_ = 0.0;
 };
