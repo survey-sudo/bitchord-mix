@@ -81,14 +81,16 @@ static Result run(const std::vector<float>& left, const std::vector<float>& righ
   auto job = StemJob::Create(left.data(), right.data(), left.size(), config);
   if (!job) return result;
   result.chunks = job->chunk_count();
-  std::vector<float> input(job->input_floats(), 0.0f);
-  std::vector<std::vector<float>> outputs(job->output_buffers(), std::vector<float>(job->output_floats(), 0.0f));
-  std::vector<float*> pointers;
-  for (auto& o : outputs) pointers.push_back(o.data());
-  for (size_t i = 0; i < job->chunk_count(); ++i) {
-    if (!job->PrepareChunk(i, input.data())) return result;
-    fake_network(*job, config.layout, input, outputs, config.frames);
-    if (!job->ConsumeChunk(i, input.data(), pointers.data())) return result;
+  {  // As in OrtStemEngine, no input or output buffer survives into CopyStem.
+    std::vector<float> input(job->input_floats(), 0.0f);
+    std::vector<std::vector<float>> outputs(job->output_buffers(), std::vector<float>(job->output_floats(), 0.0f));
+    std::vector<float*> pointers;
+    for (auto& o : outputs) pointers.push_back(o.data());
+    for (size_t i = 0; i < job->chunk_count(); ++i) {
+      if (!job->PrepareChunk(i, input.data())) return result;
+      fake_network(*job, config.layout, input, outputs, config.frames);
+      if (!job->ConsumeChunk(i, input.data(), pointers.data())) return result;
+    }
   }
   for (size_t k = 0; k < kStemCount; ++k) {
     for (size_t c = 0; c < kStemChannels; ++c) {

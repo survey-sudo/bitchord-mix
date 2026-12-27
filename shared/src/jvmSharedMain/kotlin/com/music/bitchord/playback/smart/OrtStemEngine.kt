@@ -158,8 +158,6 @@ class OrtStemEngine(
         var job = 0L
         var qaNativeBeforeCreateKb = -1L
         var qaNativeAfterCreateKb = -1L
-        var input: ByteBuffer? = null
-        val outputs = arrayOfNulls<ByteBuffer>(4)
         try {
             if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
             qaNativeBeforeCreateKb = qaNativeHeapKb()
@@ -182,31 +180,41 @@ class OrtStemEngine(
                 val cell = StemDsp.BINS.toLong() * spec.frames
                 val inShape = longArrayOf(1, inFloats / cell, StemDsp.BINS.toLong(), spec.frames.toLong())
                 val outShape = longArrayOf(1, outFloats / cell, StemDsp.BINS.toLong(), spec.frames.toLong())
-                val inBuffer = dsp.allocate(inFloats)?.order(ByteOrder.nativeOrder()) ?: return null
-                input = inBuffer
-                for (b in 0 until buffers) {
-                    outputs[b] = dsp.allocate(outFloats)?.order(ByteOrder.nativeOrder()) ?: return null
-                }
-                val environment = OrtEnvironment.getEnvironment()
-                for (index in 0 until chunks) {
-                    AudioCriticalWindow.awaitIfCritical { shouldStop() || releasePending }
-                    if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
-                    val chunkStarted = System.currentTimeMillis()
-                    if (!dsp.prepareChunk(job, index, inBuffer)) return null
-                    // A fresh FloatBuffer view per tensor (see VocalTracker on Android's
-                    // missing covariant Buffer overrides): never rewind/position a view.
-                    OnnxTensor.createTensor(environment, inBuffer.asFloatBuffer(), inShape).use { tensor ->
-                        for (b in 0 until buffers) {
-                            AudioCriticalWindow.awaitIfCritical { shouldStop() || releasePending }
-                            if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
-                            if (!runInto(environment, active[b], tensor, outputs[b]!!, outShape, outFloats, arenaShrinkageEntry(files[b].name)) { shouldStop() || releasePending }) return null
-                        }
+                val outputs = arrayOfNulls<ByteBuffer>(4)
+                val inBuffer = dsp.allocate(inFloats) ?: return null
+                try {
+                    inBuffer.order(ByteOrder.nativeOrder())
+                    for (b in 0 until buffers) {
+                        val buffer = dsp.allocate(outFloats) ?: return null
+                        outputs[b] = buffer
+                        buffer.order(ByteOrder.nativeOrder())
                     }
-                    // Native inference has now returned and closed its tensors. A superseded
-                    // pass can skip costly postprocessing without freeing a live native owner.
-                    if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
-                    if (!dsp.consumeChunk(job, index, inBuffer, outputs[0], outputs[1], outputs[2], outputs[3])) return null
-                    AnalysisLog.warn("stem chunk ${index + 1}/$chunks (${spec.id}) in ${System.currentTimeMillis() - chunkStarted}ms")
+                    val environment = OrtEnvironment.getEnvironment()
+                    for (index in 0 until chunks) {
+                        AudioCriticalWindow.awaitIfCritical { shouldStop() || releasePending }
+                        if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
+                        val chunkStarted = System.currentTimeMillis()
+                        if (!dsp.prepareChunk(job, index, inBuffer)) return null
+                        // A fresh FloatBuffer view per tensor (see VocalTracker on Android's
+                        // missing covariant Buffer overrides): never rewind/position a view.
+                        OnnxTensor.createTensor(environment, inBuffer.asFloatBuffer(), inShape).use { tensor ->
+                            for (b in 0 until buffers) {
+                                AudioCriticalWindow.awaitIfCritical { shouldStop() || releasePending }
+                                if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
+                                if (!runInto(environment, active[b], tensor, outputs[b]!!, outShape, outFloats, arenaShrinkageEntry(files[b].name)) { shouldStop() || releasePending }) return null
+                            }
+                        }
+                        // Native inference has now returned and closed its tensors. A superseded
+                        // pass can skip costly postprocessing without freeing a live native owner.
+                        if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
+                        if (!dsp.consumeChunk(job, index, inBuffer, outputs[0], outputs[1], outputs[2], outputs[3])) return null
+                        AnalysisLog.warn("stem chunk ${index + 1}/$chunks (${spec.id}) in ${System.currentTimeMillis() - chunkStarted}ms")
+                    }
+                } finally {
+                    // consumeChunk accumulates into the job. Drop the tensors' backing
+                    // buffers (74 MiB for SCNet) before copying eight PCM channels.
+                    dsp.free(inBuffer)
+                    for (buffer in outputs) buffer?.let { dsp.free(it) }
                 }
             }
             val n = left.size
@@ -227,8 +235,6 @@ class OrtStemEngine(
             return null
         } finally {
             if (job != 0L) dsp.destroyJob(job)
-            input?.let { dsp.free(it) }
-            for (buffer in outputs) buffer?.let { dsp.free(it) }
             if (job != 0L) {
                 runCatching {
                     AnalysisLog.warn(
