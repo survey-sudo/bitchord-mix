@@ -191,16 +191,16 @@ android {
         }
         create("qa") {
             dimension = "env"
-            // Capture-QA flavor for the test/m6-qa-capture branch only (see
-            // scratch/m6-vc169b/QA-BUILD.md): same applicationId and release
-            // signing as prod so it installs -r over the installed vc169 with
-            // its data/library intact, at vc170 so the upgrade is accepted.
-            // Root bitchordVersionCode stays 169 — prod is unaffected; only
-            // this flavor overrides. The release build type keeps it
+            // Capture-QA flavor: same applicationId and release signing as prod
+            // so it installs -r over the installed build with library intact.
+            // Override versionCode above root bitchordVersionCode when prod has
+            // moved on and phone QA still needs the capture receiver (-qa).
+            // Root bitchordVersionCode is unchanged; only this flavor overrides.
+            // The release build type keeps it
             // non-debuggable (assembleQaRelease); src/qaRelease adds exactly
             // one DUMP-gated receiver and no DEVCTL.
             applicationId = "com.music.bitchord.loopfix"
-            versionCode = 170
+            versionCode = 174
             versionNameSuffix = "-qa"
             resValue("string", "app_name", "BitChord QA Capture")
             externalNativeBuild {
