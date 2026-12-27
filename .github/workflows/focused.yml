@@ -30,13 +30,10 @@ jobs:
       - name: Keep the report
         if: always()
         run: cp -r app/build/test-results /tmp/fixed || true
-      - name: Stepped head, first version of the fix (20 and 180 ms must fail)
+      - name: Alignment tests, twice more
         if: always()
         run: |
-          set -uo pipefail
-          git fetch -q --unshallow origin
-          git checkout -q b21c18645 -- app/src/main/java/com/music/bitchord/playback/engine
-          if ./gradlew :app:testEngineTransport --tests '*EngineEntryCoordinatorTest.steppedPlaybackHead*' --max-workers=2 --no-daemon --continue; then echo "::warning::the first version passed"; fi
+          for i in 1 2; do ./gradlew :app:testEngineTransport --rerun --tests '*EngineEntryCoordinatorTest.*lign*' --tests '*EngineEntryCoordinatorTest.*atency*' --max-workers=2 --no-daemon || r=1; cp -r app/build/test-results /tmp/fixed/again$i; done; exit ${r:-0}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
