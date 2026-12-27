@@ -1264,7 +1264,10 @@ class EngineDeterministicReplayTest {
         private fun settingsYield(setting: String) {
             val name = setting.removeSuffix("@mix")
             val p = e
-            if (p.playbackState != Player.STATE_READY) listen(10)
+            // A seek just before this may still be decoding on a busy machine. Wait for it on the real clock:
+            // skipping here would skip the injected fault too, and the detector would get the blame.
+            var wait = 0
+            while (violation == null && p.playbackState != Player.STATE_READY && wait++ < 100) listenTerminal(1)
             if (violation != null || p.playbackState != Player.STATE_READY) { trace.addLast("settings yield skipped: not ready"); return }
             if (setting.endsWith("@mix")) intoMix()
             if (violation != null) return
@@ -1373,7 +1376,7 @@ class EngineDeterministicReplayTest {
 
         private fun listen(n: Int) { repeat(n) { if (violation == null) tick() } }
 
-        /** Terminal ticks only ([finish]): the same count as [listen], paced on the real clock while buffering. */
+        /** The same count as [listen], paced on the real clock while buffering. For [finish] and [settingsYield]. */
         private fun listenTerminal(n: Int) {
             repeat(n) { if (violation == null) { e.paceWhileBuffering(TICK_MS); tick() } }
         }
