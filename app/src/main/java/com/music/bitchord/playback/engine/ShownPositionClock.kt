@@ -12,9 +12,14 @@ internal data class AudioPresentation(
     val incomingFrames: Long,
     val wallNanos: Long,
     val queuedFrames: Long,
-    /** The head frame that left the speaker at [heardAtNanos] ([System.nanoTime]). Smooth where the head moves in device steps. */
+    /**
+     * The head frame that left the speaker at [heardAtNanos] ([System.nanoTime]). Smooth where the head moves in
+     * device steps, so it may pass [headFrames]. Below the output's start frame until the audio after a flush sounds.
+     */
     val heardFrames: Long = headFrames,
     val heardAtNanos: Long = 0L,
+    /** False when no timestamp was available and [heardFrames] is the stepped head minus the reported latency. */
+    val heardFromTimestamp: Boolean = false,
 )
 
 /**
