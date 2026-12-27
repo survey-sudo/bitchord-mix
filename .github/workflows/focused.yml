@@ -30,13 +30,13 @@ jobs:
       - name: Keep the report
         if: always()
         run: cp -r app/build/test-results /tmp/fixed || true
-      - name: Stepped head, old alignment (must fail)
+      - name: Stepped head, first version of the fix (20 and 180 ms must fail)
         if: always()
         run: |
           set -uo pipefail
-          git fetch -q --depth=2 origin test/stems-low-memory
-          git checkout -q FETCH_HEAD -- app/src/main/java/com/music/bitchord/playback/engine/EngineEntryCoordinator.kt app/src/main/java/com/music/bitchord/playback/PlaybackService.kt
-          if ./gradlew :app:testEngineTransport --tests '*EngineEntryCoordinatorTest.steppedPlaybackHeadStillAlignsMidSong' --max-workers=2 --no-daemon; then echo "::warning::the old alignment passed"; fi
+          git fetch -q --unshallow origin
+          git checkout -q b21c18645 -- app/src/main/java/com/music/bitchord/playback/engine
+          if ./gradlew :app:testEngineTransport --tests '*EngineEntryCoordinatorTest.steppedPlaybackHead*' --max-workers=2 --no-daemon --continue; then echo "::warning::the first version passed"; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
