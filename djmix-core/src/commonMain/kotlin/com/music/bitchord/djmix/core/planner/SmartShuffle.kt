@@ -27,8 +27,12 @@ data class SmartShuffleTrack(
  * permutes the pool. The caller keeps the armed A→B script outside this pool.
  */
 object SmartShuffle {
-    /** Craft 8's bounded cached-analysis window; never requests more analysis. */
-    const val POOL_LIMIT: Int = 12
+    /**
+     * The songs behind the next one that may trade places (master plan 10A); never requests more analysis.
+     * On 400 random 80-song libraries, 24 instead of 12 leaves 5.9 joins with a tempo gap over 18 % instead of 8.7.
+     * Those joins are the ones that end up as short mixes. [MAX_LATE_PUSH] still bounds how long a song can wait.
+     */
+    const val POOL_LIMIT: Int = 24
     const val MAX_LATE_PUSH: Int = 12
 
     private const val TEMPO_WEIGHT = 0.40

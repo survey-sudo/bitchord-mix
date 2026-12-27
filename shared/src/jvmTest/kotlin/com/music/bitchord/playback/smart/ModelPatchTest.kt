@@ -61,6 +61,9 @@ class ModelPatchTest {
         target.delete()
         assertEquals(target.absolutePath, split.pathFor(original.path))
         assertContentEquals(wanted, target.readBytes())
+        split.discard()
+        assertFalse(target.exists())
+        assertEquals(target.absolutePath, split.pathFor(original.path))
     }
 
     @Test fun anythingUnexpectedKeepsTheOriginalModel() {

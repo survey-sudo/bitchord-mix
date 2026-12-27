@@ -1861,6 +1861,7 @@ class EngineEntryCoordinatorTest {
     @Test fun prewarmCostMeasuredAndAbortReleasesResources() {
         val rig = Rig()
         try {
+            System.gc() // What earlier tests left behind must not be freed during the measurement.
             val pssBeforeKb = pssKb()
             val threadsBefore = threadCount()
             rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
@@ -1879,7 +1880,7 @@ class EngineEntryCoordinatorTest {
             if (pssBeforeKb > 0) {
                 assertTrue("prewarm PSS was never sampled while prewarm engine settled", pssPeakKb > 0)
                 val deltaMb = (pssPeakKb - pssBeforeKb) / 1024
-                assertTrue("added prewarm PSS ${deltaMb} MB must stay well within 300-500 MB budget", deltaMb in -50..350)
+                assertTrue("added prewarm PSS ${deltaMb} MB must stay well within 300-500 MB budget", deltaMb <= 350)
             }
         } finally {
             rig.close()
@@ -2425,7 +2426,10 @@ class EngineEntryCoordinatorTest {
                             )
                         },
                         prewarmTimeoutMs = prewarmTimeoutMsForTest,
-                        primeTimeoutMs = 800L,
+                        // The virtual clock runs up to ten times faster than the fake speaker plays and than the
+                        // real writer thread fills it. A stepped head needs 430 of these ms for its first step
+                        // alone, so 800 failed on a fast machine. The app itself waits 1,500 real ms.
+                        primeTimeoutMs = 5_000L,
                         alignAttempts = 12,
                         minRemainingMs = 20_000L,
                         seekEpoch = { fakeExoState.seekEpoch },

@@ -246,13 +246,15 @@ Actions. Verify the task names for the selected variant before use.
 - For read-only research and tool-call subagents use provider `muse`, model
   `muse-ember-1.1`, reasoning `max`. The lead owns analysis and integration.
 
-- Owner's list for new subagents and delegates (2026-12-13, until changed):
-  `antigravity/gemini-4-neon` (the powerful worker),
-  `antigravity/gemini-4-hydrogen`, and
-  `claudeAgent/claude-sonnet-5-5`.
-  Use the models above for reasoning-heavy implementation work.
-  Verify the ID and effort with the orchestrator before use. Leave delegates
-  already running at the time of this preference change alone.
+- Owner's list for new subagents and delegates (2026-12-27, until changed). Never use
+  Gemini models.
+  - `muse/muse-ember-1.1`, also for reviews and bounded implementation work
+  - DeepSeek through AgentRouter: provider `acpRegistry_dsh_agentrouter`, model
+    `["agentrouter","deepseek-v4.1-flash"]`
+  - Composer 2.5
+  - `claudeAgent/claude-sonnet-5-5`
+
+  Verify the ID and effort with the orchestrator before use.
 - Listening: the owner's ears decide. A model may pre-screen renders only after a
   one-clip probe with known content proves sound reaches it; as of 2026-12-09 no
   delegated model has passed one. Do not run local models, Whisper, or other ASR for
