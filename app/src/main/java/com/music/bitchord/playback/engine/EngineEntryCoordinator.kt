@@ -316,28 +316,36 @@ internal class EngineMidSongSwitch(
             it.soundedFrames >= HEARD_SETTLE_FRAMES &&
                 (it.fromTimestamp || !awaitTimestamp || it.soundedFrames >= OutputBuffering.LATENCY_STRETCH_FRAMES)
         }
-        waitForSignal(primeTimeoutMs, next, exo) { usable() != null || stopped() }
         val seen = ArrayList<Double>()
         var fromTimestamp = false
-        for (poll in 0 until MAX_HEARD_POLLS) {
+        var firstSeenAt = 0L
+        // A slow start or a long output delay is no failure: only an output that stops moving is.
+        var stretch = -1L
+        var lastMoveMs = System.currentTimeMillis()
+        while (true) {
             if (stopped()) return null
+            val nowMs = System.currentTimeMillis()
+            val played = next.outputStretchFrames
+            if (played != stretch) { stretch = played; lastMoveMs = nowMs }
+            if (nowMs - lastMoveMs >= primeTimeoutMs || played > MAX_MEASURE_FRAMES) return null
             val reading = usable()
             if (reading != null) {
                 val offset = reading.positionMs - exo.currentPosition
                 if (reading.fromTimestamp != fromTimestamp) seen.clear()
                 fromTimestamp = reading.fromTimestamp
+                if (seen.isEmpty()) firstSeenAt = played
                 seen += offset
-                if (fromTimestamp && seen.size >= TIMESTAMP_READINGS) {
+                if (fromTimestamp && seen.size >= MIN_READINGS) {
                     seen.sort()
                     return seen[seen.size / 2].roundToLong()
                 }
-                // A stepped head is right just after each step and falls behind until the next: over a
-                // few steps, the furthest-ahead reading is the true one.
-                if (!fromTimestamp && seen.size >= HEAD_READINGS) return seen.max().roundToLong()
+                // A stepped head is right just after each step and falls behind until the next: over
+                // two steps, the furthest-ahead reading is the true one.
+                if (!fromTimestamp && seen.size >= MIN_READINGS &&
+                    played - firstSeenAt >= OutputBuffering.MAX_HEAD_STEP_FRAMES) return seen.max().roundToLong()
             }
             waitForSignal(8L, next, exo) { false }
         }
-        return null
     }
 
     private companion object {
@@ -348,10 +356,9 @@ internal class EngineMidSongSwitch(
         const val TIGHT_ALIGN_ATTEMPTS = 5
         /** The first frames after a flush carry unsettled timestamps. */
         const val HEARD_SETTLE_FRAMES = 2_400L
-        const val TIMESTAMP_READINGS = 5
-        /** 8 ms apart: over two 43 ms head steps. */
-        const val HEAD_READINGS = 13
-        const val MAX_HEARD_POLLS = 100
+        const val MIN_READINGS = 5
+        /** 3 s of output without a usable reading: give up. */
+        const val MAX_MEASURE_FRAMES = 144_000L
     }
 
     private fun valid(exo: ExoPlayer, item: MediaItem, startSeekEpoch: Long): Boolean =
