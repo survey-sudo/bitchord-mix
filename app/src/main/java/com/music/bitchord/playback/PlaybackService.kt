@@ -1244,19 +1244,56 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun yieldEngineForSettings(then: (() -> Unit)? = null) {
         val live = engine ?: return
-        val refusal = engineSettingsRefusal(
-            automixOn = AppSettings.smartFadeEnabled.value,
-            bitPerfectOff = AppSettings.bitPerfectMode.value == BitPerfectMode.OFF,
-            speedUnity = AppSettings.playbackSpeed.value == 1f,
-            skipSilenceOff = !AppSettings.skipSilence.value,
-            karaokeOff = !AppSettings.karaokeEnabled.value,
-        )
+        val refusal = settingsRefusal()
         when (engineSettingsYield(refusal, live.transitionCommitted())) {
             SettingsYield.STAY -> Unit
             SettingsYield.AT_BOUNDARY ->
                 android.util.Log.i("BitChordEngine", "settings yield deferred to handover reason=$refusal")
-            SettingsYield.NOW -> yieldEngineToExo("setting_changed($refusal)", then)
+            SettingsYield.NOW -> {
+                if (then != null) settingsYieldThen = then
+                if (settingsYieldJob?.isActive == true) return
+                settingsYieldJob = scope.launch {
+                    val loaded = preloadExoUnder(live)
+                    val after = settingsYieldThen
+                    settingsYieldThen = null
+                    if (engine !== live) { if (engine == null) after?.invoke(); return@launch }
+                    // The setting may have been put back, or a mix may have started, while it loaded.
+                    val now = settingsRefusal()
+                    if (engineSettingsYield(now, live.transitionCommitted()) == SettingsYield.NOW) {
+                        yieldEngineToExo("setting_changed($now)", after)
+                    } else if (loaded != null && player === loaded) {
+                        loaded.stop()
+                        loaded.clearMediaItems()
+                    }
+                }
+            }
         }
+    }
+
+    private fun settingsRefusal() = engineSettingsRefusal(
+        automixOn = AppSettings.smartFadeEnabled.value,
+        bitPerfectOff = AppSettings.bitPerfectMode.value == BitPerfectMode.OFF,
+        speedUnity = AppSettings.playbackSpeed.value == 1f,
+        skipSilenceOff = !AppSettings.skipSilence.value,
+        karaokeOff = !AppSettings.karaokeEnabled.value,
+    )
+
+    private var settingsYieldJob: Job? = null
+    private var settingsYieldThen: (() -> Unit)? = null
+
+    /** Loads the engine's queue into the silent ExoPlayer while the engine goes on playing, so a hand-back
+     * the listener asked for does not wait for the song to load (0.4 to 0.8 s of silence on the M6).
+     * Bounded: after [ENGINE_PRELOAD_MS] the hand-back goes ahead and loads as it always did. */
+    private suspend fun preloadExoUnder(live: EnginePlayer): ExoPlayer? {
+        val exo = player ?: return null
+        if (crossfade?.isTransitioning() == true) return null
+        exo.playWhenReady = false
+        exo.setMediaItems((0 until live.mediaItemCount).map(live::getMediaItemAt), live.currentMediaItemIndex, live.currentPosition)
+        exo.prepare()
+        withTimeoutOrNull(ENGINE_PRELOAD_MS) {
+            while (engine === live && exo.playbackState == Player.STATE_BUFFERING) delay(20)
+        }
+        return exo
     }
 
     /** Runs [block] once ExoPlayer, just handed the queue, has prepared it (the smooth version swap
@@ -1299,7 +1336,10 @@ class PlaybackService : MediaLibraryService() {
         current.removeListener(playbackListener)
         exo.repeatMode = current.repeatMode
         exo.volume = current.volume
-        exo.setMediaItems(queue, index, position)
+        // Already loaded by [preloadExoUnder]: a seek inside its buffer, not a second load.
+        if (exo.playbackState == Player.STATE_READY && exo.mediaItemCount == queue.size &&
+            queue.indices.all { exo.getMediaItemAt(it) == queue[it] }) exo.seekTo(index, position)
+        else exo.setMediaItems(queue, index, position)
         snapshotQueuedMediaItems(exo)
         engine = null
         engineDsp = null
@@ -13347,6 +13387,8 @@ class PlaybackService : MediaLibraryService() {
         const val RETURN_TO_EXO_RETRIES = 40
         const val RETURN_TO_EXO_RETRY_MS = 50L
         const val ENGINE_HANDBACK_READY_MS = 3_000L
+        /** Longest a settings change waits for ExoPlayer to load under the playing engine. */
+        const val ENGINE_PRELOAD_MS = 1_500L
         const val ENGINE_REFUSED_MAX = 64
         /** Fresh-boundary grace so an async tapeRefusal check does not lose to ExoPlayer reaching positionMs=0. */
         const val ENGINE_ENTRY_AUDIBLE_GRACE_MS = ENGINE_ENTRY_DIRECT_GRACE_MS
