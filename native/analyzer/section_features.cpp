@@ -1,6 +1,7 @@
 #include "section_features.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "analysis_fft.h"
@@ -57,11 +58,55 @@ std::vector<float> SectionFeaturesImpl(SampleAt sample_at, size_t size, double s
   static const auto bands = Bands();
   const size_t frames = size / kHop + 1;
 
-  // Running sums over time, so any stretch of a beat averages in one subtraction.
-  std::vector<double> sums((frames + 1) * kSectionMels);
+  const size_t count = beats.size();
+  std::vector<double> gaps(count - 1);
+  for (size_t i = 0; i + 1 < count; ++i) gaps[i] = beats[i + 1] - beats[i];
+  std::sort(gaps.begin(), gaps.end());
+  const double typical = (gaps[(gaps.size() - 1) / 2] + gaps[gaps.size() / 2]) / 2;
+  const auto frame_at = [](double seconds) {
+    return static_cast<long long>(std::nearbyint(seconds * kSectionSampleRate / kHop));
+  };
+  // Each half-beat only reads the cumulative spectrum at its two boundaries.
+  // Keep the starting sum in the result row itself, then replace it with the
+  // mean at the end. Rounding and clamping can make intervals overlap.
+  struct Boundary {
+    size_t frame, offset, width;  // width == 0 marks a start
+  };
+  std::vector<Boundary> boundaries;
+  boundaries.reserve(4 * count);
+  const auto last = static_cast<long long>(frames);
+  for (size_t b = 0; b < count; ++b) {
+    const double from = beats[b], to = b + 1 < count ? beats[b + 1] : beats[b] + typical;
+    const double edge[3] = {from, (from + to) / 2, to};
+    for (size_t half = 0; half < 2; ++half) {
+      const auto raw = frame_at(edge[half]);
+      const auto a = std::clamp(raw, 0LL, last - 1);
+      const auto z = std::max(std::clamp(std::max(frame_at(edge[half + 1]), raw + 1), 1LL, last), a + 1);
+      const size_t offset = b * kSectionWidth + half * kSectionMels;
+      boundaries.push_back({static_cast<size_t>(a), offset, 0});
+      boundaries.push_back({static_cast<size_t>(z), offset, static_cast<size_t>(z - a)});
+    }
+  }
+  std::sort(boundaries.begin(), boundaries.end(), [](const Boundary& a, const Boundary& b) {
+    return a.frame < b.frame;
+  });
+
+  std::array<double, kSectionMels> sums{};
+  std::vector<double> mean(count * kSectionWidth);
   dsp::RealFft fft(kFft);
   std::vector<float> power(kFft / 2 + 1);
-  for (size_t frame = 0; frame < frames; ++frame) {
+  auto next = boundaries.begin();
+  for (size_t frame = 0; frame <= frames; ++frame) {
+    while (next != boundaries.end() && next->frame == frame) {
+      double* row = mean.data() + next->offset;
+      if (next->width == 0) {
+        std::copy(sums.begin(), sums.end(), row);
+      } else {
+        for (size_t m = 0; m < kSectionMels; ++m) row[m] = (sums[m] - row[m]) / next->width;
+      }
+      ++next;
+    }
+    if (next == boundaries.end()) break;
     const auto start = static_cast<std::ptrdiff_t>(frame * kHop) - kFft / 2;
     float* const input = fft.Input();
     for (int i = 0; i < kFft; ++i) {
@@ -76,33 +121,13 @@ std::vector<float> SectionFeaturesImpl(SampleAt sample_at, size_t size, double s
     for (size_t m = 0; m < kSectionMels; ++m) {
       double sum = 0;
       for (size_t i = 0; i < bands[m].weights.size(); ++i) sum += bands[m].weights[i] * power[bands[m].first + i];
-      sums[(frame + 1) * kSectionMels + m] = sums[frame * kSectionMels + m] + sum;
+      sums[m] += sum;
     }
   }
 
-  const size_t count = beats.size();
-  std::vector<double> gaps(count - 1);
-  for (size_t i = 0; i + 1 < count; ++i) gaps[i] = beats[i + 1] - beats[i];
-  std::sort(gaps.begin(), gaps.end());
-  const double typical = (gaps[(gaps.size() - 1) / 2] + gaps[gaps.size() / 2]) / 2;
-  const auto frame_at = [](double seconds) {
-    return static_cast<long long>(std::nearbyint(seconds * kSectionSampleRate / kHop));
-  };
-  std::vector<double> mean(count * kSectionWidth), loud(count);
-  const auto last = static_cast<long long>(frames);
+  std::vector<double> loud(count);
   for (size_t b = 0; b < count; ++b) {
-    const double from = beats[b], to = b + 1 < count ? beats[b + 1] : beats[b] + typical;
-    const double edge[3] = {from, (from + to) / 2, to};
-    for (size_t half = 0; half < 2; ++half) {
-      const auto raw = frame_at(edge[half]);
-      const auto a = std::clamp(raw, 0LL, last - 1);
-      const auto z = std::max(std::clamp(std::max(frame_at(edge[half + 1]), raw + 1), 1LL, last), a + 1);
-      for (size_t m = 0; m < kSectionMels; ++m) {
-        const double value = (sums[z * kSectionMels + m] - sums[a * kSectionMels + m]) / static_cast<double>(z - a);
-        mean[b * kSectionWidth + half * kSectionMels + m] = value;
-        loud[b] += value;
-      }
-    }
+    for (size_t i = 0; i < kSectionWidth; ++i) loud[b] += mean[b * kSectionWidth + i];
   }
   std::sort(loud.begin(), loud.end());
   const double at = 0.9 * static_cast<double>(count - 1);

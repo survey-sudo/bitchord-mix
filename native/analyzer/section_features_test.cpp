@@ -19,7 +19,6 @@
 #endif
 
 using bitchord::smart::SectionFeatures;
-using bitchord::smart::kSectionMels;
 using bitchord::smart::kSectionSampleRate;
 using bitchord::smart::kSectionWidth;
 
@@ -130,16 +129,10 @@ int main() {
   }
 
   // 6. Full 480 s track at 22,050 Hz: exact shape, finiteness, range, dynamic
-  //    variation, bounded prefix-sum memory, and reasonable runtime.
+  //    variation, bounded peak memory growth, and reasonable runtime.
   {
     constexpr size_t kDurationSec = 480;
-    constexpr size_t kHop = 1024;
     const size_t n = static_cast<size_t>(kSectionSampleRate) * kDurationSec;
-    const size_t expected_frames = n / kHop + 1;
-    const size_t prefix_sum_bytes = (expected_frames + 1) * kSectionMels * sizeof(double);
-    check(prefix_sum_bytes < 16ULL * 1024ULL * 1024ULL,
-          "480 s prefix-sum table stays under 16 MiB");
-
     const std::vector<float> pcm = synthetic_song(n);
     const std::vector<double> beats = uniform_beats(static_cast<double>(kDurationSec), 0.5);
     const uint64_t rss_before = rss_bytes();
@@ -151,9 +144,11 @@ int main() {
         std::chrono::duration<double, std::milli>(t1 - t0).count();
     const double rss_delta_mb =
         rss_after > rss_before ? static_cast<double>(rss_after - rss_before) / (1024.0 * 1024.0) : 0.0;
-    std::printf("info 480s: samples=%zu beats=%zu prefix=%.2f MiB elapsed=%.1f ms rss_delta=%.2f MiB\n",
-                n, beats.size(), static_cast<double>(prefix_sum_bytes) / (1024.0 * 1024.0),
-                elapsed_ms, rss_delta_mb);
+    std::printf("info 480s: samples=%zu beats=%zu elapsed=%.1f ms rss_delta=%.2f MiB\n",
+                n, beats.size(), elapsed_ms, rss_delta_mb);
+    if (rss_before != 0 && rss_after != 0) {
+      check(rss_delta_mb < 16.0, "480 s peak RSS growth stays under 16 MiB");
+    }
 
     check(out.size() == beats.size() * kSectionWidth,
           "480 s output length is beats.size() * kSectionWidth");
