@@ -6,8 +6,11 @@ Runs under standard Python 3 (stdlib only, zero third-party packages required).
 
 from __future__ import annotations
 
+import array
 import math
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -217,7 +220,7 @@ def _render_equal_power(
     return tr_l, tr_r
 
 
-class VerifyPcmIndependentTest(unittest.TestCase):
+class VerifyPcmFixture(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="verify_pcm_ind_")
         self.dir = Path(self._tmp.name)
@@ -256,6 +259,8 @@ class VerifyPcmIndependentTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+
+class VerifyPcmIndependentTest(VerifyPcmFixture):
     def _run_case(self, name: str, tr_sig: tuple[list[float], list[float]], float_wav: bool = False) -> dict:
         tr_path = self.dir / f"{name}.wav"
         if float_wav:
@@ -515,6 +520,84 @@ class VerifyPcmIndependentTest(unittest.TestCase):
         self.assertIn("SILENT_IN_SOURCE", res["ambiguous_reasons"])
         self.assertTrue(res["metrics"]["out_ambiguous"])
         self.assertTrue(res["metrics"]["in_ambiguous"])
+
+
+@unittest.skipUnless(shutil.which("g++"), "needs g++ to run the app's own speaker filters")
+class SpeakerRouteTest(VerifyPcmFixture):
+    """A phone speaker capture is taken after the app's speaker filters. The capture here goes through
+    those very filters (club_dsp_rack.h), so the reference cannot simply agree with its own model."""
+
+    NATIVE = """
+#include "loopmix/club_dsp_rack.h"
+#include <cstdio>
+#include <cstdlib>
+int main(int, char** arg) {
+  using namespace bitchord::loopmix::vc108;
+  TransducerBusTrim trim; TransducerHighPass high; const double rate = std::atof(arg[1]);
+  trim.prepare(rate); high.prepare(rate); trim.setMonoBass(true); high.setTarget(160.f);
+  if (std::atoi(arg[2])) { trim.setPresenceDb(1.5f); trim.setMidDipDb(-1.5f); }
+  Stereo x;
+  while (std::fread(&x, sizeof x, 1, stdin) == 1) { x = high.process(trim.process(x)); std::fwrite(&x, sizeof x, 1, stdout); }
+}
+"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._build = tempfile.TemporaryDirectory(prefix="speaker_path_")
+        native = Path(__file__).resolve().parents[2] / "native"
+        source = Path(cls._build.name) / "path.cpp"
+        source.write_text(cls.NATIVE, encoding="utf-8")
+        cls.binary = str(source.with_suffix(""))
+        subprocess.run(["g++", "-std=c++20", "-O2", "-I", str(native), str(source), "-o", cls.binary], check=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._build.cleanup()
+
+    def _speaker(self, sig: tuple[list[float], list[float]], trims: bool = True) -> tuple[list[float], list[float]]:
+        raw = array.array("f", [v for pair in zip(*sig) for v in pair]).tobytes()
+        done = subprocess.run([self.binary, str(SAMPLE_RATE), "1" if trims else "0"], input=raw,
+                              stdout=subprocess.PIPE, check=True)
+        out = array.array("f", done.stdout)
+        return list(out[0::2]), list(out[1::2])
+
+    def _mix(self, **kwargs) -> tuple[list[float], list[float]]:
+        return _render_equal_power(self.out_sig, self.in_sig, self.out_start_sec, self.in_start_sec,
+                                   self.overlap_sec, self.post_sec, **kwargs)
+
+    def _capture(self, sig: tuple[list[float], list[float]], route: str, swap: bool = False) -> dict:
+        path = self.dir / "capture.wav"
+        _write_wav_float32(path, *self._speaker(sig))
+        songs = (self.in_wav, self.out_wav) if swap else (self.out_wav, self.in_wav)
+        return vpi.verify_transition(*songs, path, self.plan, self.geometry, route=route)
+
+    def test_the_reference_matches_the_native_filters(self) -> None:
+        left, right = self.out_sig
+        native = [0.5 * (a + b) for a, b in zip(*self._speaker(self.out_sig, trims=False))]
+        model = vpi._speaker_path([0.5 * (a + b) for a, b in zip(left, right)], SAMPLE_RATE)
+        settled = SAMPLE_RATE // 10  # The native path fades in over its first 20 ms.
+        worst = max(abs(a - b) for a, b in zip(native[settled:], model[settled:]))
+        self.assertLess(worst, 1e-4)
+
+    def test_a_correct_speaker_capture_fails_dry_and_passes_with_its_route(self) -> None:
+        dry = self._capture(self._mix(), "dry")
+        self.assertEqual("FAIL", dry["status"], dry["metrics"])
+        self.assertTrue({"OUTGOING_MISSING_OR_MISMATCH", "INCOMING_MISSING_OR_MISMATCH"} & set(dry["reasons"]), dry)
+        res = self._capture(self._mix(), "speaker")
+        self.assertEqual("PASS", res["status"], res)
+        self.assertEqual("speaker", res["reference_route"])
+        self.assertEqual(dry["tolerances"], res["tolerances"])
+
+    def test_real_faults_still_fail_on_the_speaker_route(self) -> None:
+        for name, sig, swap, reason in (
+            ("incoming song missing", self._mix(mute_b=True), False, "INCOMING_MISSING_OR_MISMATCH"),
+            ("late by 180 ms", self._mix(shift_ms=180.0), False, "ONSET_LAG_EXCEEDED"),
+            ("other songs", self._mix(), True, "OUTGOING_MISSING_OR_MISMATCH"),
+        ):
+            with self.subTest(name):
+                res = self._capture(sig, "speaker", swap)
+                self.assertEqual("FAIL", res["status"], res)
+                self.assertIn(reason, res["reasons"], res)
 
 
 if __name__ == "__main__":

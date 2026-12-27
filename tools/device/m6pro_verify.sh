@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # M6 Pro on-device verification for the AutoMix engine:
 #   G1 parity: pull the QA pre-sink mix_capture.wav and run verify_pcm_independent.py.
+#              The capture is taken after the speaker filters. Set G1_ROUTE=dry for any other output.
 #   G4 soak:   snapshot AudioFlinger/thermal/meminfo around a soak and require zero underrun growth.
 set -euo pipefail
 
@@ -237,7 +238,7 @@ run_g1() {
   local json_out="$OUT_DIR/g1_parity.json"
   local log_out="$OUT_DIR/g1_parity.log"
   local args=(--out-wav "$OUT_WAV" --in-wav "$IN_WAV" --transition-wav "$capture_local"
-    --plan "$plan_local" --json-out "$json_out")
+    --plan "$plan_local" --json-out "$json_out" --route "${G1_ROUTE:-speaker}")
   if [ -n "$geometry_local" ]; then
     args+=(--geometry "$geometry_local")
   fi

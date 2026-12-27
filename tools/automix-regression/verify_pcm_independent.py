@@ -18,6 +18,7 @@ IEEE float WAV including WAVE_FORMAT_EXTENSIBLE) so CI runs with zero pip instal
 from __future__ import annotations
 
 import argparse
+import array
 import cmath
 import json
 import math
@@ -197,6 +198,47 @@ def _to_mono(channels: List[List[float]]) -> List[float]:
         return list(channels[0])
     inv = 1.0 / len(channels)
     return [sum(ch[i] for ch in channels) * inv for i in range(n)]
+
+
+# What the app always does to the phone speaker (AudioOutputStatus.PHONE_*, club_dsp_rack.h).
+SPEAKER_MONO_BASS_HZ = 300.0
+SPEAKER_HIGH_PASS_HZ = 160.0
+
+
+def _butterworth(sr: int, hz: float, low: bool) -> Tuple[float, float, float, float]:
+    """b0, b1, a1, a2 of vc108::Biquad low/high pass at Q = 0.7071. b2 equals b0."""
+    omega = 2.0 * math.pi * hz / sr
+    cosine, alpha = math.cos(omega), math.sin(omega) / math.sqrt(2.0)
+    inv = 1.0 / (1.0 + alpha)
+    b0 = 0.5 * (1.0 - cosine if low else 1.0 + cosine) * inv
+    return b0, 2.0 * b0 if low else -2.0 * b0, -2.0 * cosine * inv, (1.0 - alpha) * inv
+
+
+def _speaker_path(mono: Sequence[float], sr: int) -> Sequence[float]:
+    """The mono sum of a song after the always-on phone speaker filters.
+
+    A speaker capture is taken after these filters, so comparing it with the untouched song
+    measures the filters, not the playback. The overlap-only presence and mid-dip trims
+    (at most 1.5 dB) are left out: they are part of what the capture is checked for.
+    """
+    low = _butterworth(sr, SPEAKER_MONO_BASS_HZ, True)
+    high = _butterworth(sr, SPEAKER_MONO_BASS_HZ, False)
+    guard = _butterworth(sr, SPEAKER_HIGH_PASS_HZ, False)
+    # Whole songs pass through here: one loop and a packed result keep this to 8 bytes a frame.
+    out = array.array("d", bytes(8 * len(mono)))
+    state = [[0.0, 0.0] for _ in range(6)]
+
+    def tick(stage: int, c: Tuple[float, float, float, float], x: float) -> float:
+        z = state[stage]
+        y = c[0] * x + z[0]
+        z[0] = c[1] * x - c[2] * y + z[1]
+        z[1] = c[0] * x - c[3] * y
+        return y
+
+    for i, x in enumerate(mono):
+        joined = tick(1, low, tick(0, low, x)) + tick(3, high, tick(2, high, x))
+        out[i] = tick(5, guard, tick(4, guard, joined))
+    return out
 
 
 def _next_pow2(n: int) -> int:
@@ -815,8 +857,15 @@ def verify_transition(
     plan: Dict[str, Any],
     geometry: Optional[Dict[str, Any]] = None,
     tolerances: Optional[Dict[str, float]] = None,
+    route: str = "dry",
 ) -> Dict[str, Any]:
-    """Verify rendered transition.wav independently against raw out_wav and in_wav."""
+    """Verify rendered transition.wav independently against raw out_wav and in_wav.
+
+    [route] says what the transition was recorded after: "dry" for a host render, "speaker" for a
+    phone speaker capture. It only filters the two reference songs. No tolerance changes with it.
+    """
+    if route not in ("dry", "speaker"):
+        raise ValueError(f"Unknown route: {route}")
     tol = dict(DEFAULT_TOLERANCES)
     if tolerances:
         tol.update(tolerances)
@@ -830,6 +879,8 @@ def verify_transition(
     sr = tr_sr
     out_mono = _to_mono(out_ch)
     in_mono = _to_mono(in_ch)
+    if route == "speaker":
+        out_mono, in_mono = _speaker_path(out_mono, sr), _speaker_path(in_mono, sr)
     tr_mono = _to_mono(tr_ch)
     tr_frames = len(tr_mono)
     tr_dur_sec = tr_frames / float(sr) if sr > 0 else 0.0
@@ -1184,6 +1235,7 @@ def verify_transition(
     return {
         "status": status,
         "environment": ENVIRONMENT_LABEL,
+        "reference_route": route,
         "plan_id": plan.get("planId"),
         "generation": plan.get("generation"),
         "reasons": reasons,
@@ -1249,6 +1301,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--transition-wav", required=True, help="Rendered transition WAV")
     parser.add_argument("--plan", required=True, help="Path to plan.json")
     parser.add_argument("--geometry", default=None, help="Optional path to geometry.json")
+    parser.add_argument("--route", choices=("dry", "speaker"), default="dry",
+                        help="speaker: the transition is a phone speaker capture")
     parser.add_argument("--json-out", default=None, help="Optional output path for JSON report")
     args = parser.parse_args(argv)
 
@@ -1260,6 +1314,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         transition_wav=args.transition_wav,
         plan=plan,
         geometry=geometry,
+        route=args.route,
     )
     rendered = json.dumps(report, indent=2, sort_keys=False)
     if args.json_out:
