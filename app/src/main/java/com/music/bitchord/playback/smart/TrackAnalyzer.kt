@@ -856,6 +856,7 @@ class TrackAnalyzer(
                 positionMs = { if (playbackTrackId() == a.id && playbackActive()) playbackPositionMs() else null })
             return when {
                 outcome.scheduleRefused -> StemPrepOutcome.SCHEDULE_REFUSED
+                outcome.budgetDeferred -> StemPrepOutcome.BUDGET_DEFERRED
                 outcome.ready -> StemPrepOutcome.READY
                 else -> StemPrepOutcome.INCOMPLETE
             }
@@ -1171,7 +1172,12 @@ class TrackAnalyzer(
             )
             if (deferReason != null) {
                 stemTelemetry(outId, inId, id, start, "window", 0, "deferred", detail = "budget_$deferReason")
-                return StemRunOutcome(ready = false, scheduleRefused = false)
+                // The target window is wider than the plan's own. Cached stems around its middle may
+                // still cover the exact one, so only a target with nothing cached is settled here.
+                val middle = (start + end) / 2
+                val cachedInside = version != null && stemSeparator.hasCachedCoverage(
+                    stemAssetKey(id, version), sampleRate, maxOf(start, middle - .5), minOf(end, middle + .5), wantFourForWindow)
+                return StemRunOutcome(ready = false, scheduleRefused = false, budgetDeferred = !cachedInside)
             }
             val memoryTrace = ProcessMemory.Trace.start()
             val thermalInterrupted = AtomicBoolean(false)

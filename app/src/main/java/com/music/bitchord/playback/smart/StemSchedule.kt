@@ -369,8 +369,8 @@ internal class StemSchedule {
     }
 }
 
-/** Lane result: every window ready, and whether the schedule gate stopped it. */
-internal data class StemRunOutcome(val ready: Boolean, val scheduleRefused: Boolean)
+/** Lane result: every window ready, whether the schedule gate stopped it, and whether the device budget did. */
+internal data class StemRunOutcome(val ready: Boolean, val scheduleRefused: Boolean, val budgetDeferred: Boolean = false)
 
-/** prepareEngineStems verdict for EnginePlayer: only READY may proceed to replan. */
-internal enum class StemPrepOutcome { READY, SCHEDULE_REFUSED, INCOMPLETE }
+/** prepareEngineStems verdict for EnginePlayer: a refused or deferred target never proceeds to the replan. */
+internal enum class StemPrepOutcome { READY, SCHEDULE_REFUSED, BUDGET_DEFERRED, INCOMPLETE }

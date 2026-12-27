@@ -1557,7 +1557,7 @@ internal class EnginePlayer(
             "decks=${hint.requiredStemDecks.joinToString(",")} purpose=target cutoffMs=$cutoff transitionStartMs=${hint.exitMs}")
         scope.launch {
             try {
-                var scheduleRefused = false
+                var refusedBy: String? = null
                 val targeted = withContext(Dispatchers.Default) {
                     val (outgoing, incoming) = if (frozen != null) {
                         if (frozen.outPcmVersion != a.asset || frozen.inPcmVersion != b.asset ||
@@ -1571,17 +1571,20 @@ internal class EnginePlayer(
                         cutoffMs = cutoff, transitionStartMs = hint.exitMs,
                         token = stemToken, frozenPlan = frozen != null,
                     )
-                    if (prepOutcome == StemPrepOutcome.SCHEDULE_REFUSED) {
-                        scheduleRefused = true
+                    refusedBy = when (prepOutcome) {
+                        StemPrepOutcome.SCHEDULE_REFUSED -> "schedule_refused"
+                        StemPrepOutcome.BUDGET_DEFERRED -> "stem_budget"
+                        else -> null
                     }
                     true
                 }
-                if (scheduleRefused) {
-                    // The gate refused/stopped the windows (purpose gone or measured
-                    // estimate cannot beat the cutoff): the replan below could only
+                refusedBy?.let { reason ->
+                    // The gate refused/stopped the windows (purpose gone, measured
+                    // estimate cannot beat the cutoff, or no memory, heat or battery for
+                    // a separation; soak 5: 18 of 19 targets): the replan below could only
                     // miss without its stems, so skip it and report the true reason
                     // (expiry first: committed/deadline stops are not refusals).
-                    missed(expiryReason() ?: "schedule_refused", "posMs=${out.source / 48} cutoffMs=$cutoff")
+                    missed(expiryReason() ?: reason, "posMs=${out.source / 48} cutoffMs=$cutoff")
                     return@launch
                 }
                 if (!targeted) {
