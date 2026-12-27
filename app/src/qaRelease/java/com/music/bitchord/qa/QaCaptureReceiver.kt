@@ -13,9 +13,11 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import com.music.bitchord.BitChordApplication
 import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.model.QueueTier
 import com.music.bitchord.data.model.Song
+import com.music.bitchord.djmix.core.contracts.RenderGeometryV1
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.playback.ACTION_CLEAR_BOUNDED_CONTEXT
 import com.music.bitchord.playback.AudioOutputStatus
@@ -69,7 +71,8 @@ import java.util.UUID
  *     -> EngineOutput/QaPreSinkWavTap (post-DSP samples handed to AudioTrack)
  *   STOP_CAPTURE -> EnginePlayer.stopQaPreSinkCapture (header patched).
  *                   capture.properties preserves the timebase across STATUS
- *                   polls. Only a completed handover inside the WAV owns plan.json.
+ *                   polls. Only a completed handover inside the WAV owns plan.json
+ *                   and geometry.json.
  *   STATUS       -> EnginePlayer.status()/heardFrame + the persistent
  *                   MediaController's currentPosition + the UI's own
  *                   StableSessionPlayer.liveSnapshot(), sampled back-to-back
@@ -168,7 +171,7 @@ class QaCaptureReceiver : BroadcastReceiver() {
         val dir = qaDir(context)
         val wav = File(dir, CAPTURE_FILE)
         // If the process dies before STOP, the last capture's plan must not sit beside this WAV.
-        File(dir, PLAN_FILE).writeText("null")
+        for (name in listOf(PLAN_FILE, GEOMETRY_FILE)) File(dir, name).writeText("null")
         withContext(Dispatchers.Main) { engine.startQaPreSinkCapture(wav) }
         val deadlineWallMs = System.currentTimeMillis() + durationSec * 1_000L
         synchronized(stateLock) {
@@ -249,6 +252,11 @@ class QaCaptureReceiver : BroadcastReceiver() {
         File(dir, PLAN_FILE).writeText(captured?.let {
             json.encodeToString(TransitionPlanV1.serializer(), it.first)
         } ?: "null")
+        // The exact time map of both songs. Without it a mix that changes tempo cannot be checked sample by sample.
+        val geometry = captured?.first?.let { renderGeometry(context, it) }
+        File(dir, GEOMETRY_FILE).writeText(
+            geometry?.let { json.encodeToString(RenderGeometryV1.serializer(), it) } ?: "null",
+        )
         return mapOf(
             "armed" to "false",
             "path" to wav.absolutePath,
@@ -260,7 +268,16 @@ class QaCaptureReceiver : BroadcastReceiver() {
             "captureFailed" to (timebase?.failed ?: true).toString(),
             "bytes" to if (wav.isFile) wav.length().toString() else "0",
             "planWritten" to (captured != null).toString(),
+            "geometryWritten" to (geometry != null).toString(),
         ) + captured?.second.orEmpty().mapValues { it.value.toString() }
+    }
+
+    /** The next pair may already be the active one, so look for this very plan. */
+    private fun renderGeometry(context: Context, plan: TransitionPlanV1): RenderGeometryV1? {
+        val mixes = (context.applicationContext as? BitChordApplication)?.djmixServicesOrNull()
+            ?.retainedMixContexts?.value ?: return null
+        return listOfNotNull(mixes.active, mixes.lastCompleted)
+            .firstOrNull { it.planId == plan.planId && it.generation == plan.generation }?.renderGeometry
     }
 
     private data class EngineSnap(
@@ -832,6 +849,7 @@ class QaCaptureReceiver : BroadcastReceiver() {
         private const val CAPTURE_FILE = "mix_capture.wav"
         private const val CAPTURE_STATUS_FILE = "capture.properties"
         private const val PLAN_FILE = "plan.json"
+        private const val GEOMETRY_FILE = "geometry.json"
         private const val STATUS_FILE = "qa_status.properties"
         private const val TRACE_FILE = "sync_trace.jsonl"
         private const val LIBRARY_FILE = "library_index.json"

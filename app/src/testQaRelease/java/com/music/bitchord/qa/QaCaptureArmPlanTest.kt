@@ -36,12 +36,14 @@ class QaCaptureArmPlanTest {
     private val receiver = QaCaptureReceiver()
     private val engine = mockk<EnginePlayer>(relaxed = true)
     private lateinit var plan: File
+    private lateinit var geometry: File
     private lateinit var status: File
     private var planWhenTheTapOpened: String? = null
 
     @Before fun setUp() {
         val dir = File(app.getExternalFilesDir(null), "qa").apply { mkdirs() }
         plan = File(dir, "plan.json").apply { writeText(OLD_PLAN) }
+        geometry = File(dir, "geometry.json").apply { writeText(OLD_PLAN) }
         status = File(dir, "qa_status.properties")
         every { engine.startQaPreSinkCapture(any()) } answers { planWhenTheTapOpened = plan.readText() }
         every { engine.stopQaPreSinkCapture() } returns 0L
@@ -65,6 +67,7 @@ class QaCaptureArmPlanTest {
         // No STOP follows: this is what a process death leaves on disk.
         assertEquals("null", planWhenTheTapOpened)
         assertEquals("null", plan.readText())
+        assertEquals("null", geometry.readText())
     }
 
     @Test fun aRefusedArmKeepsTheFinishedCapturesPlan() {
