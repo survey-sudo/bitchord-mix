@@ -10,20 +10,39 @@ import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 
 /**
- * The Beat This! model with its time attention computed in slices: the same numbers, with about
- * 240 MB less working memory while it runs. It is built on the phone from the verified original and a small
- * patch (tools/models/split_beat_attention.py), so nothing else has to be downloaded.
+ * A model that gives the same answer with far less working memory. It is built on the phone from the verified
+ * original and a small patch (tools/models/), so nothing else has to be downloaded.
  *
  * Whatever goes wrong, [pathFor] answers with the original, which works as it always did.
  */
-class BeatModelSplit(
+class ModelPatch(
     private val target: File,
-    private val expectedSha256: String = SHA256,
+    private val expectedSha256: String,
     private val patch: () -> InputStream,
 ) {
+    constructor(directory: File, kind: Kind, open: (asset: String) -> InputStream) :
+        this(File(directory, kind.fileName), kind.sha256, { open(kind.asset) })
+
+    /** File names keep the part by which the app recognises each model (`beat_this`, `scnet`). */
+    enum class Kind(val asset: String, val fileName: String, val sha256: String) {
+        /** Time attention in 16 slices. Working memory for one chunk 315 -> 73 MB on a host, output bit-identical. */
+        BEAT_THIS("beat_this_split16.bin", "beat_this_final0_q8_split16.onnx",
+            "60b65cc971a4aafff16b538c6fca4561e39c0903e7194ea6533f98755875390c"),
+        /**
+         * ONNX Runtime keeps finished buffers for later tensors of the same known shape, which held about 1 GB here.
+         * This graph hides the batch size so it cannot, and cuts the LSTMs and decoder gates. 1,081 -> 217 MB on a
+         * host. Differences stay 93 dB or more below the stems.
+         */
+        SCNET("scnet_low_memory.bin", "scnet.int8.low_memory.onnx",
+            "3b1076d478f73cffeec6443725304bb8ae2932f13a8ee01a3ee2085f94a6ab1a"),
+        /** Karaoke's own export of the same network: batch size hidden, gates cut. 731 -> 191 MB on a host, bit-identical. */
+        KARAOKE("karaoke_low_memory.bin", "stems_scnet_q8.low_memory.onnx",
+            "1f4a926980434843a26c9b6ae7822815ff6474f15f2b42497ceac09d78f2b4e1"),
+    }
+
     private var settled: Pair<String, String>? = null
 
-    /** The split model's path, or [original] when it cannot be built. Slow once per process: call it off Main. */
+    /** The patched model's path, or [original] when it cannot be built. Slow once per process: call it off Main. */
     @Synchronized
     fun pathFor(original: String?): String? {
         if (original.isNullOrBlank()) return original
@@ -31,6 +50,13 @@ class BeatModelSplit(
         val path = runCatching { build(File(original)) }.getOrNull()?.absolutePath ?: original
         settled = original to path
         return path
+    }
+
+    /** Gives the space back, once the model isn't wanted any more. */
+    @Synchronized
+    fun discard() {
+        settled = null
+        target.delete()
     }
 
     private fun build(original: File): File? {
@@ -55,12 +81,12 @@ class BeatModelSplit(
 
     private fun apply(source: RandomAccessFile, records: DataInputStream, out: java.io.OutputStream) {
         val magic = ByteArray(MAGIC.size).also(records::readFully)
-        require(magic.contentEquals(MAGIC)) { "not a beat model patch" }
+        require(magic.contentEquals(MAGIC)) { "not a model patch" }
         val buffer = ByteArray(64 * 1024)
         while (true) {
             val offset = try { records.readLong() } catch (_: EOFException) { return }
             var left = records.readInt()
-            require(left >= 0) { "damaged beat model patch" }
+            require(left >= 0) { "damaged model patch" }
             if (offset >= 0) source.seek(offset)
             while (left > 0) {
                 val n = minOf(left, buffer.size)
@@ -80,11 +106,7 @@ class BeatModelSplit(
 
     private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 
-    companion object {
-        /** Keeps `beat_this` in its name: the tracker and the verifier recognise the model by it. */
-        const val FILE = "beat_this_final0_q8_split16.onnx"
-        const val PATCH_ASSET = "beat_this_split16.bin"
-        const val SHA256 = "60b65cc971a4aafff16b538c6fca4561e39c0903e7194ea6533f98755875390c"
-        private val MAGIC = "BTSPLIT1".toByteArray()
+    private companion object {
+        val MAGIC = "BTSPLIT1".toByteArray()
     }
 }

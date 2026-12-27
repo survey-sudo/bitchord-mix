@@ -7,19 +7,15 @@ Working memory for a 30 s chunk: about 307 MB before, 68 MB after (ORT 1.29, x86
 
 The phone already holds the verified original, so only the changed graph nodes are shipped:
     python3 tools/models/split_beat_attention.py ORIGINAL.onnx PATCH.bin [SPLIT.onnx]
-Needs `onnx`. Prints the size and SHA-256 that BeatModelSplit.kt pins.
-
-Patch: gzip of "BTSPLIT1", then records of int64 offset + int32 length (big endian). A record copies
-that range of the original; offset -1 means the bytes follow in the patch instead.
+Needs `onnx`. Prints the size and SHA-256 that ModelPatch.kt pins.
 """
-import gzip
-import hashlib
-import struct
 import sys
 
 import numpy as np
 import onnx
 from onnx import helper, numpy_helper
+
+import model_patch
 
 PARTS, ROWS = 16, 94  # 16 x 94 covers the 1500-frame chunk; the last slice is open-ended.
 
@@ -64,59 +60,11 @@ def split(model):
     return model
 
 
-def patch(original, target, model):
-    """Copy every serialized node and tensor the original also has; the rest goes in the patch."""
-    ops, at, pos = [], 0, 0
-
-    def emit(offset, length, data=b""):
-        if offset >= 0 and ops and ops[-1][0] >= 0 and ops[-1][0] + ops[-1][1] == offset:
-            ops[-1][1] += length
-        elif offset < 0 and ops and ops[-1][0] < 0:
-            ops[-1][1] += length
-            ops[-1][2] += data
-        else:
-            ops.append([offset, length, data])
-
-    for item in list(model.graph.node) + list(model.graph.initializer):
-        raw = item.SerializeToString()
-        start = target.index(raw, at)
-        emit(-1, start - at, target[at:start]) if start > at else None
-        found = original.find(raw, pos)
-        if found < 0:
-            found = original.find(raw)
-        if found >= 0 and len(raw) > 32:
-            emit(found, len(raw))
-            pos = found
-        else:
-            emit(-1, len(raw), raw)
-        at = start + len(raw)
-    emit(-1, len(target) - at, target[at:]) if at < len(target) else None
-    # Swallow the few framing bytes between two neighbouring copies when the original has them too.
-    merged = []
-    for op in ops:
-        if len(merged) > 1 and op[0] >= 0 and merged[-1][0] < 0 and merged[-2][0] >= 0:
-            a, lit = merged[-2], merged[-1]
-            end = a[0] + a[1]
-            if end + lit[1] == op[0] and original[end:op[0]] == lit[2]:
-                merged.pop()
-                a[1] += lit[1] + op[1]
-                continue
-        merged.append(op)
-    blob = b"BTSPLIT1" + b"".join(struct.pack(">qi", o, n) + d for o, n, d in merged)
-    return gzip.compress(blob, 9, mtime=0), len(merged)
-
-
 def main():
     source = open(sys.argv[1], "rb").read()
     model = split(onnx.load_from_string(source))
     onnx.checker.check_model(model)
-    target = model.SerializeToString()
-    data, records = patch(source, target, model)
-    open(sys.argv[2], "wb").write(data)
-    if len(sys.argv) > 3:
-        open(sys.argv[3], "wb").write(target)
-    print(f"patch {len(data)} bytes, {records} records")
-    print(f"split {len(target)} bytes sha256 {hashlib.sha256(target).hexdigest()}")
+    model_patch.write(source, model, *sys.argv[2:4])
 
 
 main()
