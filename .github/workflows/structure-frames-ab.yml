@@ -1,0 +1,57 @@
+# Verification branch only. Build both revisions for local, offline PCM comparisons.
+name: Structure frame comparison
+on:
+  push:
+    branches: [test/structure-frame-memory]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Build the old and new feature extractors
+        run: |
+          set -eu
+          git show 33a8a4aa1beb390f802f4ba0ceabec553434098f:native/analyzer/structure_frames.cpp > /tmp/before.cpp
+          cat > /tmp/frames.cpp <<'CPP'
+          #include "structure_frames.h"
+          #include <cstdio>
+          #include <cstdlib>
+          #include <sys/resource.h>
+          int main(int argc, char** argv) {
+            if (argc != 4) return 1;
+            const int rate = std::atoi(argv[1]), v2 = std::atoi(argv[2]);
+            const int n = std::atoi(argv[3]);
+            if (rate < 8000 || rate > 96000 || n < 1 || n > 480 * rate) return 2;
+            std::vector<float> pcm(n);
+            if (std::fread(pcm.data(), sizeof(float), n, stdin) != pcm.size()) return 3;
+            rusage start{}, end{};
+            getrusage(RUSAGE_SELF, &start);
+            auto a = bitchord::smart::ComputeStructureFrames(pcm.data(), n, rate, v2 != 0);
+            getrusage(RUSAGE_SELF, &end);
+            std::fprintf(stderr, "%zu %zu %ld %ld\n", a.legacy.size(), a.v2.size(), start.ru_maxrss, end.ru_maxrss);
+            if (std::fwrite(a.legacy.data(), sizeof(float), a.legacy.size(), stdout) != a.legacy.size()) return 4;
+            if (std::fwrite(a.v2.data(), sizeof(double), a.v2.size(), stdout) != a.v2.size()) return 5;
+            return std::fflush(stdout) != 0;
+          }
+          flags='-O3 -fno-fast-math -ffp-contract=off -I native/third_party'
+          gcc $flags -c native/third_party/pffft/{pffft,pffft_common}.c
+          for rev in before after; do
+            src=native/analyzer/structure_frames.cpp
+            if [ "$rev" = before ]; then src=/tmp/before.cpp; fi
+            g++ $flags -std=c++17 -DSIGNALSMITH_USE_PFFFT -I native/analyzer -static /tmp/frames.cpp "$src" pffft.o pffft_common.o -o "$rev"
+            head -c 21168000 /dev/zero | ./"$rev" 11025 1 5292000 > /tmp/"$rev".out
+          done
+          cmp /tmp/before.out /tmp/after.out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: structure-frames
+          path: |
+            before
+            after
+          retention-days: 1
