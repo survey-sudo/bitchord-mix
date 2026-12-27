@@ -2426,7 +2426,10 @@ class EngineEntryCoordinatorTest {
                             )
                         },
                         prewarmTimeoutMs = prewarmTimeoutMsForTest,
-                        primeTimeoutMs = 800L,
+                        // The virtual clock runs up to ten times faster than the fake speaker plays and than the
+                        // real writer thread fills it. A stepped head needs 430 of these ms for its first step
+                        // alone, so 800 failed on a fast machine. The app itself waits 1,500 real ms.
+                        primeTimeoutMs = 5_000L,
                         alignAttempts = 12,
                         minRemainingMs = 20_000L,
                         seekEpoch = { fakeExoState.seekEpoch },
