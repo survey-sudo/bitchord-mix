@@ -102,8 +102,8 @@ class EnginePlayStateSnapshotTest {
                 cutoffMs = 60_000L, token = token,
             )
         }
-        // No thread exception: the lane reached its normal defer/refusal logic.
-        assertEquals(StemPrepOutcome.INCOMPLETE, outcome)
+        // No thread exception: the lane reached its normal budget check, which defers here.
+        assertEquals(StemPrepOutcome.BUDGET_DEFERRED, outcome)
         Unit
     }
 }
