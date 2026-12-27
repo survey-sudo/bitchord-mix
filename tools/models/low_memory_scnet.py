@@ -12,6 +12,10 @@ Then two kinds of steps are cut, with exactly the same arithmetic:
 - each LSTM runs its batch in PARTS pieces (its batch rows never interact),
 - each decoder gate (Tile, Conv, Split, Sigmoid, Mul) runs in PARTS bands of frequency, one row overlap.
 That gives 217 MB. Measured with ORT 1.29 on x86 with the arena off, for one [1, 4, 2049, 476] chunk.
+
+It also takes the karaoke model (stems_scnet_q8.onnx): 731 to 191 MB for one [1, 4, 2049, 338] chunk, output
+bit-identical. Its LSTMs are DynamicQuantizeLSTM, which scale each input by its own peak: cut in pieces they
+give a different answer (29 dB), so they stay whole.
 """
 import sys
 
@@ -117,7 +121,8 @@ def low_memory(model):
             (sigmoid,) = [u for o in halves.output for u in users[o] if u.op_type == "Sigmoid"]
             (product,) = users[sigmoid.output[0]]
             gate(producer[n.input[0]], n, halves, sigmoid, product)
-    assert counts == {"lstm": 12, "gate": 3, "reshape": 54}, counts
+    # The AutoMix stem model, or the karaoke one.
+    assert counts in ({"lstm": 12, "gate": 3, "reshape": 54}, {"lstm": 0, "gate": 3, "reshape": 175}), counts
 
     order = [
         helper.make_node("Shape", [graph.input[0].name], ["lm_shape"]),
