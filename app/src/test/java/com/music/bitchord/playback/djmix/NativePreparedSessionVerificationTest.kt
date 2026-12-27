@@ -172,8 +172,16 @@ class NativePreparedSessionVerificationTest {
     }
 
     @Test fun seekReusesOnlyTheSameFuturePlacementAndBuildsFreshExecutionState() {
-        fun tape(id: String) = Tape(id, id, "$id-v1", 180L * 48000)
-        fun pcm(t: Tape) = LoopRegion(FloatArray(1), FloatArray(1), 0.0, t.asset)
+        // The set keeps positions, so its samples must come back from the tape bit for bit.
+        fun tape(id: String) = java.io.File.createTempFile("seek-$id", ".pcm").let { file ->
+            file.deleteOnExit()
+            val samples = java.nio.ByteBuffer.allocate(4096 + 8 * 4_000).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            samples.position(4096)
+            repeat(8_000) { samples.putFloat((it * 7919 % 1000 + id[0].code) / 1200f) }
+            file.writeBytes(samples.array())
+            Tape(id, file.path, "$id-v1", 180L * 48000)
+        }
+        fun pcm(t: Tape) = requireNotNull(t.region(1_234 / 48000.0 to 3_777 / 48000.0))
         val a = tape("a")
         val b = tape("b")
         val original = pair().copy(outRegion = pcm(a), inRegion = pcm(b), outPcmVersion = a.asset, inPcmVersion = b.asset)
@@ -187,8 +195,13 @@ class NativePreparedSessionVerificationTest {
             a, next, now, analysis("a"), evidence, null, null, null, null, 0, false)
         val fresh = requireNotNull(rebuild())
         val rebound = requireNotNull(fresh.transitionPlanV1)
-        assertSame(original.outRegion, fresh.outRegion)
-        assertSame(original.inRegion, fresh.inRegion)
+        for ((kept, read) in listOf(original.outRegion to fresh.outRegion, original.inRegion to fresh.inRegion)) {
+            assertEquals(2_543, kept!!.left.size)
+            assertArrayEquals(kept.left, read!!.left, 0f)
+            assertArrayEquals(kept.right, read.right, 0f)
+            assertEquals(kept.start, read.start, 0.0)
+            assertEquals(kept.assetVersion, read.assetVersion)
+        }
         assertNotSame(original.plan, fresh.plan)
         assertEquals(6L, rebound.generation)
         assertNotEquals(plan.planId, rebound.planId)
@@ -205,6 +218,12 @@ class NativePreparedSessionVerificationTest {
         assertNull(rebuild(now = plan.frozenExitMs - 1))
         assertNull(rebuild(next = b.copy(asset = "b-v2")))
         assertNull(rebuild(visit = "repeat"))
+        java.io.File(b.path).let { file ->
+            val kept = file.readBytes()
+            file.writeBytes(kept.copyOf(4096))
+            assertNull("a tape that lost its window means a new search", rebuild())
+            file.writeBytes(kept)
+        }
         assertNull(rebuild(evidence = analysis("b").copy(recommendedCueInMs = plan.frozenEntryMs + 1)))
     }
 

@@ -15,7 +15,9 @@ import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.choreo.ChoreoCaps
 import com.music.bitchord.playback.smart.choreo.DjLevel
 
-/** One armed placement's inputs only. No session, renderer, compiled script or old clock survives a move. */
+/** One armed placement's inputs only. No session, renderer, compiled script or old clock survives a move.
+ * The two mix windows are kept as positions on the tapes, not as samples: a set lives from arming to the
+ * handover, and its planar copy was ~36 MB of heap per mix (soak 5) for a seek that rarely comes. */
 internal class EngineSeekAssets private constructor(
     private val context: PrepRequest,
     private val a: Tape, private val b: Tape,
@@ -23,9 +25,15 @@ internal class EngineSeekAssets private constructor(
     private val placement: TransitionPlanV1,
     private val level: DjLevel, private val energy: Int, private val decision: AutoMixEnergyDecision?,
     private val overrides: DevOverrides.Snapshot,
-    private val outRegion: LoopRegion, private val inRegion: LoopRegion,
+    private val outWindow: Window, private val inWindow: Window,
     private val outStems: StemSet?, private val inStems: StemSet?, private val dry: Boolean,
 ) {
+    /** Whole frames, so reading it back from the same tape returns the samples the placement was verified on. */
+    private class Window(val start: Double, val frames: Int) {
+        fun read(tape: Tape): LoopRegion? = runCatching { tape.region(start to start + frames / 48000.0) }.getOrNull()
+            ?.takeIf { it.left.size == frames && it.start == start }
+    }
+
     companion object {
         fun capture(request: PrepRequest, a: Tape, b: Tape, pair: PreparedPair): EngineSeekAssets? {
             val plan = pair.transitionPlanV1 ?: return null
@@ -40,7 +48,8 @@ internal class EngineSeekAssets private constructor(
                     terminalHandoff = null, candidateEvidence = null, topScores = emptyList(),
                     personalization = PersonalizationDecision()),
                 pair.djLevel, pair.mixEnergy, pair.autoEnergyDecision, DevOverrides.snapshot(),
-                pair.outRegion, pair.inRegion, pair.outStems, pair.inStems,
+                Window(pair.outRegion.start, pair.outRegion.left.size),
+                Window(pair.inRegion.start, pair.inRegion.left.size), pair.outStems, pair.inStems,
                 pair.useNoStemVariant || pair.preparedSessionNoStem)
         }
     }
@@ -93,7 +102,7 @@ internal class EngineSeekAssets private constructor(
             plannedWindowStartSec = placement.frozenExitMs / 1000.0,
             plannedWindowEndSec = (placement.frozenExitMs + placement.overlapDurationMs) / 1000.0,
             straightRateMode = selected.straightRateMode, entryCueSec = placement.frozenEntryMs / 1000.0,
-            outRegion = outRegion, inRegion = inRegion, outPcmVersion = a.asset, inPcmVersion = b.asset,
+            outRegion = outWindow.read(a) ?: return null, inRegion = inWindow.read(b) ?: return null, outPcmVersion = a.asset, inPcmVersion = b.asset,
             outStems = outStems, inStems = inStems, useNoStemVariant = dry)
     }
 }
