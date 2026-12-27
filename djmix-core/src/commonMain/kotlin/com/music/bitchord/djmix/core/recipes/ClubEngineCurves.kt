@@ -93,17 +93,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
     /** Planner-stamped true double drop: verified stored drops on both decks (see ForbiddenFxGuard). */
     private val trueDD = doubleDrop && plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM] == 1.0
 
-    /** Clashing-keys variant: B eases in muffled and bassless before the drop, A rides top-only after it. */
+    /** Clashing-keys variant: B teases hats only before the drop, A rides top-only after it. */
     private val clashDD = trueDD && plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM] == 1.0
 
-    /** B stays muffled until the last beat while A's top sinks into a hall, and both open on the drop. */
-    private val clashTunnel = clashDD && plan.recipeParams[ForbiddenFxGuard.DOUBLE_DROP_TUNNEL_PARAM] == 1.0
-
-    // Clashing-keys variant: both lead-ins are the owner's pick by ear (27 Dec). They run into the drop
-    // without the half beat of air; everything that belongs to the drop (B's bass, the band boosts)
-    // changes in the last [clashSnap] beats. After the strike the OUT filter keeps only the top end
-    // (HPF 1.7 kHz rising to 5 kHz at the release).
-    private val clashSnap = .12
+    // Clashing-keys variant (owner-approved python CL branch): when
+    // ForbiddenFxGuard.DOUBLE_DROP_CLASH_PARAM is stamped, the trueDD branches below diverge —
+    // IN filter/fader pre-roll is hats-only (HPF 4.2 kHz) and the OUT filter after the strike
+    // keeps only the top end (HPF 1.7 kHz rising to 5 kHz at the release).
     /** Planner found B singing through a loop roll: keep B closed until the slam (ClubEnginePlanner). */
     val rollIncomingClosed = technique == DjTechnique.LOOP_ROLL_DROP_SLAM &&
         plan.recipeParams["rollIncomingClosed"] == 1.0
@@ -269,10 +265,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
             val w1 = strike - barSec
             if (w0 <= approach || w1 <= w0) return emptyList()
             val eps = minOf(.001, barSec / 100)
-            // Under a clash lead-in B is audible in the chop's gaps: a light pulse, not a hard cut.
-            val depth = if (clashDD) .4f else 1f
-            val points = (listOf(0.0 to 0f, (w0 - eps) to 0f) + ramp(w0, mid, .45f * depth, .78f * depth) +
-                ramp(mid, w1, .78f * depth, .95f * depth) + listOf((w1 + eps) to 0f))
+            val points = (listOf(0.0 to 0f, (w0 - eps) to 0f) + ramp(w0, mid, .45f, .78f) +
+                ramp(mid, w1, .78f, .95f) + listOf((w1 + eps) to 0f))
                 .toMap().toList().sortedBy { it.first }
             return listOf(EnvelopeLane(DeckTarget.OUT, EnvelopeKind.GATE_DEPTH,
                 points.map { it.first }, points.map { it.second }))
@@ -411,7 +405,6 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     *exchange(start, end, if (out) 1f else 0f, if (out) 0f else 1f).toTypedArray(),
                     release to if (out) 0f else 1f)
             }
-            if (clashDD && !out) return band(low, 0.0 to 0f, strike - clashSnap * beat to 0f, strike to 1f, release to 1f)
             if (trueDD) {
                 // Bass only from the incoming song. The exchange finishes inside the
                 // silent half beat (both faders 0 there), so B's bass is fully open
@@ -523,16 +516,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                 else listOf(0.0 to 350f, hold to 350f, strike to 20f, handover to 20f)
             }
         } else if (!out && doubleDrop && clashDD) {
-            // Muffled from its first note, fully open from the strike.
-            kind = EnvelopeKind.LOW_PASS_HZ
-            val bar = 4 * beat
-            anchors = listOf(0.0 to 350f) + (if (clashTunnel) listOf(
-                (strike - 2 * bar) to 350f, (strike - bar) to 520f, (strike - beat) to 1100f,
-                (strike - clashSnap * beat) to 2600f)
-            else listOf(
-                (strike - 8 * bar) to 350f, (strike - 4 * bar) to 700f, (strike - 2 * bar) to 1800f,
-                (strike - bar) to 4200f, (strike - beat) to 7500f, (strike - clashSnap * beat) to 9500f)) +
-                listOf(strike to 20000f, handover to 20000f)
+            // Hats-only tease before the shared drop; fully open from the strike.
+            kind = EnvelopeKind.HIGH_PASS_HZ
+            anchors = listOf(0.0 to 4200f, (strike - beat * .5) to 4200f, strike to 20f, handover to 20f)
         } else if (!out && doubleDrop) {
             kind = EnvelopeKind.LOW_PASS_HZ
             val start = audibleStart.coerceAtMost(strike)
@@ -604,10 +590,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         } else if (out && doubleDrop) {
             kind = EnvelopeKind.HIGH_PASS_HZ
             val hpfStart = maxOf(approach, strike - beat * .5)
-            anchors = if (clashDD) listOf(0.0 to 20f) + (if (clashTunnel) listOf((strike - beat * .5) to 20f)
-                else listOf((strike - 16 * beat) to 20f, (strike - 14 * beat) to 60f, (strike - 8 * beat) to 220f,
-                    (strike - 4 * beat) to 480f, (strike - beat) to 950f)) +
-                listOf(strike to 1700f, (strike + 32 * beat) to 2300f, release to 5000f)
+            anchors = if (clashDD) listOf(0.0 to 20f, (strike - beat * .5) to 20f, strike to 1700f,
+                (strike + 32 * beat) to 2300f, release to 5000f)
             else if (trueDD) listOf(0.0 to 20f, (strike - beat * .5) to 20f, strike to 190f,
                 (strike + 16 * beat) to 350f, release to 700f)
             else if (hpfStart < strike - .02) {
@@ -804,14 +788,9 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     val at4 = strike + 4 * barSec
                     val at8 = strike + 8 * barSec
                     val airOpen = strike - .6 * beat
-                    val snap = strike - clashSnap * beat
                     fun boosted(kind: Vc109LaneKind, atStrike: Float, at4v: Float, at8v: Float) =
-                        band(kind, 0.0 to 1f, snap to 1f, strike to atStrike,
+                        band(kind, 0.0 to 1f, airOpen to 1f, strike to atStrike,
                             at4 to at4v, at8 to at8v, release to 1f)
-                    /** The tunnel: this band of A sinks to [low] by the last beat, then carries the drop's top. */
-                    fun sunk(kind: Vc109LaneKind, mid: Float, low: Float, atStrike: Float, at4v: Float, at8v: Float) =
-                        band(kind, 0.0 to 1f, strike - 2 * barSec to 1f, strike - barSec to mid, strike - beat to low,
-                            snap to low, strike to atStrike, at4 to at4v, at8 to at8v, release to 1f)
                     fun held(kind: Vc109LaneKind, v: Float) =
                         band(kind, 0.0 to 1f, airOpen to 1f, strike to v, at4 to v,
                             *ramp(at4, release, v, 1f).toTypedArray(), release to 1f)
@@ -820,13 +799,8 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                             // A's low-mid is killed by the HPF lane; its top carries the lead
                             // over B's drop in the approved balance (2.5 -> 1 by the release).
                             add(band(Vc109LaneKind.LR4_LOW_MID_GAIN, 0.0 to 1f, release to 1f))
-                            if (clashTunnel) {
-                                add(sunk(Vc109LaneKind.LR4_HIGH_MID_GAIN, .42f, .10f, 1.95f, 1.72f, 1.48f))
-                                add(sunk(Vc109LaneKind.LR4_AIR_GAIN, .25f, .03f, 2.25f, 1.98f, 1.71f))
-                            } else {
-                                add(boosted(Vc109LaneKind.LR4_HIGH_MID_GAIN, 1.95f, 1.72f, 1.48f))
-                                add(boosted(Vc109LaneKind.LR4_AIR_GAIN, 2.25f, 1.98f, 1.71f))
-                            }
+                            add(boosted(Vc109LaneKind.LR4_HIGH_MID_GAIN, 1.95f, 1.72f, 1.48f))
+                            add(boosted(Vc109LaneKind.LR4_AIR_GAIN, 2.25f, 1.98f, 1.71f))
                         } else {
                             add(held(Vc109LaneKind.LR4_LOW_MID_GAIN, 1.585f))
                             add(held(Vc109LaneKind.LR4_HIGH_MID_GAIN, 1.585f))
@@ -1096,13 +1070,7 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         }
         if (trueDD) {
             // Echo tail into the air gap: A (ungated in its last bar) throws half-beat repeats
-            // that are cut with the air; the rack delay/feedback shape the taps. Only the tunnel has a hall.
-            if (clashTunnel && kind == EnvelopeKind.REVERB_SEND && strike > 8 * beat) {
-                val points = listOf(0.0 to 0f, (strike - 8 * beat) to 0f, (strike - 4 * beat) to .35f,
-                    (strike - beat) to .8f, strike to .5f, minOf(release, strike + 2 * beat) to 0f, release to 0f)
-                    .toMap().toList().sortedBy { it.first }
-                return EnvelopeLane(DeckTarget.OUT, kind, points.map { it.first }, points.map { it.second })
-            }
+            // that are cut with the air; the rack delay/feedback shape the taps. No hall here.
             if (kind != EnvelopeKind.ECHO_SEND) {
                 return EnvelopeLane(DeckTarget.OUT, kind, listOf(0.0, release.coerceAtLeast(.001)), listOf(0f, 0f))
             }
@@ -1287,11 +1255,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     val rideDepth = (plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_RIDE_PARAM]
                         ?.toFloat() ?: .35f).coerceIn(.05f, 1f)
                     points += ramp(strike - 8 * barSec, strike - 4 * barSec, 1f, rideDepth)
+                    add(airOpen, rideDepth)
+                    add(airShut, 0f)
+                    add(airEnd, 0f)
                     if (clashDD) {
-                        // No air: A gives way to B through the last bars and hands over on the beat.
-                        val steps = if (clashTunnel) listOf(2 * barSec to 1f, barSec to .95f, beat to .8f, clashSnap * beat to .7f)
-                            else listOf(2 * barSec to .92f, beat to .66f, clashSnap * beat to .6f)
-                        for ((before, share) in steps) add(strike - before, rideDepth * share)
                         // Top end only over the drop: +5 dB over headroom at the strike easing
                         // to +3 dB by bar 8 and -20 dB at the release (HPF lane thins it).
                         add(strike, 1.259f)
@@ -1299,9 +1266,6 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                         add(strike + 8 * barSec, 1f)
                         add(release, .071f)
                     } else {
-                        add(airOpen, rideDepth)
-                        add(airShut, 0f)
-                        add(airEnd, 0f)
                         add(strike, .708f)
                         add(strike + 4 * barSec, .708f)
                         points += ramp(strike + 4 * barSec, strike + 8 * barSec, .708f, .496f)
@@ -1309,21 +1273,21 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
                     }
                 } else {
                     if (clashDD) {
-                        // Silent at the splice, audible under A from bar -7, rising into the drop.
+                        // Hats-only tease: muted at the splice, buried at entry (-24 dB rel
+                        // headroom by bar -7), opens through bar -4 to headroom level and on
+                        // to +3 dB over it by the air (spec CL).
                         if (start > 0.0) add(start, 0f)
-                        val steps = if (clashTunnel) listOf(7 * barSec to .14f, 4 * barSec to .22f, 2 * barSec to .30f,
-                            barSec to .45f, beat to .56f, clashSnap * beat to .56f)
-                        else listOf(7 * barSec to .16f, 4 * barSec to .27f, 2 * barSec to .40f,
-                            beat to .52f, clashSnap * beat to .52f)
-                        for ((before, gain) in steps) if (strike - before > start) add(strike - before, gain)
+                        points += ramp(start, strike - 7 * barSec, 0f, .447f)
+                        points += ramp(strike - 7 * barSec, strike - 4 * barSec, .447f, .708f)
+                        points += ramp(strike - 4 * barSec, airOpen, .708f, 1.0f)
                     } else {
                         if (start > 0.0) add(start, 0f)
                         points += ramp(start, strike - 4 * barSec, 0f, .342f)
                         points += ramp(strike - 4 * barSec, strike - barSec, .342f, .483f)
                         points += ramp(strike - barSec, airOpen, .483f, .609f)
-                        add(airShut, 0f)
-                        add(airEnd, 0f)
                     }
+                    add(airShut, 0f)
+                    add(airEnd, 0f)
                     // Land at headroom level on the beat, glide back to exactly 1.0 by the
                     // release (the deck's normal level when the script hands back).
                     add(strike, .708f)
