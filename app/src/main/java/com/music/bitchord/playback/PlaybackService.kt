@@ -136,6 +136,7 @@ import com.music.bitchord.data.lyrics.LyricLine
 import com.music.bitchord.data.lyrics.LrcLib
 import com.music.bitchord.data.lyrics.LyricsRepository
 import com.music.bitchord.djmix.core.analysis.VocalPhraseTracker
+import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.TelemetryEventType
 import com.music.bitchord.djmix.core.planner.CamelotKey
@@ -1749,6 +1750,13 @@ class PlaybackService : MediaLibraryService() {
     private var smartShuffleSuppressedToken: String? = null
     private var smartShuffleSuppressedCycle: Long? = null
     private var smartShuffleHandledKey: String? = null
+
+    /** The few numbers the shuffle needs from a FULL analysis. Reading one parses the whole song's analysis. */
+    private val smartShuffleTracks = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, SmartShuffleTrack>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: Map.Entry<String, SmartShuffleTrack>) = size > 256
+        },
+    )
 
     private val localBitrateCache = ConcurrentHashMap<String, Int>()
 
@@ -5071,6 +5079,7 @@ class PlaybackService : MediaLibraryService() {
 
     /** Read-only cached lookup; never requests analysis. Must run off the playback thread. */
     private fun smartShuffleTrack(store: DjmixAnalysisStore, song: Song): SmartShuffleTrack? {
+        smartShuffleTracks[song.videoId]?.let { return it }
         val analysis = (store.getAnalysis(song.videoId, null, emptyMap()) as? AnalysisLookupResult.Fresh)
             ?.analysis?.takeIf { it.isUsable } ?: return null
         val loud = analysis.loudSectionP90Lufs.toDouble()
@@ -5101,7 +5110,10 @@ class PlaybackService : MediaLibraryService() {
             closingLufs = closingLufs,
             openingVocal = openingVocal,
             closingVocal = closingVocal,
-        )
+        ).also {
+            // A partial analysis is replaced later, so only the finished one is worth keeping.
+            if (analysis.analysisLevel == AnalysisLevel.FULL) smartShuffleTracks[song.videoId] = it
+        }
     }
 
     /**
