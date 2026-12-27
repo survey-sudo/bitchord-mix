@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 /**
  * Takes over an item ExoPlayer is already audibly playing without cutting the music: builds and
@@ -49,7 +50,7 @@ internal class EngineMidSongSwitch(
     private val primeTimeoutMs: Long = 1_500L,
     private val alignAttempts: Int = 12,
     private val positionToleranceMs: Long = 20L,
-    /** Inner target: keep correcting while attempts remain; [positionToleranceMs] is only the accept bound when they run out. */
+    /** Inner target of the first attempts; [positionToleranceMs] is what the later ones accept. */
     private val alignTightToleranceMs: Long = 8L,
     private val rampSteps: Int = 5,
     private val rampStepMs: Long = 5L,
@@ -64,6 +65,10 @@ internal class EngineMidSongSwitch(
     /** Live "pause after this track" state, read at commit: flips during the pending switch never reach the new engine through any other path. */
     private val stopAfterTrackPending: () -> Boolean = { false },
 ) {
+
+    /** What the last [switch] measured while aligning: engine minus ExoPlayer in ms, one per attempt. For telemetry. */
+    var alignment: String? = null
+        private set
 
     /** Returns null when the engine took over, or a short refusal code otherwise. */
     suspend fun switch(exo: ExoPlayer, item: MediaItem): String? {
@@ -172,43 +177,41 @@ internal class EngineMidSongSwitch(
             // output latency. Measured on raw-vs-heard offset below: heard offset = raw - estimate.
             val latencyEstimateMs = next.outputLatencyMs.coerceIn(0L, 400L)
 
-            // Each seek lands the engine at the target while Exo keeps advancing for the seek's
-            // duration. Aim ahead by the measured seek advance instead of chasing Exo's stale position.
-            // A landed seek is not yet a sounding engine: the writer must still prime the device
-            // buffer (~0.49 s of frames) before play(), during which the raw clock stands exactly
-            // at the target. Accepting that stationary reading would ramp Exo out into silence,
-            // so after every seek we wait until the raw position has really moved past the
-            // target, and only then measure the offset (which also feeds the measured advance).
-            var predictedSeekAdvanceMs = 25L
+            // Compare what both players sound, never the playback head: see [EnginePlayer.heardPositionMs].
+            // Every seek aims ahead of ExoPlayer by the time the engine needs to sound again. The first aim is
+            // a guess; each landing shows how far off it was, and the next aim takes that out.
+            // A landed seek is not yet a sounding engine: the writer must still prime the device buffer
+            // (~0.49 s of frames), during which the clock stands exactly at the target. Accepting that
+            // stationary reading would ramp Exo out into silence, so an offset only counts once the engine
+            // has played on ([heardOffsetMs]).
+            var aheadMs = SEEK_ADVANCE_GUESS_MS + latencyEstimateMs
             var aligned = false
             var clockMoving = true // the prime loop above already proved real movement
+            val offsets = ArrayList<Long>()
+            fun stopped() = prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)
             for (attempt in 0 until alignAttempts) {
-                if (!valid(exo, item, startSeekEpoch) || prewarmFailed || !next.isPlaying) break
+                if (stopped()) break
                 if (!hasMidSongTimeLeft(exo, minRemainingMs)) return "near_song_end"
-                val exoBefore = exo.currentPosition
-                val offset = next.rawPositionMs - exoBefore
-                if (clockMoving && abs(offset - latencyEstimateMs) <= alignTightToleranceMs) { aligned = true; break }
-                val target = (exoBefore + predictedSeekAdvanceMs + latencyEstimateMs).coerceAtLeast(0L)
+                val offset = heardOffsetMs(next, exo, ::stopped)
+                if (offset == null) { clockMoving = false; break }
+                offsets += offset
+                if (abs(offset) <= (if (attempt < TIGHT_ALIGN_ATTEMPTS) alignTightToleranceMs else positionToleranceMs)) {
+                    aligned = true
+                    break
+                }
+                if (attempt == alignAttempts - 1) break
+                // The first offset is from before any seek and says nothing about the aim.
+                if (attempt > 0) aheadMs = (aheadMs - offset).coerceIn(0L, MAX_SEEK_AHEAD_MS)
+                val target = (exo.currentPosition + aheadMs).coerceAtLeast(0L)
                 next.seekTo(next.currentMediaItemIndex, target)
-                val landed = waitForSignal(primeTimeoutMs, next, exo) {
-                    next.prewarmSettled || prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)
-                }
+                val landed = waitForSignal(primeTimeoutMs, next, exo) { next.prewarmSettled || stopped() }
                 if (!landed) { clockMoving = false; break }
-                val moved = waitForSignal(primeTimeoutMs, next, exo) {
-                    next.rawPositionMs > target || prewarmFailed || !next.isPlaying || !valid(exo, item, startSeekEpoch)
-                }
+                val moved = waitForSignal(primeTimeoutMs, next, exo) { next.rawPositionMs > target || stopped() }
                 clockMoving = moved && next.rawPositionMs > target
                 if (!clockMoving) break
-                val advanced = exo.currentPosition - exoBefore
-                if (advanced in 0L..1_000L) {
-                    predictedSeekAdvanceMs = ((predictedSeekAdvanceMs + advanced) / 2).coerceIn(0L, 500L)
-                }
             }
-            if (!aligned && clockMoving && !prewarmFailed && next.playWhenReady &&
-                abs(next.rawPositionMs - exo.currentPosition - latencyEstimateMs) <= positionToleranceMs
-            ) {
-                aligned = true
-            }
+            alignment = "offsets=$offsets ahead=$aheadMs latency=$latencyEstimateMs " +
+                "timestamp=${next.outputLatencyFromTimestamp} moving=$clockMoving"
             if (!aligned) {
                 return when {
                     prewarmFailed -> "engine_gave_up"
@@ -300,6 +303,35 @@ internal class EngineMidSongSwitch(
             }
             if (exoFocusHandedOff) runCatching { setExoFocusHandling(true) }
         }
+    }
+
+    /**
+     * How far the engine sounds ahead of ExoPlayer, in ms: the median of a few readings, taken once the engine has
+     * played on long enough for its output timestamps to be fresh. Null when it never gets that far.
+     */
+    private suspend fun heardOffsetMs(next: EnginePlayer, exo: ExoPlayer, stopped: () -> Boolean): Long? {
+        waitForSignal(primeTimeoutMs, next, exo) {
+            next.outputStretchFrames >= OutputBuffering.LATENCY_SAMPLE_FRAMES || stopped()
+        }
+        if (stopped() || next.outputStretchFrames < OutputBuffering.LATENCY_SAMPLE_FRAMES) return null
+        // Without timestamps the heard position still moves in head steps, so look over two of them.
+        val readings = if (next.outputLatencyFromTimestamp) 5 else 13
+        val seen = DoubleArray(readings)
+        for (i in 0 until readings) {
+            if (stopped()) return null
+            seen[i] = next.heardPositionMs - exo.currentPosition
+            if (i < readings - 1) waitForSignal(8L, next, exo) { false }
+        }
+        seen.sort()
+        return seen[readings / 2].roundToLong()
+    }
+
+    private companion object {
+        /** A seek takes about this long to sound again; only the first aim uses it. */
+        const val SEEK_ADVANCE_GUESS_MS = 25L
+        const val MAX_SEEK_AHEAD_MS = 1_500L
+        /** Attempts that ask for [alignTightToleranceMs] before [positionToleranceMs] will do. */
+        const val TIGHT_ALIGN_ATTEMPTS = 5
     }
 
     private fun valid(exo: ExoPlayer, item: MediaItem, startSeekEpoch: Long): Boolean =

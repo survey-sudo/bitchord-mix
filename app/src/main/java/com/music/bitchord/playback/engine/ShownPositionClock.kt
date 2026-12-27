@@ -12,6 +12,9 @@ internal data class AudioPresentation(
     val incomingFrames: Long,
     val wallNanos: Long,
     val queuedFrames: Long,
+    /** The head frame that left the speaker at [heardAtNanos] ([System.nanoTime]). Smooth where the head moves in device steps. */
+    val heardFrames: Long = headFrames,
+    val heardAtNanos: Long = 0L,
 )
 
 /**

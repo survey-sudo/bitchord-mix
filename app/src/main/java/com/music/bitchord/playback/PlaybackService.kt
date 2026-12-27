@@ -914,7 +914,7 @@ class PlaybackService : MediaLibraryService() {
         midSongEnter = { exo, item ->
             val controller = crossfade
             if (controller == null) "no_crossfade_controller" else {
-                val result = EngineMidSongSwitch(
+                val midSong = EngineMidSongSwitch(
                     checkStillValid = { e, current ->
                         engine == null && !returningToExo && player === e &&
                             e.currentMediaItem?.mediaId == current.mediaId && e.isPlaying &&
@@ -973,8 +973,11 @@ class PlaybackService : MediaLibraryService() {
                     stopAfterTrackPending = { SleepTimer.afterTrack.value },
                     onMissedFocusLossPause = { expectedFocusLossPause = true },
                     onFocusHandedOff = { handed -> pendingResumeFocus = handed },
-                ).switch(exo, item)
-                result
+                )
+                midSong.switch(exo, item).also { failure ->
+                    AutomixTelemetry.event("engine.entry.mid_song", mapOf(
+                        "outcome" to (failure ?: "entered"), "item" to item.mediaId, "alignment" to midSong.alignment))
+                }
             }
         },
         note = { mediaId, index, attemptsCount, outcome ->

@@ -525,7 +525,8 @@ internal class EngineOutput(
             // The same pass's wall instant, published last as the commit point: one volatile
             // read by a controller-facing reader returns head, source and incoming from this
             // pass alone, plus when the pass read the device head.
-            presentation = AudioPresentation(played, own, next, sampledAt, if (running && !dead) cursor - played else 0L)
+            presentation = AudioPresentation(played, own, next, sampledAt, if (running && !dead) cursor - played else 0L,
+                heardPlayed, nowNs)
             // QA render-probe runway: frames still in flight in the AudioTrack, sampled by the
             // render thread at each block start. Only while running: a priming or paused device
             // legitimately holds near-zero and must not become the window minimum. No-op in prod.

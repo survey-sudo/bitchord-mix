@@ -544,6 +544,23 @@ internal class EnginePlayer(
     internal val rawPositionMs: Long get() = position()
 
     /**
+     * What the listener hears right now, in ms of the current song. Built on the AudioTrack timestamp and carried
+     * to this instant, so it moves smoothly. [rawPositionMs] follows the playback head, which some phones move in
+     * 2,048-frame steps: one reading of it can be 43 ms old.
+     */
+    internal val heardPositionMs: Double
+        get() {
+            val out = output
+            if (state != Player.STATE_READY || inPlaceSeeking || out == null) return targetMs.toDouble()
+            val reading = out.presentation
+            val source = ownSource(reading.sourceFrames, reading.headFrames) - (reading.headFrames - reading.heardFrames)
+            val since = if (reading.queuedFrames > 0L && reading.heardAtNanos > 0L) {
+                (System.nanoTime() - reading.heardAtNanos).coerceIn(0L, 200_000_000L) * 48L / 1_000_000L
+            } else 0L
+            return (source + since) / 48.0
+        }
+
+    /**
      * Output latency in ms (raw head minus heard head over a continuous stretch, else the
      * HAL estimate). Mid-song alignment aims the raw head this far ahead of ExoPlayer's
      * heard position, so the engine sounds the same source frame ExoPlayer was sounding.

@@ -819,6 +819,26 @@ class EngineEntryCoordinatorTest {
         }
     }
 
+    /** The M6 moves its playback head 2,048 frames (43 ms) at a time. Every takeover there failed to align. */
+    @Test fun steppedPlaybackHeadStillAlignsMidSong() {
+        val rig = Rig()
+        try {
+            rig.trackHeardPcm = true
+            Speaker.headStepFrames = 2_048
+            Speaker.latencyFrames = 4_800 // 100 ms
+            rig.fakeExoState.setQueue(listOf(rig.item("ea"), rig.item("eb")), startIndex = 0, startPos = 600L)
+            val c = rig.coordinator()
+            c.start("ea", 0)
+            rig.pumpUntil("engine to take over", maxTicks = 1_500) { rig.activeEngine != null }
+            assertTrue("refused on the way: ${rig.notes}", rig.notes.none { "position_not_aligned" in it })
+            rig.pumpUntil("post-commit PCM heard", maxTicks = 300) { rig.heardFramesAfterCommit() >= 24_000L }
+            val jump = segmentSpliceJumpMs(rig)
+            assertTrue("heard PCM jump at switch %.3f ms exceeds 15 ms".format(jump), abs(jump) <= 15.0)
+        } finally {
+            rig.close()
+        }
+    }
+
     @Test fun neverTimestampUsesReportedLatencyAt250ms() {
         val rig = Rig()
         try {
