@@ -53,6 +53,23 @@ class BeatThisGridVerifierReleaseTest {
     }
 
     @Test
+    fun longSongsUseTheSpectrogramTheyWereGiven() {
+        // Their PCM is 11,025 Hz, the spectrogram is not. Without any PCM only the spectrogram can have been used:
+        // the broken model file then gives no grid, where the PCM path would have said there is nothing to check.
+        val dir = Files.createTempDirectory("beat-this-spectrogram").toFile()
+        try {
+            val model = File(dir, "beat_this_final0_q8.onnx").apply { writeBytes(ByteArray(64)) }
+            val verifier = BeatThisGridVerifier(modelPath = { model.absolutePath })
+            val spectrogram = MelSpectrogram.Spectrogram(FloatArray(100 * 128), frames = 100, mels = 128)
+            val song = request().copy(pcmMono = FloatArray(0), sampleRate = 11_025)
+            assertEquals("beat-this-no-grid", verifier.verify(song, spectrogram) { false }.note)
+            assertEquals("beat-this-unavailable", verifier.verify(song, null) { false }.note)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun releaseAfterFailedOpenReopensOnNextVerify() {
         // A present-but-invalid model file: available, tracker initializes,
         // session open fails cleanly, and release must leave the verifier
