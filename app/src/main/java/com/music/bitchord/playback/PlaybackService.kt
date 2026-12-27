@@ -1222,14 +1222,14 @@ class PlaybackService : MediaLibraryService() {
      * its generation and closes the native engine, so no prepared script can run against whatever
      * source ExoPlayer plays next. [then] runs once ExoPlayer owns playback, immediately if it already does.
      */
-    private fun yieldEngineToExo(reason: String, then: (() -> Unit)? = null) {
+    private fun yieldEngineToExo(reason: String, then: (() -> Unit)? = null, sounding: Boolean = false) {
         val live = engine
         if (live == null) { then?.invoke(); return }
         val index = live.currentMediaItemIndex
         val position = live.currentPosition
         val item = live.currentMediaItem
         announceReturnToExo(reason, index, position, null)
-        handBackToExo(index, position, 0) {
+        handBackToExo(index, position, 0, sounding = sounding) {
             if (player?.currentMediaItem == item) then?.invoke()
         }
     }
@@ -1254,13 +1254,17 @@ class PlaybackService : MediaLibraryService() {
                 if (settingsYieldJob?.isActive == true) return
                 settingsYieldJob = scope.launch {
                     val loaded = preloadExoUnder(live)
+                    // Only AutoMix off: for speed or Karaoke the listener waits to hear the change itself.
+                    val sounding = loaded != null && settingsRefusal() == AUTOMIX_OFF && alignExoUnder(live, loaded)
+                    // A call's or another app's gain resumes only the player that lost focus to it.
+                    while (!sounding && engine === live && live.awaitingFocusGain) delay(100)
                     val after = settingsYieldThen
                     settingsYieldThen = null
                     if (engine !== live) { if (engine == null) after?.invoke(); return@launch }
                     // The setting may have been put back, or a mix may have started, while it loaded.
                     val now = settingsRefusal()
-                    if (engineSettingsYield(now, live.transitionCommitted()) == SettingsYield.NOW) {
-                        yieldEngineToExo("setting_changed($now)", after)
+                    if (sounding || engineSettingsYield(now, live.transitionCommitted()) == SettingsYield.NOW) {
+                        yieldEngineToExo("setting_changed($now)", after, sounding)
                     } else if (loaded != null && player === loaded) {
                         loaded.stop()
                         loaded.clearMediaItems()
@@ -1296,6 +1300,74 @@ class PlaybackService : MediaLibraryService() {
         return exo
     }
 
+    /**
+     * AutoMix off: brings the loaded, silent ExoPlayer in time with what the listener hears from the engine and
+     * fades over to it ([AlignedHandBack]). True when ExoPlayer is the one sounding; the caller must make it the
+     * owner before this main-thread turn ends. False leaves the engine playing as if nothing was tried.
+     */
+    private suspend fun alignExoUnder(live: EnginePlayer, exo: ExoPlayer): Boolean {
+        if (exo.playbackState != Player.STATE_READY || !live.isPlaying ||
+            live.msUntilNextSong < AlignedHandBack.BUDGET_MS + ENGINE_ALIGN_MARGIN_MS) return false
+        val song = live.currentMediaItem?.mediaId
+        val index = live.currentMediaItemIndex
+        val seeks = live.seekCount
+        val started = SystemClock.uptimeMillis()
+        val volume = live.volume
+        val handBack = AlignedHandBack(
+            engineHeardMs = { live.heardReading()?.positionMs },
+            exoHeardMs = { if (exo.isPlaying) exo.currentPosition.toDouble() else null },
+            startExoAt = { ms ->
+                exo.volume = 0f
+                exo.seekTo(index, ms)
+                exo.playWhenReady = true
+            },
+            gains = { engineGain, exoGain ->
+                // Once the engine has failed or been replaced, ExoPlayer is the audible owner: leave it alone.
+                if (engine === live) {
+                    live.fadeForHandBack(engineGain)
+                    exo.volume = volume * exoGain
+                }
+            },
+            stopReason = {
+                when {
+                    engine !== live || player !== exo -> "owner_changed"
+                    settingsRefusal() != AUTOMIX_OFF -> "setting_changed"
+                    live.transitionCommitted() -> "mix_started"
+                    !live.isPlaying -> "paused"
+                    live.seekCount != seeks -> "sought"
+                    live.currentMediaItem?.mediaId != song -> "song_changed"
+                    live.mediaItemCount != exo.mediaItemCount -> "queue_changed"
+                    live.volume != volume -> "volume_changed"
+                    exo.playerError != null -> "exo_failed"
+                    crossfade?.isTransitioning() != false -> "transitioning"
+                    else -> null
+                }
+            },
+            nowMs = SystemClock::uptimeMillis,
+            sleep = { delay(it) },
+        )
+        // The engine holds audio focus until the hand-back: a request from ExoPlayer now would pause it.
+        exo.setAudioAttributes(AUDIO_ATTRIBUTES, false)
+        var failure: String? = "cancelled"
+        try {
+            failure = handBack.run()
+            if (failure == null && (0 until live.mediaItemCount).any { live.getMediaItemAt(it) != exo.getMediaItemAt(it) }) {
+                failure = "queue_changed"
+            }
+        } finally {
+            if (failure != null && engine === live) {
+                live.fadeForHandBack(1f)
+                exo.playWhenReady = false
+                exo.volume = volume
+            }
+            // Taken before the engine is released, so foreground focus is held throughout, as in [handBackToExo].
+            exo.setAudioAttributes(AUDIO_ATTRIBUTES, true)
+            AutomixTelemetry.event("engine.hand_back", mapOf("outcome" to (failure ?: "aligned"),
+                "offsets" to handBack.offsets.toString(), "tookMs" to SystemClock.uptimeMillis() - started))
+        }
+        return failure == null
+    }
+
     /** Runs [block] once ExoPlayer, just handed the queue, has prepared it (the smooth version swap
      * needs a READY player to crossfade with). Bounded: after [ENGINE_HANDBACK_READY_MS] it runs anyway,
      * because the swap's own direct-replace branch is the right answer for a player that is not ready. */
@@ -1311,7 +1383,9 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun handBackToExo(index: Int, position: Long, attempt: Int, ended: Boolean = false, then: (() -> Unit)? = null) {
+    /** [sounding]: ExoPlayer already plays this very moment of the song ([alignExoUnder]); do not move it. */
+    private fun handBackToExo(index: Int, position: Long, attempt: Int, ended: Boolean = false, sounding: Boolean = false,
+                              then: (() -> Unit)? = null) {
         val current = engine ?: run { then?.invoke(); return }
         val exo = player ?: return
         val controller = crossfade ?: return
@@ -1338,7 +1412,7 @@ class PlaybackService : MediaLibraryService() {
         exo.volume = current.volume
         // Already loaded by [preloadExoUnder]: a seek inside its buffer, not a second load.
         if (exo.playbackState == Player.STATE_READY && exo.mediaItemCount == queue.size &&
-            queue.indices.all { exo.getMediaItemAt(it) == queue[it] }) exo.seekTo(index, position)
+            queue.indices.all { exo.getMediaItemAt(it) == queue[it] }) { if (!sounding) exo.seekTo(index, position) }
         else exo.setMediaItems(queue, index, position)
         snapshotQueuedMediaItems(exo)
         engine = null
@@ -13389,6 +13463,9 @@ class PlaybackService : MediaLibraryService() {
         const val ENGINE_HANDBACK_READY_MS = 3_000L
         /** Longest a settings change waits for ExoPlayer to load under the playing engine. */
         const val ENGINE_PRELOAD_MS = 1_500L
+        const val AUTOMIX_OFF = "automix_off"
+        /** Song left after the longest alignment, so an armed mix the listener switched off never starts under it. */
+        const val ENGINE_ALIGN_MARGIN_MS = 5_000L
         const val ENGINE_REFUSED_MAX = 64
         /** Fresh-boundary grace so an async tapeRefusal check does not lose to ExoPlayer reaching positionMs=0. */
         const val ENGINE_ENTRY_AUDIBLE_GRACE_MS = ENGINE_ENTRY_DIRECT_GRACE_MS

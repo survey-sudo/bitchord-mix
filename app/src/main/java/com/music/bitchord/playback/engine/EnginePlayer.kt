@@ -540,6 +540,23 @@ internal class EnginePlayer(
     /** True when a paused pre-warmed deck is ready at its target and no in-place seek is still running. */
     internal val prewarmSettled: Boolean get() = state == Player.STATE_READY && active != null && !inPlaceSeeking
 
+    /** Paused by a call or another app that will give the sound back: that gain resumes this player, and only it. */
+    internal val awaitingFocusGain: Boolean get() = !play && focus.awaitingGain
+
+    /** Changes with every seek, so a hand-back in progress knows the listener moved. */
+    internal val seekCount: Long get() = seekEpoch.toLong()
+
+    /** Song time left before an armed mix or the end of the song; [Long.MAX_VALUE] when neither is known. */
+    internal val msUntilNextSong: Long
+        get() {
+            val end = minOf(duration.takeIf { it > 0L } ?: Long.MAX_VALUE,
+                anchor?.takeIf { armed }?.frozenExitMs ?: Long.MAX_VALUE)
+            return if (end == Long.MAX_VALUE) end else end - position()
+        }
+
+    /** The engine's side of the hand-back fade. The listener's own volume, which the session shows, stays put. */
+    internal fun fadeForHandBack(factor: Float) { output?.volume = gain * ducking * factor }
+
     /** Heard source position without the controller-facing wall-clock extrapolation, for switch alignment. */
     internal val rawPositionMs: Long get() = position()
 

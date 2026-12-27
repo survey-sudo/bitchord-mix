@@ -50,6 +50,8 @@ internal class EngineFocus(
         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BitChord:AutoMix")
     private var held = false
     private var transient = false
+    /** A call or another app has the sound for now, and its end will start playback again. */
+    val awaitingGain: Boolean get() = held && transient
     private var noisyRegistered = false
     /** Set by [handOffForResume]: a takeover aborted on this loss; the registered request stays
      *  alive so a real gain can resume the caller. While set, [release] is a no-op. */
