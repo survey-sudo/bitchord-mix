@@ -2234,6 +2234,9 @@ class PairPreparer(
             outDecodeRangeMs = TimeRangeMs(0, outFrames / 48),
             inDecodeRangeMs = TimeRangeMs(0, inFrames / 48),
             excludedRecipeIds = request.excludedRecipeIds,
+            // Stems are not in hand yet: keep stem moves non-executable so the dry plan wins
+            // while its assumed stem evidence names the windows to prepare.
+            stemReadiness = StemReadiness { false },
             lookahead = true,
         )
         return PrepPriority.planning {

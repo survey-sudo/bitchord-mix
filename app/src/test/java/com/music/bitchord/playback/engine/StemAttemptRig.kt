@@ -628,7 +628,7 @@ internal class StemAttemptRig(
         recipeId = "F4", recipeName = "Mashup",
         candidateEvidence = CandidateEvidence(assumed = listOf(CandidateScoreSummary(
             "F4", "Mashup", 1.0, exitMs = exitMs, entryMs = entryMs, overlapMs = overlapMs,
-            needsStems = true, stemsReady = true, requiredStemDecks = decks,
+            needsStems = true, stemsReady = false, requiredStemDecks = decks,
         ))),
     )
 
@@ -647,7 +647,7 @@ internal class StemAttemptRig(
             recipeId = "F4", recipeName = "Mashup",
             candidateEvidence = CandidateEvidence(assumed = listOf(CandidateScoreSummary(
                 "F4", "Mashup", 1.0, exitMs = exit, entryMs = 0L, overlapMs = 2_000L,
-                needsStems = true, stemsReady = true,
+                needsStems = true, stemsReady = false,
                 requiredStemDecks = setOf(DeckTarget.OUT),
             ))),
         )
