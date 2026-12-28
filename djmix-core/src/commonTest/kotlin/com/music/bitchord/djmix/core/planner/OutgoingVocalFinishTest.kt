@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.core.planner
 
+import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import kotlin.test.Test
@@ -13,7 +14,7 @@ class OutgoingVocalFinishTest {
     private fun request(timedWords: Boolean) = PlannerRequest(1, TrackAnalysisV3(trackId = "out", durationMs = 243_000,
         lyricSpans = if (timedWords) words.map { LyricPhraseSpan(it.first, it.second) }
         else listOf(LyricPhraseSpan(232_890, 236_650), LyricPhraseSpan(236_650, 238_620))),
-        TrackAnalysisV3(trackId = "in", durationMs = 240_000), lyricsOut = lines)
+        TrackAnalysisV3(trackId = "in", durationMs = 240_000), djLevel = DjLevel.CLUB, positionMs = 200_000, lyricsOut = lines)
 
     @Test
     fun aLineThatFitsIsSungToItsEnd() =

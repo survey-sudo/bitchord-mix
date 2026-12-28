@@ -735,22 +735,24 @@ private fun BitChordApp(
         )
     }
     playerSheetMotion.windowInfo = LocalWindowInfo.current
-    // Whether a portrait player fully up has the page covered and its window
-    // surface let go. While the activity surface is up (opening, a show trigger
-    // about to reveal the page, or a snapshot about to record it) the page
-    // keeps drawing so the reveal never shows a stale or background-only frame.
-    val coveredByPlayer by remember {
-        derivedStateOf {
-            showNowPlaying && playerDock.attached && playerDock.openFraction() >= 1f &&
-                coveredWindow.state == CoveredActivityWindow.State.HIDDEN
-        }
-    }
     // "Reduce animation" keeps the player as it always was: M3's own slide up
     // and down, its own scrim and window animations, no pull from the mini
     // player and no artwork flying between the two. Everything below that
     // takes part in the docking asks for [activeDock] / this, never for the
     // dock or the motion directly.
     val reducePlayerMotion by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
+    // Whether a portrait player fully up has the page covered and its window
+    // surface let go. While the activity surface is up (opening, a show trigger
+    // about to reveal the page, or a snapshot about to record it) the page
+    // keeps drawing so the reveal never shows a stale or background-only frame.
+    // Where that surface is never let go, the page rests as soon as it is covered.
+    val keepsPageWindow = reducePlayerMotion || !phoneFullscreenPlayer(windowWidth, windowHeight)
+    val coveredByPlayer by remember(keepsPageWindow) {
+        derivedStateOf {
+            showNowPlaying && playerDock.attached && playerDock.openFraction() >= 1f &&
+                (keepsPageWindow || coveredWindow.state == CoveredActivityWindow.State.HIDDEN)
+        }
+    }
     val activeDock = playerDock.takeIf { !reducePlayerMotion }
     playerSheetMotion.flingVelocity = with(LocalDensity.current) { PLAYER_PULL_FLING_VELOCITY.toPx() }
     // How the app takes the player down, whatever for: a back press, or a page
