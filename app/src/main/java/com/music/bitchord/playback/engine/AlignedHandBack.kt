@@ -65,11 +65,15 @@ internal class AlignedHandBack(
         return "position_not_aligned"
     }
 
-    /** Takes [offset] out by changing ExoPlayer's speed for a while. False when the hand-back is off. */
+    /**
+     * Takes [offset] out by changing ExoPlayer's speed. False when the hand-back is off. Always for the same long time:
+     * ExoPlayer takes a new speed up only at its next pass, up to a quarter of a second later on the M6. A short change
+     * was missed altogether or ran several times too long there; over two seconds that is a tenth of the offset.
+     */
     private suspend fun nudge(offset: Double): Boolean {
-        val end = nowMs() + (abs(offset) / NUDGE_RATE).roundToLong()
+        val end = nowMs() + NUDGE_MS
         try {
-            exoRate(if (offset > 0) 1f - NUDGE_RATE.toFloat() else 1f + NUDGE_RATE.toFloat())
+            exoRate((1.0 - offset / NUDGE_MS).toFloat())
             while (nowMs() < end) {
                 if (stopReason() != null) return false
                 sleep(minOf(SAMPLE_MS, end - nowMs()))
@@ -129,8 +133,8 @@ internal class AlignedHandBack(
         const val BUDGET_MS = 25_000L
         const val SEEKS = 4
         const val NUDGES = 4
-        /** A tenth faster or slower: 100 ms are made up in a second. Further off than the limit, a seek is quicker. */
-        const val NUDGE_RATE = 0.1
+        const val NUDGE_MS = 2_000L
+        /** Further off than this, a seek is quicker. */
         const val NUDGE_MAX_MS = 150.0
         const val TIGHT_MS = 8.0
         const val LOOSE_MS = 20.0
