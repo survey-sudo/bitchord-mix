@@ -1169,8 +1169,6 @@ class TrackAnalyzer(
         stemWorkActive.incrementAndGet()
         try {
         var complete = true
-        var skippedLate = false
-        var anyWindowReady = false
         // The first separation of this run pays the cold first-chunk premium; later windows are warm.
         var separatedAny = false
         fun yieldToLive() = !live && liveStemRequests.get() > 0
@@ -1183,7 +1181,6 @@ class TrackAnalyzer(
             val version = assetVersion()
             if (version != null && stemSeparator.hasCachedCoverage(stemAssetKey(id, version), sampleRate, start, end, wantFourForWindow)) {
                 stemTelemetry(outId, inId, id, start, "window", 0, "covered")
-                anyWindowReady = true
                 continue
             }
             // Wave 6 schedule gate: never start a window whose purpose is gone
@@ -1198,40 +1195,25 @@ class TrackAnalyzer(
             // A prefetch under the commit→handover hold does NOT refuse here:
             // it falls through to awaitStemAdmission, which waits out the hold
             // (yield) and then runs — the request is never lost.
-            //
-            // Each target window is judged on its own remaining work (plus the
-            // measured replan), never on later windows: a later window that will
-            // not fit must not refuse the first one that does. A same-plan frozen
-            // target still needs every required window, so it keeps the whole sum.
-            val gateSecs = if (purpose == StemPurpose.TARGET && frozenPlan) {
-                uncoveredRemainingSecs(pending.map { it.start to it.end }, windowIndex) { idx ->
-                    val w = pending[idx]
-                    val v = w.version()
-                    v != null && stemSeparator.hasCachedCoverage(
-                        stemAssetKey(w.trackId, v), sampleRate, w.start, w.end,
-                        requireFourStems && stemSeparator.fourStemAllowed(),
-                    )
-                }
-            } else {
-                listOf(end - start)
+            // A target is judged whole: a mix that names both songs takes nothing less, so one song's
+            // stems alone would be work for nobody.
+            val remainingUncoveredSecs = uncoveredRemainingSecs(
+                pending.map { it.start to it.end }, windowIndex,
+            ) { idx ->
+                val w = pending[idx]
+                val v = w.version()
+                v != null && stemSeparator.hasCachedCoverage(
+                    stemAssetKey(w.trackId, v), sampleRate, w.start, w.end,
+                    requireFourStems && stemSeparator.fourStemAllowed(),
+                )
             }
             val firstChunkExtraAtAdmission = !separatedAny
             val gate = stemSchedule.admission(
-                purpose, gateToken, gateSecs, remainingMs(), frozenPlan, firstChunkExtraAtAdmission,
+                purpose, gateToken, remainingUncoveredSecs, remainingMs(), frozenPlan, firstChunkExtraAtAdmission,
             )
-            if (gate == StemGateDecision.STOP_ESTIMATED_LATE && purpose == StemPurpose.TARGET && !frozenPlan) {
-                // This window cannot finish before the cutoff. Keep whatever the other deck can
-                // still provide: skip it and let the caller's replan choose a mix that needs only
-                // the stems that are in hand. If nothing is ready afterwards the outcome still
-                // refuses the replan.
-                refusal(gate.name, id, start,
-                    stemSchedule.estimatedRemainingMs(gateSecs, 0L, frozenPlan, firstChunkExtraAtAdmission))
-                skippedLate = true
-                continue
-            }
             if (gate != StemGateDecision.RUN && gate != StemGateDecision.STOP_COMMIT_HANDOVER) {
                 refusal(gate.name, id, start,
-                    stemSchedule.estimatedRemainingMs(gateSecs, 0L, frozenPlan, firstChunkExtraAtAdmission))
+                    stemSchedule.estimatedRemainingMs(remainingUncoveredSecs, 0L, frozenPlan, firstChunkExtraAtAdmission))
                 scheduleStopped.set(true)
                 return StemRunOutcome(ready = false, scheduleRefused = true)
             }
@@ -1303,7 +1285,7 @@ class TrackAnalyzer(
                             if (thermalPause) thermalInterrupted.set(true)
                             val budgetDeferred = freshStemDeferReason(outId, purpose, admission = false)
                             val scheduleCause = stemSchedule.abortCause(
-                                purpose, gateToken, gateSecs,
+                                purpose, gateToken, remainingUncoveredSecs,
                                 elapsedNow() - began, remainingMs(), frozenPlan, firstChunkOfAttempt,
                             )
                             if (scheduleCause == "schedule_stop") scheduleStopped.set(true)
@@ -1443,14 +1425,9 @@ class TrackAnalyzer(
             } finally {
                 memoryTrace.close()
             }
-            if (windowReady.get()) anyWindowReady = true
             complete = complete && windowReady.get()
         }
-        val ready = complete && !skippedLate
-        // A late later window keeps the refusal only when nothing usable came out of the target
-        // (or the plan is a frozen same-plan variant that cannot play with one deck's stems).
-        val refused = scheduleStopped.get() || (skippedLate && (frozenPlan || !anyWindowReady))
-        return StemRunOutcome(ready = ready, scheduleRefused = refused)
+        return StemRunOutcome(ready = complete, scheduleRefused = scheduleStopped.get())
         } finally {
             stemWorkActive.decrementAndGet()
             if (!released) scheduleModelReaper()

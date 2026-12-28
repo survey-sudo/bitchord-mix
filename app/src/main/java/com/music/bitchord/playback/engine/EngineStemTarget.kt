@@ -10,6 +10,9 @@ import com.music.bitchord.playback.smart.StemChunks
 /** Tempo-interpolation allowance on each side of the plan's exact window (evidence is in mix time). */
 private const val TARGET_SLACK_SEC = 2.0
 
+/** Of a trimmed allowance, what stays before the window. Its start is the plan's own; tempo moves the end. */
+private const val TARGET_SLACK_BEFORE_SEC = 0.2
+
 /** A variant of an admitted recipe has a different deadline from a newly ranked placement. */
 internal class EngineStemTarget private constructor(
     private val dry: TransitionPlanV1,
@@ -53,7 +56,8 @@ internal class EngineStemTarget private constructor(
             val slack = span - exactSpan
             val low = maxOf(0.0, exact.second - span)
             val high = minOf(exact.first, endBound - span).coerceAtLeast(low)
-            val from = (exact.first - slack / 2.0).coerceIn(low, high)
+            val before = if (slack >= 2.0 * TARGET_SLACK_SEC) TARGET_SLACK_SEC else minOf(TARGET_SLACK_BEFORE_SEC, slack / 2.0)
+            val from = (exact.first - before).coerceIn(low, high)
             return from to from + span
         }
         return bounds(DeckTarget.OUT, exitMs, outSeconds) to bounds(DeckTarget.IN, entryMs, inSeconds)

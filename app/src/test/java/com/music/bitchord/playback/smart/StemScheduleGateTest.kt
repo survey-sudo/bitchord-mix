@@ -537,14 +537,16 @@ class StemScheduleGateTest {
             assertEquals(2, StemChunks.count(window.second - window.first))
             assertTrue("$deck contains exact", window.first <= exact.first + 1e-6 && window.second >= exact.second - 1e-6)
             assertEquals(20.68, window.second - window.first, 1e-4)
+            assertTrue("$deck: tempo moves the end, so the room is there", window.second - exact.second > 0.85)
         }
         // An exact window above the two-chunk boundary keeps the full 2 s slack on each side.
         val longHint = hint.copy(overlapMs = 18_000L)
         val longDry = stemLeadPlan(frozenExitMs = 201_326L, evidence = CandidateEvidence(assumed = listOf(longHint)))
         val longTarget = requireNotNull(EngineStemTarget.from(longDry, dryVariant = false))
         val (longOut, _) = longTarget.estimatedWindows(300.0, 300.0)
-        assertEquals(3, StemChunks.count(requireNotNull(longOut).second - longOut.first))
-        assertEquals(26.0, longOut.second - longOut.first, 1e-4)
+        val longWindow = requireNotNull(longOut)
+        assertEquals(3, StemChunks.count(longWindow.second - longWindow.first))
+        assertEquals(26.0, longWindow.second - longWindow.first, 1e-4)
     }
 
     // ---- N2 exit-endpoint correction: the 45 s cold lead judges the transition
