@@ -3568,6 +3568,9 @@ class PlaybackService : MediaLibraryService() {
                 }
                 trackAnalyzer.requestStemPrefetch(request.outTrack.id, request.inTrack.id, request.sampleRate)
             },
+            stopPairStemPrefetch = { outId, inId ->
+                trackAnalyzer.stopStemPrefetchForPair(outId, inId)
+            },
             planSelector = com.music.bitchord.playback.djmix.DefaultTransitionPlanSelector(),
             decodeRegion = { track, from, to, rate ->
                 val uri = (track.uri as? Uri) ?: track.mediaItem?.localConfiguration?.uri

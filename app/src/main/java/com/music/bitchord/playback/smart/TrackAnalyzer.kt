@@ -976,6 +976,20 @@ class TrackAnalyzer(
         if (com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff()) null
         else StemBudgetGate.appMemoryWait(appPssBytes(), windowSec)
 
+    /**
+     * The plan for this pair is known to want no stems: stop its speculative prefetch and keep it
+     * from restarting for the same pair. The cache is untouched, so stems already separated can
+     * still serve another mix. Exact target work (if a later plan wants stems) is a separate lane.
+     */
+    @Synchronized
+    fun stopStemPrefetchForPair(outId: String, inId: String) {
+        val pair = stemPrefetchPair ?: return
+        if (pair.first != outId || pair.second != inId) return
+        if (stemPrefetchComplete) return
+        stemPrefetchComplete = true
+        stemPrefetchJob?.cancel()
+    }
+
     @Synchronized
     fun requestStemPrefetch(outId: String, inId: String, sampleRate: Int = 48_000) {
         if (released || !stemsEnabled() || outId.isBlank() || inId.isBlank()) return

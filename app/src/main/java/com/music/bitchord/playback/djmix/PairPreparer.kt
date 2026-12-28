@@ -54,6 +54,7 @@ import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.djmix.core.planner.StemReadiness
+import com.music.bitchord.djmix.core.planner.maestro.isStemDependentMove
 import com.music.bitchord.playback.smart.PortfolioCandidateRef
 import com.music.bitchord.playback.smart.TryAnotherMoveDecision
 import com.music.bitchord.playback.smart.TRY_ANOTHER_MOVE_MIN_LEAD_MS
@@ -495,6 +496,8 @@ class PairPreparer(
     private val cachedStemProvider: (String) -> com.music.bitchord.playback.smart.StemProvider? = { null },
     private val cachedStemCoverage: (String, Int, Double, Double, Boolean) -> Boolean = { _, _, _, _, _ -> false },
     private val requestPairStemPrefetch: (PrepRequest) -> Unit = {},
+    /** The selected plan needs no stem work: stop this pair's speculative prefetch. */
+    private val stopPairStemPrefetch: (String, String) -> Unit = { _, _ -> },
     private val lookupAnalyzerStems: ((String, LoopRegion, Int, Collection<StemKind>) -> StemSet?)? = null,
     private val mayHaveAnalyzerStems: ((String, String, Int, Collection<StemKind>) -> Boolean)? = null,
     private val pcmAssetVersion: (PrepTrack) -> String? = { it.uri?.toString() ?: it.id },
@@ -646,7 +649,13 @@ class PairPreparer(
         ): Map<String, Double> = this@PairPreparer.plannerWeightsFor(outTrackId, outAnalysis, inTrackId, inAnalysis)
         override fun selectPlan(input: PlanInput): SelectedPlan? = PrepPriority.planning {
             val floorFrom = input.floorFrom ?: activeRequest?.takeIf { it.machineGeneration == input.machineGeneration }?.floorFrom
-            val selected = planSelector.select(input.copy(floorFrom = floorFrom)) ?: return@planning null
+            fun decided(selected: SelectedPlan): SelectedPlan {
+                if (floorFrom == null && selectedWantsNoStemWork(selected)) {
+                    stopPairStemPrefetch(input.outTrack.id, input.inTrack.id)
+                }
+                return selected
+            }
+            val selected = decided(planSelector.select(input.copy(floorFrom = floorFrom)) ?: return@planning null)
             if (floorFrom != null || selected.transitionPlanV1?.isFloor == true) return@planning selected
             val pin = pinnedRecipeId.getAndSet("")
             if (pin.isBlank()) return@planning selected
@@ -654,7 +663,7 @@ class PairPreparer(
                 it.recipeId == pin && it.outTrackId == input.outTrack.id && it.inTrackId == input.inTrack.id &&
                     pin !in input.excludedRecipeIds && input.excludedRecipes.none { recipe -> recipe.code == pin }
             } ?: return@planning selected
-            selected.copy(transitionPlanV1 = pinned)
+            decided(selected.copy(transitionPlanV1 = pinned))
         }
         override fun telemetryEvent(name: String, fields: Map<String, Any?>) = this@PairPreparer.telemetryEvent(name, fields)
         override fun resolveTransitionPlanV1(
@@ -1835,6 +1844,15 @@ class PairPreparer(
                 StemWindowPlanner.hasRequiredKinds(it, kinds) && it.sampleRate == rate &&
                     it.frames == dry.left.size && kotlin.math.abs(it.regionStartSec - dry.start) <= 0.5 / rate
             }
+    }
+
+    /** Mirrors EngineStemTarget.from: no stem target will be issued for this plan, so generic prefetch is wasted. */
+    private fun selectedWantsNoStemWork(selected: SelectedPlan): Boolean {
+        val v1 = selected.transitionPlanV1 ?: return false
+        if (v1.requiredStems.isNotEmpty() || v1.isFloor) return false
+        if (v1.choreography?.technique?.isStemDependentMove == true) return false
+        val hint = v1.candidateEvidence?.assumed?.firstOrNull() ?: return true
+        return !(hint.needsStems && hint.stemsReady == false)
     }
 
     private fun liveStemsExpected(request: PrepRequest): Boolean {
