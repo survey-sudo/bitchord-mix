@@ -1574,6 +1574,7 @@ internal class EnginePlayer(
                     if (armed) start() else afterDryArm = start
                 }
             }
+            maybeStartLookaheadStems()
             if (settled != step && selected == null) {
                 log("ANALYSIS_PENDING", "step=$step out=${quality(a.id)} in=${quality(b.id)}")
             }
