@@ -917,6 +917,7 @@ class PlaybackService : MediaLibraryService() {
             val controller = crossfade
             if (controller == null) "no_crossfade_controller" else {
                 val midSong = EngineMidSongSwitch(
+                    exoHeardMs = ::exoHeardMs,
                     checkStillValid = { e, current ->
                         engine == null && !returningToExo && player === e &&
                             e.currentMediaItem?.mediaId == current.mediaId && e.isPlaying &&
@@ -1302,6 +1303,18 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /**
+     * What the session's ExoPlayer sounds right now, in ms of its song. Its own position stands still between its
+     * passes ([com.music.bitchord.playback.audio.HeardPosition]); it is used only when the sink has no fresh reading.
+     */
+    private fun exoHeardMs(exo: ExoPlayer): Double {
+        val reported = exo.currentPosition.toDouble()
+        val heard = if (exo === player && exo.isPlaying) {
+            activeFilter.heard?.msAt(System.nanoTime(), exo.playbackParameters.speed)
+        } else null
+        return heard?.takeIf { kotlin.math.abs(it - reported) < EXO_HEARD_SANITY_MS } ?: reported
+    }
+
+    /**
      * AutoMix off: brings the loaded, silent ExoPlayer in time with what the listener hears from the engine and
      * fades over to it ([AlignedHandBack]). True when ExoPlayer is the one sounding; the caller must make it the
      * owner before this main-thread turn ends. False leaves the engine playing as if nothing was tried.
@@ -1316,7 +1329,7 @@ class PlaybackService : MediaLibraryService() {
         val volume = live.volume
         val handBack = AlignedHandBack(
             engineHeardMs = { live.heardReading()?.positionMs },
-            exoHeardMs = { if (exo.isPlaying) exo.currentPosition.toDouble() else null },
+            exoHeardMs = { if (exo.isPlaying) exoHeardMs(exo) else null },
             startExoAt = { ms ->
                 exo.volume = 0f
                 exo.seekTo(index, ms)
@@ -13467,6 +13480,8 @@ class PlaybackService : MediaLibraryService() {
         const val AUTOMIX_OFF = "automix_off"
         /** Song left after the longest alignment, so an armed mix the listener switched off never starts under it. */
         const val ENGINE_ALIGN_MARGIN_MS = 5_000L
+        /** Further apart than this, the sink and the player are not talking about the same song. */
+        const val EXO_HEARD_SANITY_MS = 5_000.0
         const val ENGINE_REFUSED_MAX = 64
         /** Fresh-boundary grace so an async tapeRefusal check does not lose to ExoPlayer reaching positionMs=0. */
         const val ENGINE_ENTRY_AUDIBLE_GRACE_MS = ENGINE_ENTRY_DIRECT_GRACE_MS

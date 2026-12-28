@@ -19,7 +19,7 @@ class AlignedHandBackTest {
         val clockErrorMs: Double = 40.0,
         val frameMs: Double = 26.12,
         val delayJitterMs: Int = 0,
-        /** The M6 (28 Dec): ExoPlayer's position wanders by 10 to 20 ms for seconds after a seek. */
+        /** A clock that also wanders for seconds after a seek: harder than any phone seen so far. */
         val wanderMs: Double = 18.0,
         seed: Long = 1,
     ) {

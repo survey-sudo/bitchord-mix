@@ -56,8 +56,8 @@ internal class AlignedHandBack(
     /**
      * ExoPlayer minus engine once ExoPlayer's clock can be trusted. After a seek it first counts written frames,
      * then moves to the device's timestamps and spreads the correction over about a second, so an early reading can
-     * be tens of ms wrong while looking calm. On the M6 it also wanders by 10 to 20 ms for seconds. So: wait, take
-     * long windows, and believe two neighbours that agree. The listener hears the engine all along.
+     * be tens of ms wrong while looking calm. So: wait, take long windows, and believe two neighbours that agree.
+     * The listener hears the engine all along.
      */
     private suspend fun settledOffsetMs(target: Long, deadline: Long): Double? {
         var previous: Double? = null
