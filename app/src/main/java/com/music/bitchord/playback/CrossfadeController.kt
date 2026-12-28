@@ -1481,6 +1481,18 @@ class CrossfadeController(
      * this to clear rather than proceed anyway.
      */
     internal fun engineRequest(owner: Player) = prepCoordinator.prepRequestFor(owner)
+    internal fun engineLookaheadRequest(
+        owner: Player,
+        outItem: MediaItem,
+        outIndex: Int,
+        inItem: MediaItem,
+        inIndex: Int,
+        positionSec: Double,
+        outDurationMs: Long,
+        inDurationMs: Long,
+    ) = prepCoordinator.lookaheadRequestFor(
+        owner, outItem, outIndex, inItem, inIndex, positionSec, outDurationMs, inDurationMs,
+    )
     /** Set by the service: the engine while it owns playback, else null. The status and analysis
      * publishers read the queue from it then, since the ExoPlayer it took over from is empty. */
     internal var enginePlayer: () -> Player? = { null }

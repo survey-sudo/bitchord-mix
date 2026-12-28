@@ -778,7 +778,7 @@ class TrackAnalyzer(
     private val stemMemoryGeneration = AtomicLong(0)
     @Volatile var onStemCacheUpdated: ((String) -> Unit)? = null
 
-    private data class PendingStemWindow(val trackId: String, val start: Double, val end: Double,
+    internal data class PendingStemWindow(val trackId: String, val start: Double, val end: Double,
         val version: () -> String?, val read: () -> com.music.bitchord.playback.loopmix.LoopRegion?)
 
     // Speculative tiles yield to the current renderer's specific, versioned tape spans.
@@ -868,6 +868,68 @@ class TrackAnalyzer(
             }
         } finally {
             liveStemRequests.decrementAndGet()
+        }
+    }
+
+    /** Measured per-chunk rate for a lookahead window, or the conservative cold assumption. */
+    internal fun estimateStemWindowMs(spanSeconds: Double): Long? {
+        if (!spanSeconds.isFinite() || spanSeconds <= 0.0) return null
+        stemSchedule.timings.estimateMs(spanSeconds)?.let { return it }
+        val chunks = StemChunks.count(spanSeconds)
+        if (chunks <= 0) return null
+        return (42_000.0 * (chunks + FIRST_CHUNK_EXTRA_RATIO)).toLong()
+    }
+
+    /** Whether the exact lookahead window for this tape's asset is already cached as four stems. */
+    internal fun lookaheadWindowCovered(tape: Tape, window: Pair<Double, Double>?): Boolean {
+        if (window == null) return false
+        if (!window.first.isFinite() || !window.second.isFinite() || window.second <= window.first) return false
+        return stemSeparator.hasCachedCoverage(
+            stemAssetKey(tape.id, tape.asset), 48_000, window.first, window.second,
+            fourStemWanted(background = true),
+        )
+    }
+
+    /**
+     * Speculative exact windows for the next pair (B -> C) on the background stem lane.
+     * Same tape asset keys as [prepareEngineStems]; live=false, purpose PREFETCH and a
+     * pair-scoped prefetch token. Never issues a target, arms, replans or touches selection.
+     * OUT (B) runs first, then IN (C); a window whose estimate cannot fit before
+     * [remainingMs] is skipped, never started.
+     */
+    internal suspend fun prepareLookaheadStems(
+        b: Tape,
+        c: Tape,
+        windows: Pair<Pair<Double, Double>?, Pair<Double, Double>?>,
+        stillWanted: () -> Boolean,
+        remainingMs: () -> Long? = { null },
+        unwantedReason: () -> String? = { null },
+        onWindowOutcome: ((PendingStemWindow, String, String?, Long) -> Unit)? = null,
+    ): StemPrepOutcome {
+        if (!stemsEnabled() || !stillWanted()) return StemPrepOutcome.INCOMPLETE
+        fun window(tape: Tape, bounds: Pair<Double, Double>?): PendingStemWindow? = bounds?.let {
+            PendingStemWindow(tape.id, it.first, it.second, { tape.asset }, { tape.region(it) })
+        }
+        val pending = listOfNotNull(window(b, windows.first), window(c, windows.second))
+        if (pending.isEmpty()) return StemPrepOutcome.INCOMPLETE
+        val token = stemSchedule.beginPrefetch(b.id to c.id)
+        val memoryGeneration = stemMemoryGeneration.get()
+        val outcome = runStemWindows(
+            b.id, c.id, 48_000, pending, memoryGeneration, fourStemWanted(background = true),
+            stillWanted, live = false, purpose = StemPurpose.PREFETCH, token = token,
+            windowGate = { w ->
+                val left = remainingMs()
+                val estimate = estimateStemWindowMs(w.end - w.start)
+                if (left != null && estimate != null && estimate > left) "no_time_before_commit" else null
+            },
+            onWindowOutcome = onWindowOutcome,
+            unwantedReason = unwantedReason,
+        )
+        return when {
+            outcome.scheduleRefused -> StemPrepOutcome.SCHEDULE_REFUSED
+            outcome.budgetDeferred -> StemPrepOutcome.BUDGET_DEFERRED
+            outcome.ready -> StemPrepOutcome.READY
+            else -> StemPrepOutcome.INCOMPLETE
         }
     }
 
@@ -1144,6 +1206,12 @@ class TrackAnalyzer(
         token: StemToken? = null,
         frozenPlan: Boolean = false,
         positionMs: () -> Long? = { null },
+        /** Lookahead-only gate: returns a skip reason when this window must not start. */
+        windowGate: ((PendingStemWindow) -> String?)? = null,
+        /** Lookahead-only per-window outcome: computed/covered/aborted + reason + seconds. */
+        onWindowOutcome: ((PendingStemWindow, String, String?, Long) -> Unit)? = null,
+        /** Lookahead-only reason when [stillWanted] turns false. */
+        unwantedReason: (() -> String?)? = null,
     ): StemRunOutcome {
         // No token (defensive): mint a prefetch token so decide() still works;
         // the live lane always passes the EnginePlayer-issued token.
@@ -1175,12 +1243,29 @@ class TrackAnalyzer(
         for ((windowIndex, pendingWindow) in pending.withIndex()) {
             val (id, start, end, assetVersion, read) = pendingWindow
             val window = start to end
+            val windowBeganAt = elapsedNow()
+            var windowOutcome: Pair<String, String?>? = null
+            val lastAbortReason = AtomicReference<String?>(null)
+            val lastResultStatus = AtomicReference<String?>(null)
+            fun reportWindow(result: String, reason: String?) {
+                if (windowOutcome != null) return
+                windowOutcome = result to reason
+                onWindowOutcome?.invoke(pendingWindow, result, reason, elapsedNow() - windowBeganAt)
+            }
+            try {
             val wantFourForWindow = requireFourStems && stemSeparator.fourStemAllowed()
             val wanted = { stillWanted?.invoke() ?: (id !in cancelled) }
             // Already separated and cached: nothing to queue, no permit to take, no decode to pay.
             val version = assetVersion()
             if (version != null && stemSeparator.hasCachedCoverage(stemAssetKey(id, version), sampleRate, start, end, wantFourForWindow)) {
                 stemTelemetry(outId, inId, id, start, "window", 0, "covered")
+                reportWindow("covered", null)
+                continue
+            }
+            val lookaheadGateReason = windowGate?.invoke(pendingWindow)
+            if (lookaheadGateReason != null) {
+                reportWindow("aborted", lookaheadGateReason)
+                complete = false
                 continue
             }
             // Wave 6 schedule gate: never start a window whose purpose is gone
@@ -1215,6 +1300,7 @@ class TrackAnalyzer(
                 refusal(gate.name, id, start,
                     stemSchedule.estimatedRemainingMs(remainingUncoveredSecs, 0L, frozenPlan, firstChunkExtraAtAdmission))
                 scheduleStopped.set(true)
+                reportWindow("aborted", gate.name)
                 return StemRunOutcome(ready = false, scheduleRefused = true)
             }
             val deferReason = freshStemDeferReason(
@@ -1227,6 +1313,7 @@ class TrackAnalyzer(
                 val middle = (start + end) / 2
                 val cachedInside = version != null && stemSeparator.hasCachedCoverage(
                     stemAssetKey(id, version), sampleRate, maxOf(start, middle - .5), minOf(end, middle + .5), wantFourForWindow)
+                reportWindow("aborted", "budget_$deferReason")
                 return StemRunOutcome(ready = false, scheduleRefused = false, budgetDeferred = !cachedInside)
             }
             val memoryTrace = ProcessMemory.Trace.start()
@@ -1242,7 +1329,10 @@ class TrackAnalyzer(
                 yielded.set(false)
                 if (!PrepThermalGate.awaitReady({ PrepThermalGate.currentStatus(context) }) {
                         released || stopped || !stemsEnabled() || !wanted() || memoryGeneration != stemMemoryGeneration.get()
-                    }) return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
+                    }) {
+                    reportWindow("aborted", unwantedReason?.invoke() ?: lastAbortReason.get() ?: "thermal_wait")
+                    return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
+                }
                 // Hold off, holding nothing, while higher-priority work needs the cores.
                 // A prefetch under the commit→handover hold waits here (yield) and
                 // resumes by itself at handover — never refused, never lost, and
@@ -1273,8 +1363,19 @@ class TrackAnalyzer(
                 } finally {
                     stemWorkActive.incrementAndGet()
                 }
-                if (!admitted) return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
-                if (!stemMemorySufficient(128L * 1024 * 1024)) return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
+                if (!admitted) {
+                    reportWindow("aborted", unwantedReason?.invoke() ?: lastAbortReason.get() ?: "not_admitted")
+                    return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
+                }
+                if (!stemMemorySufficient(128L * 1024 * 1024)) {
+                    reportWindow("aborted", "low_memory")
+                    return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
+                }
+                val retryGateReason = windowGate?.invoke(pendingWindow)
+                if (retryGateReason != null) {
+                    reportWindow("aborted", retryGateReason)
+                    return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
+                }
                 // One process-wide stem lane + shared analysis memory permit. No 18 s live wrapper.
                 suspendCancellableCoroutine<Unit> { continuation ->
                     val abortCause = AtomicReference<String?>(null)
@@ -1300,7 +1401,7 @@ class TrackAnalyzer(
                             val cause = when {
                                 !continuation.isActive -> "cancelled"
                                 released || stopped -> "stopped"
-                                !wanted() -> "pair_changed"
+                                !wanted() -> unwantedReason?.invoke() ?: "pair_changed"
                                 // Wave 6: purpose gone (schedule_stop), or estimated
                                 // REMAINING work (full estimate minus elapsed, plus
                                 // later uncached windows and the measured replan) no
@@ -1324,6 +1425,7 @@ class TrackAnalyzer(
                             }
                             if (cause != null) {
                                 abortCause.compareAndSet(null, cause)
+                                lastAbortReason.compareAndSet(null, cause)
                                 if (cause.startsWith("yield_")) yielded.set(true)
                             }
                             cause != null
@@ -1361,6 +1463,7 @@ class TrackAnalyzer(
                                     if (boundaryDefer != null) {
                                         boundaryDeferred.set(true)
                                         abortCause.compareAndSet(null, "budget_$boundaryDefer")
+                                        lastAbortReason.compareAndSet(null, "budget_$boundaryDefer")
                                         stemTelemetry(outId, inId, id, window.first, "window", 0, "deferred",
                                             detail = "budget_$boundaryDefer boundary=fresh_separation purpose=target")
                                         null
@@ -1374,6 +1477,7 @@ class TrackAnalyzer(
                                     )
                                 },
                                 onResult = { start, status, stems ->
+                                    lastResultStatus.set(status)
                                     // Stage A remains usable and notifies the live pair, but it cannot
                                     // permanently complete prefetch while Stage B is still available.
                                     val completeWindow = stems != null &&
@@ -1412,12 +1516,14 @@ class TrackAnalyzer(
                 }
                 currentCoroutineContext().ensureActive()
                 if (memoryGeneration != stemMemoryGeneration.get() || !stemsEnabled()) {
+                    reportWindow("aborted", "memory_generation")
                     return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
                 }
                 // Boundary budget defer: same outcome as the loop-top budget
                 // defer (not a schedule refusal); stopping here avoids queuing
                 // later windows behind a lead that has already collapsed.
                 if (boundaryDeferred.get()) {
+                    reportWindow("aborted", lastAbortReason.get() ?: "budget_deferred")
                     return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
                 }
                 firstChunkOfAttempt = false
@@ -1425,7 +1531,25 @@ class TrackAnalyzer(
             } finally {
                 memoryTrace.close()
             }
-            complete = complete && windowReady.get()
+            val windowReadyNow = windowReady.get()
+            complete = complete && windowReadyNow
+            if (windowReadyNow) {
+                reportWindow(if (lastResultStatus.get() == "computed") "computed" else "covered", null)
+            } else {
+                reportWindow("aborted", unwantedReason?.invoke() ?: lastAbortReason.get()
+                    ?: lastResultStatus.get() ?: "incomplete")
+            }
+            } catch (cancelled: CancellationException) {
+                reportWindow("aborted", unwantedReason?.invoke() ?: lastAbortReason.get() ?: "cancelled")
+                throw cancelled
+            } catch (error: Throwable) {
+                reportWindow("aborted", lastAbortReason.get() ?: error.javaClass.simpleName)
+                throw error
+            } finally {
+                if (windowOutcome == null) {
+                    reportWindow("aborted", unwantedReason?.invoke() ?: lastAbortReason.get() ?: "cancelled")
+                }
+            }
         }
         return StemRunOutcome(ready = complete, scheduleRefused = scheduleStopped.get())
         } finally {

@@ -2176,6 +2176,71 @@ class PairPreparer(
         return Triple(resolved, exitSec, entrySec)
     }
 
+    /**
+     * Read-only selection of the next pair (B -> C) for speculative stem windows.
+     * Uses the real planner, song maps, history plus the armed A->B recipe, AUTO energy
+     * resolved exactly as the engine resolves it, stemsExpected=false and both tapes'
+     * full decode ranges. Never publishes, arms, records history or stops generic prefetch.
+     */
+    internal fun lookaheadStemPlan(
+        request: PrepRequest,
+        armed: TransitionPlanV1,
+        outFrames: Long,
+        inFrames: Long,
+    ): TransitionPlanV1? {
+        if (released) return null
+        val out = analysisFor(request.outTrack.id)
+        val into = analysisFor(request.inTrack.id)
+        if (!out.isUsable || !into.isUsable || !out.isComplete || !into.isComplete) return null
+        val gen = armed.generation
+        val resolved = if (request.energyMode == MixEnergyMode.AUTO && request.autoEnergyDecision == null) {
+            autoEnergyInputs(gen, request, out, into).first
+        } else request
+        val outMap = songMapFor(request.outTrack.id, out)
+        val inMap = songMapFor(request.inTrack.id, into)
+        val armedId = craftLoopMoveName(armed) ?: armed.recipeId
+        val history = recentRecipeIdsSnapshot(gen) + armedId
+        val sinceAbrupt = if (armedId in ABRUPT_RECIPE_IDS) 0
+        else (currentTransitionsSinceLastAbrupt() + 1).coerceAtMost(999)
+        val input = PlanInput(
+            outTrack = request.outTrack,
+            inTrack = request.inTrack,
+            outAnalysis = out,
+            inAnalysis = into,
+            outSongMap = outMap,
+            inSongMap = inMap,
+            sungOut = sungFor(request.outTrack.id),
+            sungIn = sungFor(request.inTrack.id),
+            djLevel = resolved.djLevel,
+            mixEnergy = resolved.mixEnergy,
+            sampleRate = request.sampleRate,
+            positionSec = request.positionSec,
+            albumOrder = request.albumOrder,
+            stemsExpected = false,
+            preferStraight = request.preferStraight,
+            excludedRecipes = request.excludedRecipes,
+            fallbackSeconds = request.fallbackSeconds,
+            lyricsOut = request.lyricsOut,
+            lyricsIn = request.lyricsIn,
+            upcomingTracks = request.upcomingTracks,
+            caps = capabilities(),
+            recentRecipeIds = history,
+            transitionsSinceLastAbrupt = sinceAbrupt,
+            minExitMs = request.minExitMs,
+            preferNoStemVariant = false,
+            tasteWeights = plannerWeightsFor(request.outTrack.id, out, request.inTrack.id, into),
+            tasteShape = plannerTasteShape(),
+            machineGeneration = gen,
+            outDecodeRangeMs = TimeRangeMs(0, outFrames / 48),
+            inDecodeRangeMs = TimeRangeMs(0, inFrames / 48),
+            excludedRecipeIds = request.excludedRecipeIds,
+            lookahead = true,
+        )
+        return PrepPriority.planning {
+            planSelector.select(input)?.transitionPlanV1
+        }
+    }
+
     /** Rebuild only the previously admitted musical placement. All native checks still run. */
     internal fun seekSession(
         request: PrepRequest, a: Tape, b: Tape, assets: EngineSeekAssets,
