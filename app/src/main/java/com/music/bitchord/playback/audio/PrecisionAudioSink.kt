@@ -617,6 +617,7 @@ class PrecisionAudioSink(
         val armGeneration = port.generation
         val epoch = port.clockEpoch
         val delegatePosition = super.getCurrentPositionUs(sourceEnded)
+        val readAtNanos = System.nanoTime()
         if (delegatePosition == AudioSink.CURRENT_POSITION_NOT_SET) return delegatePosition
         // The delegate counts any silence the loop mix inserted, and none of the
         // frames it dropped; the player is told the track's own position.
@@ -629,7 +630,9 @@ class PrecisionAudioSink(
             port.publishPosition(position - port.streamOffsetUs, System.nanoTime(), armGeneration, epoch)
         }
         // Karaoke holds the audio back a fixed amount; the player is told what is heard.
-        return position - dspChain.karaoke.latencyUs
+        val heard = position - dspChain.karaoke.latencyUs
+        dspChain.transition.heard = HeardPosition(heard - port.streamOffsetUs, readAtNanos)
+        return heard
     }
 
     // ---- The Automix loop mix ---------------------------------------------------------------
@@ -874,6 +877,7 @@ class PrecisionAudioSink(
         processedEndUs = C.TIME_UNSET
         lastIncomingEndUs = C.TIME_UNSET
         dspChain.transition.leadUs = 0L
+        dspChain.transition.heard = null
         loopInterrupted()
         streaming = false
         outputByteBuffer.clear()
@@ -894,6 +898,7 @@ class PrecisionAudioSink(
         processedEndUs = C.TIME_UNSET
         lastIncomingEndUs = C.TIME_UNSET
         dspChain.transition.leadUs = 0L
+        dspChain.transition.heard = null
         loopInterrupted()
         if (loop.incomingHandover?.recoveryPending != true) clearIncomingHandoverLevel()
         loopGeneration = -1
