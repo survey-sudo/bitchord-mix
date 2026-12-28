@@ -745,12 +745,19 @@ private fun BitChordApp(
     // surface let go. While the activity surface is up (opening, a show trigger
     // about to reveal the page, or a snapshot about to record it) the page
     // keeps drawing so the reveal never shows a stale or background-only frame.
-    // Where that surface is never let go, the page rests as soon as it is covered.
-    val keepsPageWindow = reducePlayerMotion || !phoneFullscreenPlayer(windowWidth, windowHeight)
-    val coveredByPlayer by remember(keepsPageWindow) {
+    // Where that surface is never let go (a landscape/tablet window), the page
+    // rests as soon as it is covered. On a phone window the surface can be let
+    // go in either motion mode, so the page draws whenever the window is up.
+    val keepsPageWindow = !phoneFullscreenPlayer(windowWidth, windowHeight)
+    val coveredByPlayer by remember(keepsPageWindow, reducePlayerMotion) {
         derivedStateOf {
-            showNowPlaying && playerDock.attached && playerDock.openFraction() >= 1f &&
-                (keepsPageWindow || coveredWindow.state == CoveredActivityWindow.State.HIDDEN)
+            val covers = showNowPlaying && if (reducePlayerMotion) {
+                // Reduce-animation closes through M3's sheet state, not the dock.
+                playerDock.sheetTravel > 0f && playerDock.openFraction() >= 1f
+            } else {
+                playerDock.attached && playerDock.openFraction() >= 1f
+            }
+            covers && (keepsPageWindow || coveredWindow.state == CoveredActivityWindow.State.HIDDEN)
         }
     }
     val activeDock = playerDock.takeIf { !reducePlayerMotion }
@@ -5158,9 +5165,18 @@ private fun BitChordApp(
             val confirmSheetValue: (SheetValue) -> Boolean = { value ->
                 // Read when asked, not when the sheet was made: the setting
                 // can change while the player is up.
-                if (value == SheetValue.Hidden && !reducePlayerMotion) {
-                    coveredWindow.runAfterPageDrawn("sheet_confirm_hide") { playerSheetMotion.close() }
-                    false
+                if (value == SheetValue.Hidden) {
+                    if (reducePlayerMotion) {
+                        // M3's own hide runs in this mode; make sure the page
+                        // surface is up before it can slide away. Pointer down
+                        // has normally already shown it (drag/scrim); this also
+                        // covers a hide triggered without a touch.
+                        coveredWindow.show("sheet_confirm_hide")
+                        true
+                    } else {
+                        coveredWindow.runAfterPageDrawn("sheet_confirm_hide") { playerSheetMotion.close() }
+                        false
+                    }
                 } else {
                     true
                 }
@@ -5190,10 +5206,29 @@ private fun BitChordApp(
                     playerSheetMotion.onSheetGone()
                 }
             }
+            val dismissPlayerSheet: () -> Unit = {
+                coveredWindow.runAfterPageDrawn("dismiss_request") { showNowPlaying = false }
+            }
+            // Back, for both motion modes. In reduce-animation mode the close
+            // is M3's own hide animation (as its back used to be), but it only
+            // starts once the activity window's first frame is committed.
+            val closePlayerByBack: () -> Unit = {
+                if (reducePlayerMotion) {
+                    coveredWindow.runAfterPageDrawn("player_back") {
+                        if (nowPlayingSheetState.isVisible) {
+                            scope.launch { nowPlayingSheetState.hide() }.invokeOnCompletion {
+                                if (!nowPlayingSheetState.isVisible) dismissPlayerSheet()
+                            }
+                        } else {
+                            dismissPlayerSheet()
+                        }
+                    }
+                } else {
+                    coveredWindow.runAfterPageDrawn("player_back") { playerSheetMotion.close() }
+                }
+            }
             ModalBottomSheet(
-                onDismissRequest = {
-                    coveredWindow.runAfterPageDrawn("dismiss_request") { showNowPlaying = false }
-                },
+                onDismissRequest = dismissPlayerSheet,
                 sheetState = nowPlayingSheetState,
                 // None of M3's: it follows the sheet's own animation, which is
                 // no longer what moves the player. The player draws its own,
@@ -5216,12 +5251,12 @@ private fun BitChordApp(
                 // sides. Unspecified opts out of the cap entirely, so the
                 // sheet always spans the full window this app draws it for.
                 sheetMaxWidth = Dp.Unspecified,
-                // Back is the app's to carry out, like every other close — see
-                // the handler below. Left to M3, a back press is the one close
-                // that never asks `confirmValueChange`: the sheet hides itself
-                // straight away on its own curve, then the window leaves on its
-                // exit animation with the artwork still drawn in it.
-                properties = ModalBottomSheetProperties(shouldDismissOnBackPress = reducePlayerMotion),
+                // Back is the app's to carry out in both motion modes — see
+                // the handler below. Left to M3, a back press starts its hide
+                // animation immediately (and its predictive-back scale) before
+                // the page's window can be back, leaving the page uncovered
+                // while its surface is still gone.
+                properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
             ) {
                 val playerView = LocalView.current
                 DisposableEffect(playerView, keepScreenOn) {
@@ -5233,10 +5268,9 @@ private fun BitChordApp(
                 // the lyrics and the queue putting themselves away first — are
                 // newer and are asked before this one. PlayerBackHandler also
                 // reports a predictive-back start, so the covered activity
-                // window is back before the sheet can reveal it.
-                PlayerBackHandler(enabled = !reducePlayerMotion) {
-                    coveredWindow.runAfterPageDrawn("player_back") { playerSheetMotion.close() }
-                }
+                // window is back before the sheet can reveal it. Enabled in
+                // both motion modes.
+                PlayerBackHandler(enabled = true) { closePlayerByBack() }
                 // Keeps a sheet still "settling" after a lyrics or queue
                 // scroll from taking the next touch meant for that list.
                 // See [PlayerSheetMotion.attachWindow].
@@ -5266,11 +5300,14 @@ private fun BitChordApp(
                     try {
                         snapshotFlow {
                             val sheetExpanded = nowPlayingSheetState.currentValue == SheetValue.Expanded
-                            val sheetSettled = playerSheetMotion.laidOut && sheetExpanded &&
-                                (reducePlayerMotion || (
-                                    playerDock.attached && playerDock.openFraction() >= 1f &&
-                                        !playerSheetMotion.holding
-                                    ))
+                            val sheetCovering = playerDock.sheetTravel > 0f &&
+                                playerDock.openFraction() >= 1f &&
+                                if (reducePlayerMotion) {
+                                    true
+                                } else {
+                                    playerDock.attached && !playerSheetMotion.holding
+                                }
+                            val sheetSettled = playerSheetMotion.laidOut && sheetExpanded && sheetCovering
                             val phoneFullscreen = phoneFullscreenPlayer(windowWidth, windowHeight)
                             val activityOverlayUp = songActions != null || browseActions != null ||
                                 playlistTarget != null || creatingPlaylist ||
@@ -5291,7 +5328,6 @@ private fun BitChordApp(
                                 confirmFixedVolume || editingPartyServer ||
                                 editingSignatureApi || browseRenameInSheet
                             when {
-                                reducePlayerMotion -> "reduce_animation" to false
                                 !sheetSettled -> "sheet_moving" to false
                                 !phoneFullscreen -> "not_phone_fullscreen" to false
                                 activityOverlayUp -> "activity_overlay" to false
