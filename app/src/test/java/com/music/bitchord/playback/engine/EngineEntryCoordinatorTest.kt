@@ -2555,9 +2555,11 @@ class EngineEntryCoordinatorTest {
                 anchorAtNanos = System.nanoTime()
             }
         }
-        /** What this ExoPlayer sounds at [atNanos], carried forward from its last pass at speed 1. */
+        /** What this ExoPlayer sounds at [atNanos], carried from its last pass at speed 1 either way. */
         fun heardMsAt(atNanos: Long): Double = synchronized(this) {
-            anchorPosMs + (atNanos - anchorAtNanos).coerceAtLeast(0L) / 1_000_000.0
+            val ageMs = (atNanos - anchorAtNanos) / 1_000_000.0
+            // Same trust horizon as production msAt: beyond it, answer with the standing position.
+            if (kotlin.math.abs(ageMs) > 3_000.0) posMs.toDouble() else anchorPosMs + ageMs
         }
         var posMs: Long
             get() = posFrames * 1000L / 48_000L
