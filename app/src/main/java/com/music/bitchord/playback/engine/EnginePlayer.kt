@@ -43,6 +43,7 @@ import com.music.bitchord.playback.djmix.automixExecutionProvider
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
 import com.music.bitchord.playback.smart.automixDspAssistFor
 import com.music.bitchord.playback.smart.StemPrepOutcome
+import com.music.bitchord.playback.smart.StemToken
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
@@ -201,7 +202,11 @@ internal class EnginePlayer(
     private var afterDryArm: (() -> Unit)? = null
     private var pendingStemMix: PreparedPair? = null
     /** A re-plan on whole-track analysis awaiting its SCRIPT_ARMED receipt, with the analysis it was built on. */
-    private var pendingReplan: Pair<PreparedPair, Pair<String, String>>? = null
+    private var pendingReplan: PendingReplan? = null
+
+    /** A replacement for the armed script, waiting for the engine's receipt. [upgradeStems] starts its own stem target. */
+    internal class PendingReplan(val pair: PreparedPair, val quality: Pair<String, String>,
+        val upgradeStems: (TransitionPlanV1) -> Unit)
     /** The analysis quality (out, in) [anchor] was planned on. */
     private var plannedQuality: Pair<String, String>? = null
     private var replanGeneration = -1L
@@ -1451,7 +1456,7 @@ internal class EnginePlayer(
                             if (expired() || pendingStemMix != null) return@publish "superseded"
                             if (plan.frozenExitMs - out.source / 48 < REPLAN_ARM_MARGIN_MS) return@publish "late"
                             // Install the receipt before submitting: the render thread may acknowledge first.
-                            val pending = pair to now
+                            val pending = PendingReplan(pair, now) { startStemUpgrade(request, it, pair, a, b, out, origin, prior) }
                             pendingReplan = pending
                             val sent = withContext(serial) submit@{
                                 if (expired() || !matchesAnalysis(a) || !matchesAnalysis(b) ||
@@ -1513,7 +1518,7 @@ internal class EnginePlayer(
                         withContext(Dispatchers.Main.immediate) publish@{
                             if (expired() || pendingStemMix != null) return@publish
                             if (plan.frozenExitMs - out.source / 48 < REPLAN_ARM_MARGIN_MS) return@publish
-                            val pending = pair to planned
+                            val pending = PendingReplan(pair, planned) { startStemUpgrade(request, it, pair, a, b, out, origin, prior) }
                             pendingReplan = pending
                             val sent = withContext(serial) submit@{
                                 if (expired() || !matchesAnalysis(a) || !matchesAnalysis(b)) return@submit false
@@ -1535,15 +1540,25 @@ internal class EnginePlayer(
         }
     }
 
+    /** The stem target of a re-planned mix the engine has just taken, if that plan names one. */
+    private fun startStemUpgrade(request: PrepRequest, plan: TransitionPlanV1, pair: PreparedPair, a: Tape, b: Tape,
+        out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
+        val dry = pair.preparedSessionNoStem
+        val hint = EngineStemTarget.from(plan, dry) ?: return
+        tryStemUpgrade(request, plan, hint, pair.takeIf { dry && hint.samePlan }, a, b, out, origin, prior)
+    }
+
     /** The ranker's assumed winner is a prefetch hint, never permission to play it. Keep the
      * working dry renderer installed while the ordinary exact-cache planner and verifier run. */
     private fun tryStemUpgrade(request: PrepRequest, dry: TransitionPlanV1, hint: EngineStemTarget,
         frozen: PreparedPair?, a: Tape, b: Tape, out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
         val gen = dry.generation
+        var issued: StemToken? = null
+        // Closes THIS attempt in the schedule gate. A re-planned mix issues a newer target in the same
+        // generation, so once a token exists only the token may close it: a late miss leaves the newer one alone.
+        fun close() = issued?.let { analyzer.onStemAttemptClosed(it) } ?: analyzer.onStemAttemptClosed(a.id, b.id, gen)
         fun missed(reason: String, detail: String = "") {
-            // Wave 6: a miss closes THIS attempt (pair+generation) in the schedule
-            // gate. A stale miss can never close a newer attempt for the same pair.
-            analyzer.onStemAttemptClosed(a.id, b.id, gen)
+            close()
             if (generation == gen) log("STEM_UPGRADE_MISSED",
                 "reason=$reason $detail recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs}")
         }
@@ -1571,6 +1586,7 @@ internal class EnginePlayer(
         // windows do not), and arms the pair's cutoff for measured estimates.
         // The token keys every later gate decision to THIS attempt.
         val stemToken = analyzer.onStemTargetIssued(a.id, b.id, gen)
+        issued = stemToken
         log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs} samePlan=${hint.samePlan} " +
             "decks=${hint.requiredStemDecks.joinToString(",")} purpose=target cutoffMs=$cutoff transitionStartMs=${hint.exitMs}")
         scope.launch {
@@ -1709,7 +1725,7 @@ internal class EnginePlayer(
             } catch (e: Exception) {
                 // Close this attempt in the schedule gate even on the exception path,
                 // or same-pair prefetch stays superseded until commit/new generation.
-                analyzer.onStemAttemptClosed(a.id, b.id, gen)
+                close()
                 if (generation == gen) log("STEM_UPGRADE_MISSED", e.javaClass.simpleName)
             }
         }
@@ -1721,12 +1737,13 @@ internal class EnginePlayer(
         val info = text.split('|').take(2).joinToString("|")
         val heardIn = text.split('|').getOrNull(2)?.takeIf { it.isNotEmpty() }
         if (v[2] == generation && (name == "SCRIPT_ARMED" || name == "SWAP_REFUSED")) {
-            pendingReplan?.takeIf { it.first.transitionPlanV1?.planId == info.substringBefore('|') }?.let { (pair, quality) ->
+            pendingReplan?.takeIf { it.pair.transitionPlanV1?.planId == info.substringBefore('|') }?.let { replan ->
+                val pair = replan.pair
                 pendingReplan = null
                 if (name == "SCRIPT_ARMED") {
                     anchor = pair.transitionPlanV1
-                    plannedQuality = quality
-                    dryVariant = false
+                    plannedQuality = replan.quality
+                    dryVariant = pair.preparedSessionNoStem
                     seekAssets = null
                     controller.enginePreparer()?.retainEngineMix(pair)
                     log("ANALYSIS_REPLAN_ARMED", "plan=${anchor?.planId} technique=${anchor?.choreography?.technique}")
@@ -1736,6 +1753,8 @@ internal class EnginePlayer(
                     // keeps the old armed anchor, so the target stays valid and
                     // must NOT be closed here (review 2, N3).
                     active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
+                    // The plan that replaced it may want stems of its own. Nothing else asks for them.
+                    if (!committed) anchor?.let(replan.upgradeStems)
                 }
             }
             pendingStemMix?.takeIf { it.transitionPlanV1?.planId == info.substringBefore('|') }?.let { pair ->
@@ -1836,7 +1855,7 @@ internal class EnginePlayer(
         }
         val safetyNet = state == LIVE_FALLBACK_ARMED || state == LIVE_FALLBACK_RUNNING
         val id = if (safetyNet) "fallback-${v[1]}" else
-            listOfNotNull(anchor?.planId, pendingStemMix?.transitionPlanV1?.planId, pendingReplan?.first?.transitionPlanV1?.planId)
+            listOfNotNull(anchor?.planId, pendingStemMix?.transitionPlanV1?.planId, pendingReplan?.pair?.transitionPlanV1?.planId)
                 .firstOrNull { scriptIdHash(it) == v[2] } ?: "script-${v[2]}"
         val bpm = analyzer.analysisFor(a.id).takeIf { it.isUsable }?.bpm?.takeIf { it in 60.0..200.0 }
         val next = MixTimeline(id, generation, a.id, b.id, firstIn = v[5], takeover = v[6], outSilent = maxOf(v[7], v[6]),

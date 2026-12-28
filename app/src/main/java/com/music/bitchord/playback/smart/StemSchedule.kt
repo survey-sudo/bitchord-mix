@@ -224,9 +224,13 @@ internal class StemSchedule {
     fun beginPrefetch(pair: Pair<String, String>): StemToken =
         StemToken(pair, latestGeneration, ++seqCounter)
 
-    /** This attempt missed (any reason, incl. superseded): closes only itself. */
+    /** This attempt missed (any reason, incl. superseded): closes only itself, never a newer target of its generation. */
     @Synchronized
-    fun onAttemptClosed(token: StemToken) = onAttemptClosed(token.pair, token.generation)
+    fun onAttemptClosed(token: StemToken) {
+        val current = activeTarget
+        if (current != null && current != token && current.pair == token.pair && current.generation == token.generation) return
+        onAttemptClosed(token.pair, token.generation)
+    }
 
     @Synchronized
     fun onAttemptClosed(pair: Pair<String, String>, generation: Long) {

@@ -11,6 +11,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.flow.MutableSharedFlow
+import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -81,10 +82,12 @@ class EngineStemScheduleWiringTest {
         every { plan.planId } returns "plan-9"
         val prepared = mockk<PreparedPair>(relaxed = true)
         every { prepared.transitionPlanV1 } returns plan
-        setField("pendingReplan", prepared to ("FULL" to "FULL"))
+        val asked = mutableListOf<TransitionPlanV1>()
+        setField("pendingReplan", EnginePlayer.PendingReplan(prepared, "FULL" to "FULL") { asked += it })
 
         fireEvent(0, 5L, "plan-9|detail")
         verify { analyzer.onStemAttemptClosed("song-a", "song-b", 5L) }
+        assertEquals("the new plan may ask for its own stems", listOf(plan), asked)
     }
 
     @Test

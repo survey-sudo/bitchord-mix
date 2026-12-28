@@ -160,6 +160,8 @@ internal class StemAttemptRig(
     val replanGate = Gate()
     /** Moves a whole-track replan's renderer start later, making its audio and handover distinct. */
     @Volatile var replanShiftFrames = 0L
+    /** A whole-track replan's plan wants stems too, as the planner's scores usually say. */
+    @Volatile var replanWantsStems = false
     /** Renderers handed to the native engine by whole-track replans. */
     val replanTaken = AtomicInteger()
     /** The next upgrade build yields nothing: a plain miss. */
@@ -244,6 +246,9 @@ internal class StemAttemptRig(
         every { analyzer.onStemAttemptClosed(any(), any(), any()) } answers {
             closed += thirdArg<Long>(); lane.onStemAttemptClosed(firstArg<String>(), secondArg<String>(), thirdArg<Long>())
         }
+        every { analyzer.onStemAttemptClosed(any<StemToken>()) } answers {
+            closed += firstArg<StemToken>().generation; lane.onStemAttemptClosed(firstArg<StemToken>())
+        }
         every { analyzer.onStemAttemptRevived(any(), any(), any()) } answers {
             lane.onStemAttemptRevived(firstArg(), secondArg(), thirdArg())
         }
@@ -314,7 +319,7 @@ internal class StemAttemptRig(
                 recipeId = "F4", recipeName = "Mashup",
                 requiredStems = if (upgrade) stems else emptySet(),
                 attachedStems = if (upgrade) stems else emptySet(),
-                candidateEvidence = if (kind != "dry") null else CandidateEvidence(assumed = listOf(CandidateScoreSummary(
+                candidateEvidence = if (upgrade || replan && !replanWantsStems) null else CandidateEvidence(assumed = listOf(CandidateScoreSummary(
                     "F4", "Mashup", 1.0, exitMs = exit, entryMs = 0, overlapMs = length / 48L, needsStems = true,
                     stemsReady = false, requiredStemDecks = setOf(DeckTarget.OUT)))))
             val pair = mockk<PreparedPair>(relaxed = true)

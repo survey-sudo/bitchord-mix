@@ -52,6 +52,17 @@ class StemScheduleGateTest {
     }
 
     @Test
+    fun oldMissDoesNotCloseANewerTargetOfTheSameGeneration() {
+        val s = StemSchedule()
+        val old = target(s, gen = 5L)
+        s.onAttemptClosed(pair, 5L)
+        val replanned = target(s, gen = 5L)
+        s.onAttemptClosed(old)
+        assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.TARGET, replanned, null, null))
+        assertEquals(StemGateDecision.STOP_STALE_TOKEN, s.decide(StemPurpose.TARGET, old, null, null))
+    }
+
+    @Test
     fun oldMissAfterNewTargetDoesNotCloseNewAttempt() {
         val s = StemSchedule()
         val oldToken = target(s, gen = 5L)
