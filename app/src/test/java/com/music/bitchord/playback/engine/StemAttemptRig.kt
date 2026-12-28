@@ -32,6 +32,7 @@ import com.music.bitchord.playback.smart.StemCache
 import com.music.bitchord.playback.smart.StemEngine
 import com.music.bitchord.playback.smart.StemGateDecision
 import com.music.bitchord.playback.smart.StemModelSpec
+import com.music.bitchord.playback.smart.StemEngines
 import com.music.bitchord.playback.smart.StemModelStore
 import com.music.bitchord.playback.smart.StemPurpose
 import com.music.bitchord.playback.smart.StemSchedule
@@ -45,6 +46,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkConstructor
 import io.mockk.mockkObject
+import io.mockk.mockkStatic
 import java.io.File
 import java.nio.file.Files
 import java.time.Duration
@@ -142,7 +144,12 @@ internal class BuiltStem(val generation: Long, val pair: PreparedPair, val submi
  * [StemSchedule], [StemSeparator], stem cache and heavy-job permit. Faked: the separation model, the
  * planner/builder ([PairPreparer]), tape decoding and the speaker. Song position only moves in [tick].
  */
-internal class StemAttemptRig {
+internal class StemAttemptRig(
+    /** Null: the memory guard is off, as with the QA switch. Else the guard is on and reads this as the app's PSS in KB. */
+    private val appPssKb: (() -> Long)? = null,
+    /** Whether this phone has the staged stem model; only asked with the guard on. */
+    private val staged: Boolean = true,
+) {
     private val app = RuntimeEnvironment.getApplication()
     val separator = FakeStemEngine()
     /** Holds the dry plan's preparation, so no target can be issued yet. */
@@ -195,7 +202,11 @@ internal class StemAttemptRig {
             .setIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY, 80)
         // The guarded build refuses every fresh separation; the lane under test is the one that runs.
         mockkObject(DevOverrides)
-        every { DevOverrides.qaScnetGuardOff() } returns true
+        every { DevOverrides.qaScnetGuardOff() } returns (appPssKb == null)
+        appPssKb?.let { pss ->
+            mockkStatic(android.os.Debug::class)
+            every { android.os.Debug.getPss() } answers { pss() }
+        }
 
         lane = TrackAnalyzer(app, mockk<AudioCache>(relaxed = true), playbackTrackId = { shownId },
             playbackPositionMs = { shownMs })
@@ -207,6 +218,7 @@ internal class StemAttemptRig {
         every { models.resolveTwoStage(any(), any()) } returns
             TwoStageStemModels(null, mockk<StemModelSpec>(relaxed = true) to emptyList())
         replaceLazy("stemModels", models)
+        if (appPssKb != null) replaceLazy("stemEngines", mockk<StemEngines>(relaxed = true) { every { runsStaged() } returns staged })
         replaceLazy("stemSeparator", StemSeparator(engine = { separator }, legacy = null,
             cache = StemCache({ File(cacheDir, "stems") })))
         check(lane.stemSeparator.hasCachedCoverage("nothing", 48_000, 0.0, 1.0).not() && lane.stemModels === models)

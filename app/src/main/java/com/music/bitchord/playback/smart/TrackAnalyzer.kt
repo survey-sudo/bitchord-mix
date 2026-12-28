@@ -919,7 +919,8 @@ class TrackAnalyzer(
             StemBudgetGate.thermalStatus(context),
             StemBudgetGate.batteryPercent(context),
             leadMs,
-            peakIncrementBytes = freshStemPeakBytes(),
+            // Settled at admission. The abort poll asks again ten times a second, and a running chunk's peak is no news.
+            peakIncrementBytes = if (admission) freshStemPeakBytes() else 0L,
             // QA-only override (see DevOverrides.qaScnetGuardOff): lets a test
             // build run fresh SCNet past the memory budget. Logged at admission.
             acceleratorCertified = com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff(),
@@ -958,14 +959,15 @@ class TrackAnalyzer(
 
     /** What one chunk really takes here: the staged model where this phone has it, else the figure that always refuses. */
     private fun freshStemPeakBytes(): Long =
-        if (stemEngines.runsStaged()) StemBudgetGate.STAGED_SCNET_PEAK_INCREMENT_BYTES
+        if (com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff()) 0L // the guard is off: nothing to look up
+        else if (stemEngines.runsStaged()) StemBudgetGate.STAGED_SCNET_PEAK_INCREMENT_BYTES
         else StemBudgetGate.SCNET_CPU_PEAK_INCREMENT_BYTES
 
     @Volatile private var appPssReading: Pair<Long, Long>? = null
 
     /** The app's PSS in bytes, at most [APP_PSS_MAX_AGE_MS] old: one reading walks every mapping of the process. */
     private fun appPssBytes(): Long {
-        val now = elapsedNow()
+        val now = System.nanoTime() / 1_000_000L
         appPssReading?.takeIf { now - it.first < APP_PSS_MAX_AGE_MS }?.let { return it.second }
         return (android.os.Debug.getPss() * 1024L).also { appPssReading = now to it }
     }

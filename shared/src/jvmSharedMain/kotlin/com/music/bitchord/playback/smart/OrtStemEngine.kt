@@ -525,13 +525,15 @@ class StemEngines(
     private var engine: OrtStemEngine? = null
     private var engineKey: String? = null
 
-    /** True when the next separation would run the staged model. Slow the first time: call it off Main. */
-    fun runsStaged(): Boolean {
+    /**
+     * True when the next separation would run the staged model. Slow the first time: call it off Main. A lookup that
+     * fails says no, which keeps fresh stems off; it must never end the attempt that asked.
+     */
+    fun runsStaged(): Boolean = runCatching {
         if (AutomixV2Stems.scnetWiener || AutomixV2Stems.allowNpu) return false
         val (spec, files) = store.firstReady() ?: return false
-        return spec.layout == StemLayout.SCNET_CAC && files.size == 1 &&
-            runCatching { stagedPath(files.single()) }.getOrNull() != null
-    }
+        spec.layout == StemLayout.SCNET_CAC && files.size == 1 && stagedPath(files.single()) != null
+    }.getOrDefault(false)
 
     fun current(): StemEngine? {
         if (!AutomixV2Stems.fourStemEnabled) return null
