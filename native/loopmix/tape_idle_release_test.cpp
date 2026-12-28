@@ -470,8 +470,29 @@ void testReplayReleasedIntoMix() {
     if (release) {
       for (int i = 0; i < 200; ++i) engine.releasePlayedTapePages();
     }
-    const int64_t gone = cachedKb(*scriptA, 0, 100 * kRate);
+    int64_t gone = cachedKb(*scriptA, 0, 100 * kRate);
     std::printf("queued removed, release=%d: outgoing song cached %lld KiB\n", release, (long long)gone);
+    if (release && gone >= 100) {
+      const int64_t mappedKb = mappedRssKb(*scriptA);
+      const int64_t queuedWin = cachedKb(*scriptA, 38 * kRate, 46 * kRate);
+      const int64_t belowQueued = cachedKb(*scriptA, 0, 38 * kRate);
+      const int64_t aboveQueued = cachedKb(*scriptA, 46 * kRate, 100 * kRate);
+      std::fprintf(stderr,
+                  "residency miss (reader gone): full %lld KiB (want <100), smaps Rss %lld KiB; "
+                  "by span [0,38s)=%lld [38,46s)=%lld [46,100s)=%lld KiB (re-queue window was ~3004)\n",
+                  (long long)gone, (long long)mappedKb, (long long)belowQueued, (long long)queuedWin,
+                  (long long)aboveQueued);
+      engine.collectRetired();
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      for (int i = 0; i < 200; ++i) engine.releasePlayedTapePages();
+      engine.collectRetired();
+      const int64_t remappedKb = mappedRssKb(*scriptA);
+      gone = cachedKb(*scriptA, 0, 100 * kRate);
+      const int64_t queuedAfter = cachedKb(*scriptA, 38 * kRate, 46 * kRate);
+      std::fprintf(stderr,
+                  "after collectRetired, 200 ms, release pass: full %lld KiB, [38,46s)=%lld KiB, smaps Rss %lld KiB\n",
+                  (long long)gone, (long long)queuedAfter, (long long)remappedKb);
+    }
     CHECK(release ? gone < 100 : gone > 30000, "the outgoing song stayed after its reader left: %lld KiB",
           (long long)gone);
     // It comes back whole: previous, then on from the middle of what was released.
