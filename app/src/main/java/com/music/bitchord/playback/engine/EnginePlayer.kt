@@ -180,6 +180,7 @@ internal class EnginePlayer(
     private var positionEvent: Int? = null
     /** The ducking factor a "may duck" focus request asked for (1 = none); multiplies the listener's volume. */
     private var ducking = 1f
+    internal val ducked: Boolean get() = ducking < 1f
     private val focus = EngineFocus(
         context,
         duck = { factor -> ducking = factor; output?.volume = gain * ducking },
