@@ -7,6 +7,9 @@ import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.playback.djmix.StemWindowPlanner
 import com.music.bitchord.playback.smart.StemChunks
 
+/** Tempo-interpolation allowance on each side of the plan's exact window (evidence is in mix time). */
+private const val TARGET_SLACK_SEC = 2.0
+
 /** A variant of an admitted recipe has a different deadline from a newly ranked placement. */
 internal class EngineStemTarget private constructor(
     private val dry: TransitionPlanV1,
@@ -32,9 +35,6 @@ internal class EngineStemTarget private constructor(
                 hint.requiredStemDecks.ifEmpty { DeckTarget.entries.toSet() })
         }
     }
-
-    /** Tempo-interpolation allowance on each side of the plan's exact window (evidence is in mix time). */
-    private const val TARGET_SLACK_SEC = 2.0
 
     /** Live separation runs serially. An unused deck must not delay the exact-cache replan. */
     fun estimatedWindows(outSeconds: Double, inSeconds: Double): Pair<Pair<Double, Double>?, Pair<Double, Double>?> {
