@@ -3677,9 +3677,8 @@ class PlaybackService : MediaLibraryService() {
                 } ?: Log.w("BitChord", "requestAnalysis: no resolvable URI for ${item.mediaId}")
             },
             requestLookaheadAnalysis = { item, durationMs ->
-                analysisUriForItem(item)?.let { uri ->
-                    trackAnalyzer.requestLookahead(item.mediaId, uri, durationMs / 1000.0)
-                }
+                val uri = analysisUriForItem(item)
+                uri != null && trackAnalyzer.requestLookahead(item.mediaId, uri, durationMs / 1000.0)
             },
             // "Incoming" and "outgoing" here are session roles, not players:
             // the session player's sink and the spare's. The controller maps

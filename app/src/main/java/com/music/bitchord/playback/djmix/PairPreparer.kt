@@ -549,7 +549,12 @@ class PairPreparer(
     @Volatile private var activeGeneration: Long = 0L
     @Volatile private var generationStartedElapsedMs: Long = 0L
     @Volatile private var released = false
-    private var lookaheadGeneration: Long = Long.MIN_VALUE
+    private val lookaheadLock = Any()
+    private var lookaheadGen: Long = Long.MIN_VALUE
+    private var lookaheadTrackId: String? = null
+    private var lookaheadAttempts: Int = 0
+    private var lookaheadNextAtMs: Long = 0L
+    private var lookaheadRetryJob: Job? = null
     @Volatile private var retainedMixOwner: DjmixServices? = null
     private var retainedPlayerEpoch = 0L
 
@@ -1439,7 +1444,21 @@ class PairPreparer(
     fun onAnalysisUpdated(trackId: String) {
         if (released) return
         val req = activeRequest ?: refusedRequest ?: return
-        if (trackId != req.outTrack.id && trackId != req.inTrack.id) return
+        if (trackId != req.outTrack.id && trackId != req.inTrack.id) {
+            // The lookahead track's own pass ended/aborted/landed: check whether it still needs
+            // another bounded attempt once the foreground pair is idle.
+            if (req.lookaheadTrack != null && trackId == req.lookaheadTrack.id) {
+                val state = _state.value ?: return
+                val lookaheadGen = state.generation
+                runCatching {
+                    executor.execute {
+                        if (released || generation.get() != lookaheadGen) return@execute
+                        requestLookaheadIfReady(lookaheadGen, req)
+                    }
+                }
+            }
+            return
+        }
         val current = _state.value ?: return
         if (current.state in ACTIVE_EXECUTION_STATES && req.lookaheadTrack == null) return
         val targetGen = current.generation
@@ -1724,6 +1743,10 @@ class PairPreparer(
     fun release() {
         clearVerifiedPortfolio()
         released = true
+        synchronized(lookaheadLock) {
+            cancelLookaheadRetryLocked()
+            lookaheadAttempts = LOOKAHEAD_MAX_ATTEMPTS
+        }
         synchronized(historyLock) { pendingCraftMove = null }
         retainedMixOwner = null
         generation.set(-1L)
@@ -2375,14 +2398,69 @@ class PairPreparer(
     }
 
     private fun requestLookaheadIfReady(gen: Long, request: PrepRequest) {
-        if (released || generation.get() != gen || lookaheadGeneration == gen) return
+        if (released || generation.get() != gen) return
         val track = request.lookaheadTrack ?: return
         if (track.id.isBlank() || track.id == request.outTrack.id || track.id == request.inTrack.id) return
+        synchronized(lookaheadLock) {
+            if (lookaheadGen != gen || lookaheadTrackId != track.id) {
+                cancelLookaheadRetryLocked()
+                lookaheadGen = gen
+                lookaheadTrackId = track.id
+                lookaheadAttempts = 0
+                lookaheadNextAtMs = 0L
+            }
+            if (lookaheadAttempts >= LOOKAHEAD_MAX_ATTEMPTS) return
+        }
+        val cached = analysisFor(track.id)
+        if (cached.isUsable && cached.isComplete) {
+            synchronized(lookaheadLock) { cancelLookaheadRetryLocked() }
+            return
+        }
+        // Never run beside the foreground pair or a lookahead pass already in flight.
+        if (analysisRunningFor(track.id)) return
         val status = thermalStatus() ?: return
         if (status >= PowerManager.THERMAL_STATUS_MODERATE || PrepThermalGate.shouldPause(status)) return
         if (!analysisFor(request.outTrack.id).isUsable || !analysisFor(request.inTrack.id).isUsable ||
             analysisRunningFor(request.outTrack.id) || analysisRunningFor(request.inTrack.id)) return
-        if (requestLookaheadAnalysis(track)) lookaheadGeneration = gen
+        val now = nowMs()
+        val proceed = synchronized(lookaheadLock) {
+            if (now < lookaheadNextAtMs) {
+                if (lookaheadRetryJob?.isActive != true) {
+                    scheduleLookaheadRetryLocked(gen, request, lookaheadNextAtMs - now)
+                }
+                false
+            } else {
+                lookaheadAttempts++
+                val nextDelay = if (lookaheadAttempts < LOOKAHEAD_MAX_ATTEMPTS) {
+                    LOOKAHEAD_RETRY_BASE_MS shl (lookaheadAttempts - 1).coerceAtMost(3)
+                } else 0L
+                lookaheadNextAtMs = now + nextDelay
+                if (nextDelay > 0L) scheduleLookaheadRetryLocked(gen, request, nextDelay)
+                else cancelLookaheadRetryLocked()
+                true
+            }
+        }
+        if (proceed) requestLookaheadAnalysis(track)
+    }
+
+    private fun scheduleLookaheadRetryLocked(gen: Long, request: PrepRequest, delayMs: Long) {
+        if (released || delayMs <= 0L) return
+        lookaheadRetryJob?.cancel()
+        lookaheadRetryJob = scope.launch {
+            delay(delayMs)
+            if (released || generation.get() != gen) return@launch
+            runCatching {
+                executor.execute {
+                    if (released || generation.get() != gen) return@execute
+                    requestLookaheadIfReady(gen, request)
+                }
+            }
+        }
+    }
+
+    private fun cancelLookaheadRetryLocked() {
+        lookaheadRetryJob?.cancel()
+        lookaheadRetryJob = null
     }
 
     private enum class AnalysisWaitStage { USABLE, FULL_STRUCTURE }
@@ -3377,6 +3455,8 @@ class PairPreparer(
         private const val MAX_CONCURRENT_SHADOW_STEM_BYTES = 80L * 1024L * 1024L
         private const val MIN_SHADOW_JAVA_HEAP_HEADROOM_BYTES = 64L * 1024L * 1024L
         private const val RECIPE_HISTORY_CAP = 12
+        private const val LOOKAHEAD_MAX_ATTEMPTS = 3
+        private const val LOOKAHEAD_RETRY_BASE_MS = 10_000L
         private val ABRUPT_RECIPE_IDS = setOf("F2", "F7", "F9")
         private val COMMITTED_EXECUTION_STATES = setOf(PrepState.ARMED, PrepState.RUNNING)
 

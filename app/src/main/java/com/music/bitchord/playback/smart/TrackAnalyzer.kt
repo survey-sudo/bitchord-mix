@@ -752,7 +752,7 @@ class TrackAnalyzer(
         } ?: false
     }
 
-    private fun hasUsableFull(trackId: String): Boolean = results[trackId]?.let {
+    fun hasUsableFull(trackId: String): Boolean = results[trackId]?.let {
         it.isComplete && it.isUsable && trackId !in provisional && trackId !in sourcePending
     } == true
 
@@ -1570,7 +1570,7 @@ class TrackAnalyzer(
     /** One optional next+1 pass, admitted only after foreground analyses drain. */
     fun requestLookahead(trackId: String, uri: Uri, durationSeconds: Double): Boolean {
         if (trackId.isBlank() || lookaheadRefused() || running.isNotEmpty() ||
-            results[trackId]?.isUsable == true || !lookaheadQueued.compareAndSet(false, true)) return false
+            hasUsableFull(trackId) || !lookaheadQueued.compareAndSet(false, true)) return false
         val foregroundSequence = requestSeq.get()
         return runCatching {
             executor.execute {
@@ -2034,6 +2034,9 @@ class TrackAnalyzer(
         val supersedable = when {
             recorded == null -> false
             requireFull && recorded.isUsable && !recorded.isComplete -> usableComplete
+            // A lookahead aborted by a foreground pass can leave a usable HEAD/HEAD_TAIL
+            // intermediate behind. It is not a finished whole-song analysis; finish it.
+            lookahead && recorded.isUsable && !recorded.isComplete -> usableComplete
             trackId in provisional && trackId in sourcePending -> analysisUri != uri && usableComplete
             trackId in provisional -> usableComplete
             else -> !recorded.isUsable && untried
@@ -2168,7 +2171,7 @@ class TrackAnalyzer(
                     }
                     if (landed?.isUsable == true &&
                         ((!requireFull && !usableComplete) ||
-                            (trackId !in provisional && (!requireFull || hasUsableFull(trackId))))
+                            (trackId !in provisional && ((!requireFull && !lookahead) || hasUsableFull(trackId))))
                     ) return@execute
                     if (requireFull && backgroundActive?.invoke() != true) return@execute
                     if (abort()) return@execute

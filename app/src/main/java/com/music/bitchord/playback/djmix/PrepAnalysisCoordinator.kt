@@ -49,8 +49,8 @@ internal interface PrepAnalysisCoordinatorHost : CoordinatorCallbacks {
     var plannedTransition: Pair<String, Long>?
     var replanning: Boolean
     val requestAnalysis: (MediaItem, Long) -> Unit
-    val requestLookaheadAnalysis: (MediaItem, Long) -> Unit
-        get() = { _, _ -> }
+    val requestLookaheadAnalysis: (MediaItem, Long) -> Boolean
+        get() = { _, _ -> false }
     val scope: CoroutineScope
     val syncedLines: suspend (MediaItem, Long) -> List<LyricLine>?
     val versionSwapActive: () -> Boolean
@@ -165,10 +165,48 @@ internal class PrepAnalysisCoordinator(private val host: PrepAnalysisCoordinator
                 if (analysisFor(currentItem).isUsable && analysisFor(nextItem).isUsable &&
                     !analysisRunningFor(currentItem) && !analysisRunningFor(nextItem)
                 ) {
-                    requestLookaheadAnalysis(later, laterDuration)
+                    this@PrepAnalysisCoordinator.requestLookaheadBounded(later, laterDuration)
                 }
             }
         }
+    }
+
+    private var lookaheadTrackId: String? = null
+    private var lookaheadAttempts: Int = 0
+    private var lookaheadNextAtMs: Long = 0L
+
+    /**
+     * One lookahead pass for the track after the pair, with bounded retries and back-off.
+     * A pass aborted by a foreground request leaves a usable HEAD/HEAD_TAIL result; the
+     * next attempt finishes it after the back-off instead of retrying every tick.
+     */
+    private fun requestLookaheadBounded(later: MediaItem, laterDuration: Long) {
+        with(host) {
+            val id = later.mediaId
+            if (id.isBlank()) return
+            if (lookaheadTrackId != id) {
+                lookaheadTrackId = id
+                lookaheadAttempts = 0
+                lookaheadNextAtMs = 0L
+            }
+            val analysis = analysisFor(later)
+            if (analysis.isUsable && analysis.isComplete) return
+            if (lookaheadAttempts >= LOOKAHEAD_MAX_ATTEMPTS) return
+            if (analysisRunningFor(later)) return
+            val now = nowMs()
+            if (now < lookaheadNextAtMs) return
+            lookaheadAttempts++
+            val backoffMs = if (lookaheadAttempts < LOOKAHEAD_MAX_ATTEMPTS) {
+                LOOKAHEAD_RETRY_BASE_MS shl (lookaheadAttempts - 1).coerceAtMost(3)
+            } else 0L
+            lookaheadNextAtMs = now + backoffMs
+            requestLookaheadAnalysis(later, laterDuration)
+        }
+    }
+
+    private companion object {
+        const val LOOKAHEAD_MAX_ATTEMPTS = 3
+        const val LOOKAHEAD_RETRY_BASE_MS = 10_000L
     }
 
     /**

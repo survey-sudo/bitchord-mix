@@ -357,7 +357,7 @@ class CrossfadeController(
      * them, and this class is the only place that already knows it.
      */
     private val requestAnalysis: (MediaItem, Long) -> Unit = { _, _ -> },
-    private val requestLookaheadAnalysis: (MediaItem, Long) -> Unit = { _, _ -> },
+    private val requestLookaheadAnalysis: (MediaItem, Long) -> Boolean = { _, _ -> false },
     /**
      * The low-pass and high-pass riding each side of a transition. This is what
      * makes a plan's
@@ -872,7 +872,7 @@ class CrossfadeController(
                 set(value) { this@CrossfadeController.replanning = value }
             override val requestAnalysis: (MediaItem, Long) -> Unit
                 get() = this@CrossfadeController.requestAnalysis
-            override val requestLookaheadAnalysis: (MediaItem, Long) -> Unit
+            override val requestLookaheadAnalysis: (MediaItem, Long) -> Boolean
                 get() = this@CrossfadeController.requestLookaheadAnalysis
             override val routingEvidenceKeys: MutableSet<String>
                 get() = this@CrossfadeController.routingEvidenceKeys
