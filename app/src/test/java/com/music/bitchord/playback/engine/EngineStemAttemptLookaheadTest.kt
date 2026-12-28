@@ -19,7 +19,7 @@ import org.robolectric.annotation.ConscryptMode
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class, manifest = Config.NONE, shadows = [FakeSpeakerTrack::class])
 @ConscryptMode(ConscryptMode.Mode.OFF)
-class EngineStemLookaheadTest {
+class EngineStemAttemptLookaheadTest {
     private var rig: StemAttemptRig? = null
 
     @After fun clean() { rig?.close(); unmockkAll() }
