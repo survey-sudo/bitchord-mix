@@ -55,7 +55,7 @@ internal class EngineMidSongSwitch(
     /**
      * What ExoPlayer sounds at a nanoTime instant, in ms of the song. Its plain position stands
      * still for up to a second, so production extrapolates its sink reading to the given instant;
-     * alignment evaluates both players at one sampled instant (see [heardOffsetMs]).
+     * alignment evaluates both players at the engine reading's instant (see [heardOffsetMs]).
      */
     private val exoHeardMs: (ExoPlayer, Long) -> Double = { exo, _ -> exo.currentPosition.toDouble() },
     private val rampSteps: Int = 5,
@@ -318,7 +318,7 @@ internal class EngineMidSongSwitch(
     private suspend fun heardOffsetMs(next: EnginePlayer, exo: ExoPlayer, stopped: () -> Boolean): Long? {
         // An output that gave timestamps before gives them again after a flush, only a little later.
         val awaitTimestamp = next.outputLatencyFromTimestamp
-        fun usable(nowNanos: Long): EnginePlayer.HeardReading? = next.heardReadingAt(nowNanos)?.takeIf {
+        fun usable(): EnginePlayer.HeardReading? = next.heardReading()?.takeIf {
             it.soundedFrames >= HEARD_SETTLE_FRAMES &&
                 (it.fromTimestamp || !awaitTimestamp || it.soundedFrames >= OutputBuffering.LATENCY_STRETCH_FRAMES)
         }
@@ -334,13 +334,13 @@ internal class EngineMidSongSwitch(
             val played = next.outputStretchFrames
             if (played != stretch) { stretch = played; lastMoveMs = nowMs }
             if (nowMs - lastMoveMs >= primeTimeoutMs || played > MAX_MEASURE_FRAMES) return null
-            // Both players at one sampled instant: reading the engine at its own instant and ExoPlayer
-            // a moment later biases the offset by the gap plus however long the engine's last
-            // presentation had been carried forward, and that biased offset is what the ramp commits.
-            val nowNanos = System.nanoTime()
-            val reading = usable(nowNanos)
+            val reading = usable()
             if (reading != null) {
-                val offset = reading.positionMs - exoHeardMs(exo, nowNanos)
+                // Both players at the engine presentation instant: the engine position there needs no
+                // carry-forward, and ExoPlayer is evaluated for that same instant. Carrying the engine
+                // to the read instant while ExoPlayer is read at another biases the offset by the gap
+                // plus the presentation age, and that biased offset is what the ramp commits.
+                val offset = reading.positionAtNanosMs - exoHeardMs(exo, reading.atNanos)
                 if (reading.fromTimestamp != fromTimestamp) seen.clear()
                 fromTimestamp = reading.fromTimestamp
                 if (seen.isEmpty()) firstSeenAt = played

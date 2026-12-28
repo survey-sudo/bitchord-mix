@@ -567,6 +567,10 @@ internal class EnginePlayer(
         val soundedFrames: Long,
         /** False: worked out from the playback head, which some phones move in 2,048-frame steps. */
         val fromTimestamp: Boolean,
+        /** The instant ([System.nanoTime]) [positionAtNanosMs] describes: the writer pass that read the device. */
+        val atNanos: Long,
+        /** Heard position at [atNanos], before any carry-forward to the read instant. */
+        val positionAtNanosMs: Double,
     )
 
     /**
@@ -575,24 +579,20 @@ internal class EnginePlayer(
      * 2,048-frame steps: one reading of it can be 43 ms old. Null while nothing is sounding yet, and when the
      * writer has not looked at the device lately: carrying an old reading forward would be a guess.
      */
-    internal fun heardReading(): HeardReading? = heardReadingAt(System.nanoTime())
-
-    /**
-     * [heardReading] carried to [nowNanos] instead of the read instant, so a caller comparing two
-     * players can evaluate both at one sampled instant: the engine at that instant by extrapolation
-     * from its last presentation, the other player from its own reading at the same instant.
-     */
-    internal fun heardReadingAt(nowNanos: Long): HeardReading? {
+    internal fun heardReading(): HeardReading? {
         val out = output ?: return null
         if (state != Player.STATE_READY || inPlaceSeeking) return null
         val reading = out.presentation
         if (reading.queuedFrames <= 0L || reading.heardAtNanos <= 0L) return null
-        val sinceNanos = (nowNanos - reading.heardAtNanos).coerceAtLeast(0L)
+        val sinceNanos = (System.nanoTime() - reading.heardAtNanos).coerceAtLeast(0L)
         if (sinceNanos > HEARD_READING_MAX_AGE_NS) return null
         val sounded = reading.heardFrames - out.trackStartFrames
         if (sounded <= 0L) return null
         val source = ownSource(reading.sourceFrames, reading.headFrames) - (reading.headFrames - reading.heardFrames)
-        return HeardReading((source + sinceNanos * 48L / 1_000_000L) / 48.0, sounded, reading.heardFromTimestamp)
+        return HeardReading(
+            (source + sinceNanos * 48L / 1_000_000L) / 48.0, sounded, reading.heardFromTimestamp,
+            reading.heardAtNanos, source / 48.0,
+        )
     }
 
     /**
