@@ -29,6 +29,20 @@ internal expect fun appLanguageTag(): String
 expect fun PlayerBackHandler(enabled: Boolean, onBack: () -> Unit)
 
 /**
+ * Fired when the platform starts a predictive back gesture for one of the
+ * player's [PlayerBackHandler]s (Android 14+). The host listens to bring its
+ * covered activity window back before the gesture can reveal it. One listener
+ * because there is one player process.
+ */
+object PlayerBackStarted {
+    var listener: (() -> Unit)? = null
+
+    internal fun notifyStarted() {
+        listener?.invoke()
+    }
+}
+
+/**
  * Whether a scroll that runs out inside a [PlayerDrawer] should drag the drawer
  * with it.
  *

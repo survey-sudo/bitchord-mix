@@ -3,6 +3,8 @@ package com.music.bitchord.ui.player
 import android.os.Build
 import android.os.SystemClock
 import android.view.View
+import android.window.BackEvent
+import android.window.OnBackAnimationCallback
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.activity.compose.BackHandler
@@ -87,7 +89,16 @@ private object OverlayBack {
     /** The registered callback, to hand back to [unregister]; null if it couldn't be. */
     fun register(view: View, onBack: () -> Unit): Any? {
         val dispatcher = view.findOnBackInvokedDispatcher() ?: return null
-        val callback = OnBackInvokedCallback { onBack() }
+        // From API 34 register an animation callback so the gesture's start is
+        // visible to the app (PlayerBackStarted), while still consuming the back
+        // on commit exactly as the plain callback did. The progress events are
+        // not used: the player's own layers animate on back invoked, as before.
+        val callback: OnBackInvokedCallback =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                Api34Back.create(onBack)
+            } else {
+                OnBackInvokedCallback { onBack() }
+            }
         dispatcher.registerOnBackInvokedCallback(
             OnBackInvokedDispatcher.PRIORITY_OVERLAY,
             callback,
@@ -98,6 +109,23 @@ private object OverlayBack {
     fun unregister(view: View, callback: Any?) {
         if (callback !is OnBackInvokedCallback) return
         view.findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(callback)
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+private object Api34Back {
+    fun create(onBack: () -> Unit): OnBackInvokedCallback = object : OnBackAnimationCallback {
+        override fun onBackStarted(backEvent: BackEvent) {
+            PlayerBackStarted.notifyStarted()
+        }
+
+        override fun onBackProgressed(backEvent: BackEvent) {}
+
+        override fun onBackInvoked() {
+            onBack()
+        }
+
+        override fun onBackCancelled() {}
     }
 }
 
