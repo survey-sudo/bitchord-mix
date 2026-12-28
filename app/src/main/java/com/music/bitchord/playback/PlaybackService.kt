@@ -1310,13 +1310,15 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /**
-     * What the session's ExoPlayer sounds right now, in ms of its song. Its own position stands still between its
-     * passes ([com.music.bitchord.playback.audio.HeardPosition]); it is used only when the sink has no fresh reading.
+     * What the session's ExoPlayer sounds at [atNanos] (now by default), in ms of its song. Its own position
+     * stands still between its passes ([com.music.bitchord.playback.audio.HeardPosition]); it is used only
+     * when the sink has no fresh reading. A two-player comparison passes the other player's instant, so
+     * both sides describe the same instant.
      */
-    private fun exoHeardMs(exo: ExoPlayer): Double {
+    private fun exoHeardMs(exo: ExoPlayer, atNanos: Long = System.nanoTime()): Double {
         val reported = exo.currentPosition.toDouble()
         val heard = if (exo === player && exo.isPlaying) {
-            activeFilter.heard?.msAt(System.nanoTime(), exo.playbackParameters.speed)
+            activeFilter.heard?.msAt(atNanos, exo.playbackParameters.speed)
         } else null
         return heard?.takeIf { kotlin.math.abs(it - reported) < EXO_HEARD_SANITY_MS } ?: reported
     }

@@ -19,6 +19,10 @@ class HeardPositionTest {
         assertEquals(60_250.0, reading.msAt(1_250_000_000L, 1f)!!, 0.001)
         assertEquals(60_375.0, reading.msAt(1_250_000_000L, 1.5f)!!, 0.001)
         assertNull(reading.msAt(4_100_000_000L, 1f))
+        // An instant before the reading carries backwards along the same line, and expires too.
+        assertEquals(59_750.0, reading.msAt(750_000_000L, 1f)!!, 0.001)
+        assertEquals(59_625.0, reading.msAt(750_000_000L, 1.5f)!!, 0.001)
+        assertNull(reading.msAt(-2_100_000_000L, 1f))
     }
 
     @Test

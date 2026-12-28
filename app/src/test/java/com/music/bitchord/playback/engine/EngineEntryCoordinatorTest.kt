@@ -2432,6 +2432,7 @@ class EngineEntryCoordinatorTest {
                         primeTimeoutMs = 5_000L,
                         alignAttempts = 12,
                         minRemainingMs = 20_000L,
+                        exoHeardMs = { _, atNanos -> fakeExoState.heardMsAt(atNanos) },
                         seekEpoch = { fakeExoState.seekEpoch },
                         stopAfterTrackPending = { sleepAfterTrack },
                         onMissedFocusLossPause = { missedLossPauseNotified = true },
@@ -2544,9 +2545,33 @@ class EngineEntryCoordinatorTest {
         val items = mutableListOf<MediaItem>()
         var index = 0
         private var posFrames = 0L
+        // Sink-pass readings (instant, position), as production's HeardPosition keeps the last one.
+        // The history matters in this rig: passes happen only when the test pumps the speaker, and
+        // the engine writer accounts a pump just before this fake records it, so the position at an
+        // engine presentation instant is the first pass timestamped at or after that instant.
+        // Carrying across real-time gaps between pumps would invent advance that no pump produced,
+        // by an amount that depends on how loaded the machine is.
+        private val anchors = ArrayList<Pair<Long, Double>>()
+        private fun anchor() {
+            synchronized(this) {
+                anchors += System.nanoTime() to posFrames * 1000.0 / 48_000.0
+                if (anchors.size > 4096) anchors.subList(0, anchors.size / 2).clear()
+            }
+        }
+        /**
+         * What this ExoPlayer sounds at [atNanos]: the position of the first pass at or after that
+         * instant, or of the last pass before it. No real-time carry: between pumps this fake's
+         * position does not move, however much real time passes, and the engine's played head is
+         * frozen over the same span, so the pair stays in the pump domain at any machine speed.
+         */
+        fun heardMsAt(atNanos: Long): Double = synchronized(this) {
+            anchors.firstOrNull { it.first >= atNanos }?.second
+                ?: anchors.lastOrNull()?.second
+                ?: posMs.toDouble()
+        }
         var posMs: Long
             get() = posFrames * 1000L / 48_000L
-            set(value) { posFrames = value * 48L }
+            set(value) { posFrames = value * 48L; anchor() }
         var durationMs = 60_000L
         private var playingInternal = true
         /** Media3: isPlaying is false while BUFFERING after a seek, though play intent stands. */
@@ -2587,6 +2612,7 @@ class EngineEntryCoordinatorTest {
 
         fun advanceFrames(frames: Long) {
             posFrames += frames
+            anchor()
             if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) markHeardPastGraceNow()
         }
         val volumeLog = CopyOnWriteArrayList<Float>()

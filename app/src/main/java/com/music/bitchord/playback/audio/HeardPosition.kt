@@ -8,10 +8,15 @@ package com.music.bitchord.playback.audio
  * about 250 ms, on a float route with a long buffer more. Anything that compares two players needs this instead.
  */
 class HeardPosition(private val positionUs: Long, private val atNanos: Long) {
-    /** Song position in ms at [nowNanos], or null when the reading is too old to carry forward. */
+    /**
+     * Song position in ms at [nowNanos], or null when the reading is too far from that instant to
+     * carry. The line is straight both ways: an instant before the reading carries backwards by
+     * the same rate, so a caller comparing at another player's instant gets that instant's
+     * position, not this reading's clamped to now.
+     */
     fun msAt(nowNanos: Long, speed: Float): Double? {
-        val ageNanos = (nowNanos - atNanos).coerceAtLeast(0L)
-        if (ageNanos > MAX_AGE_NANOS) return null
+        val ageNanos = nowNanos - atNanos
+        if (ageNanos > MAX_AGE_NANOS || ageNanos < -MAX_AGE_NANOS) return null
         return positionUs / 1_000.0 + ageNanos / 1_000_000.0 * speed
     }
 

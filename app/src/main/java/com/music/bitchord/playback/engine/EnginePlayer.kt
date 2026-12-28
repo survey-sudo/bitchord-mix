@@ -573,6 +573,10 @@ internal class EnginePlayer(
         val soundedFrames: Long,
         /** False: worked out from the playback head, which some phones move in 2,048-frame steps. */
         val fromTimestamp: Boolean,
+        /** The instant ([System.nanoTime]) [positionAtNanosMs] describes: the writer pass that read the device. */
+        val atNanos: Long,
+        /** Heard position at [atNanos], before any carry-forward to the read instant. */
+        val positionAtNanosMs: Double,
     )
 
     /**
@@ -591,7 +595,10 @@ internal class EnginePlayer(
         val sounded = reading.heardFrames - out.trackStartFrames
         if (sounded <= 0L) return null
         val source = ownSource(reading.sourceFrames, reading.headFrames) - (reading.headFrames - reading.heardFrames)
-        return HeardReading((source + sinceNanos * 48L / 1_000_000L) / 48.0, sounded, reading.heardFromTimestamp)
+        return HeardReading(
+            (source + sinceNanos * 48L / 1_000_000L) / 48.0, sounded, reading.heardFromTimestamp,
+            reading.heardAtNanos, source / 48.0,
+        )
     }
 
     /**
