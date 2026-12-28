@@ -27,6 +27,7 @@ import com.music.bitchord.playback.djmix.PrepTrack
 import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
+import com.music.bitchord.playback.smart.AudioCopy
 import com.music.bitchord.playback.smart.RawStems
 import com.music.bitchord.playback.smart.StemCache
 import com.music.bitchord.playback.smart.StemEngine
@@ -242,6 +243,18 @@ internal class StemAttemptRig(
         }
         every { analyzer.shouldDeferAnalysisForLiveTape(any(), any(), any()) } returns false
         every { analyzer.tapeGateMediaId(any(), any(), any()) } returns null
+        every { analyzer.tapeInput(any(), any(), any(), any(), any()) } answers {
+            TrackAnalyzer.TapeInput(
+                copy = AudioCopy("stub", null) { null },
+                asset = "test-asset-${firstArg<String>()}",
+                streaming = false,
+                resolvedUri = secondArg<Uri>(),
+                cacheKey = "",
+                gateMediaId = null,
+                sourceHash = null,
+                canonical = true,
+            )
+        }
         every { analyzer.hasCanonicalTapeSource(any()) } returns false
         every { analyzer.analysisMatchesSource(any(), any(), any(), any()) } returns true
         every { analyzer.stemsEnabled() } returns true
