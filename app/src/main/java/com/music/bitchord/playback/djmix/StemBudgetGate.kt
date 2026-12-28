@@ -51,6 +51,29 @@ internal object StemBudgetGate {
     const val SCNET_CPU_PEAK_INCREMENT_BYTES = 1_343_808L * 1024L
 
     /**
+     * The same network run in stages (StagedStemModel): 136 MB for one chunk on the M6, ONNX Runtime 1.31, 2 threads,
+     * against 298 MB for the low-memory graph run whole. The number above is the original graph.
+     */
+    const val STAGED_SCNET_PEAK_INCREMENT_BYTES = 136L * 1024L * 1024L
+
+    /** Owner, 27 Dec 2026: the app may peak at about 500 MB. */
+    const val MAX_APP_BYTES_WITH_STEMS = 500L * 1024L * 1024L
+
+    /** Waiting reason while the app itself leaves no room for a stem job; its memory swings by 200 MB within minutes. */
+    const val APP_MEMORY_REASON = "app_memory"
+
+    /**
+     * Whether a job for [windowSec] seconds fits beside what the app uses right now ([appPssBytes], null when unknown).
+     * Its tracks are ten float channels at 44.1 kHz: dry and three stems in the DSP, and the caller's stereo copy.
+     */
+    fun appMemoryWait(appPssBytes: Long?, windowSec: Double): String? {
+        val tracks = (windowSec.coerceAtLeast(0.0) * 44_100 * 4 * 10).toLong()
+        val fits = appPssBytes != null && appPssBytes > 0L &&
+            appPssBytes + STAGED_SCNET_PEAK_INCREMENT_BYTES + tracks <= MAX_APP_BYTES_WITH_STEMS
+        return if (fits) null else APP_MEMORY_REASON
+    }
+
+    /**
      * The memory part of [deferReason] alone, for lanes that own their thermal,
      * battery and lead rules separately (the optional boundary-vocal step): the
      * same constants and the same certified-accelerator exception, checked

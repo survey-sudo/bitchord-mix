@@ -879,10 +879,10 @@ class TrackAnalyzer(
      * transition start when known — never the commit deadline). The lead rule
      * never kills an already-admitted target mid-window (its cutoff deadline and
      * measured estimate govern it). Cached windows never consult this.
-     * The default peak in [StemBudgetGate.deferReason] is CPU SCNet's measured ~1.34 GB
-     * chunk increment, which exceeds the stem memory budget, so fresh work defers with
-     * `stem_memory_budget` (telemetry detail `budget_stem_memory_budget`) before any
-     * decode or session opens.
+     * The peak is what this phone's model takes for a chunk ([freshStemPeakBytes]): the staged SCNet fits the
+     * stem memory budget, anything else defers with `stem_memory_budget` (telemetry detail
+     * `budget_stem_memory_budget`) before any decode or session opens. Whether the app has room for it right now is
+     * asked separately, while the window waits its turn ([appMemoryWait]).
      */
     private fun analysisExitMs(outId: String): Long? {
         val out = results[outId] ?: return null
@@ -919,6 +919,8 @@ class TrackAnalyzer(
             StemBudgetGate.thermalStatus(context),
             StemBudgetGate.batteryPercent(context),
             leadMs,
+            // Settled at admission. The abort poll asks again ten times a second, and a running chunk's peak is no news.
+            peakIncrementBytes = if (admission) freshStemPeakBytes() else 0L,
             // QA-only override (see DevOverrides.qaScnetGuardOff): lets a test
             // build run fresh SCNet past the memory budget. Logged at admission.
             acceleratorCertified = com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff(),
@@ -950,9 +952,29 @@ class TrackAnalyzer(
             StemBudgetGate.thermalStatus(context),
             StemBudgetGate.batteryPercent(context),
             leadMs,
+            peakIncrementBytes = freshStemPeakBytes(),
             acceleratorCertified = com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff(),
         )
     }
+
+    /** What one chunk really takes here: the staged model where this phone has it, else the figure that always refuses. */
+    private fun freshStemPeakBytes(): Long =
+        if (com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff()) 0L // the guard is off: nothing to look up
+        else if (stemEngines.runsStaged()) StemBudgetGate.STAGED_SCNET_PEAK_INCREMENT_BYTES
+        else StemBudgetGate.SCNET_CPU_PEAK_INCREMENT_BYTES
+
+    @Volatile private var appPssReading: Pair<Long, Long>? = null
+
+    /** The app's PSS in bytes, at most [APP_PSS_MAX_AGE_MS] old: one reading walks every mapping of the process. */
+    private fun appPssBytes(): Long {
+        val now = System.nanoTime() / 1_000_000L
+        appPssReading?.takeIf { now - it.first < APP_PSS_MAX_AGE_MS }?.let { return it.second }
+        return (android.os.Debug.getPss() * 1024L).also { appPssReading = now to it }
+    }
+
+    private fun appMemoryWait(windowSec: Double): String? =
+        if (com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff()) null
+        else StemBudgetGate.appMemoryWait(appPssBytes(), windowSec)
 
     @Synchronized
     fun requestStemPrefetch(outId: String, inId: String, sampleRate: Int = 48_000) {
@@ -1209,8 +1231,10 @@ class TrackAnalyzer(
                         yieldReason = {
                             if (!live && stemSchedule.decide(purpose, gateToken, null, null) == StemGateDecision.STOP_COMMIT_HANDOVER) {
                                 "commit_handover"
-                            } else if (live) liveStemYieldReason(outId, inId)
-                            else currentStemYieldReason() ?: if (yieldToLive()) "live_stems" else null
+                            } else (if (live) liveStemYieldReason(outId, inId)
+                            else currentStemYieldReason() ?: if (yieldToLive()) "live_stems" else null)
+                                // Last: it reads the process's memory. Bounded like the others, by [wanted].
+                                ?: appMemoryWait(end - start)
                         },
                         giveUp = {
                             released || stopped || !stemsEnabled() || !wanted() ||
@@ -3085,6 +3109,7 @@ class TrackAnalyzer(
 
         /** Legacy stem request: OrtStemEngine raises 2 to its device ceiling (2..4) on background work. */
         const val STEM_INFERENCE_THREADS = 2
+        const val APP_PSS_MAX_AGE_MS = 2_000L
 
         /** Stage A (`vocals_umxhq_int8`) piece length: the longest its fixed-frame model accepts. */
         const val STAGE_A_WINDOW_SECONDS = 21.5
