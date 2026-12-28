@@ -283,7 +283,7 @@ class StemScheduleGateTest {
         val freshToken = target(fresh)
         fresh.timings.record(audioSeconds = 48.0, elapsedMs = 62_700L)
         assertEquals(
-            73_150L,
+            74_058L,
             fresh.estimatedRemainingMs(bothDecks, elapsedInWindowMs = 0L, frozenPlan = false),
         )
         assertEquals(
@@ -465,7 +465,7 @@ class StemScheduleGateTest {
         val token = target(s)
         s.timings.record(audioSeconds = 48.0, elapsedMs = 62_700L)
         assertEquals(
-            73_150L,
+            74_058L,
             s.estimatedRemainingMs(listOf(28.0, 28.0), elapsedInWindowMs = 0L, frozenPlan = false),
         )
         assertEquals(
@@ -492,13 +492,59 @@ class StemScheduleGateTest {
         assertNull(tracker.estimateMs(48.0))
         tracker.record(audioSeconds = 48.0, elapsedMs = 62_700L)
         assertEquals(62_700L, tracker.estimateMs(48.0))
-        assertEquals(31_350L, tracker.estimateMs(24.0))
+        // 24 s is three SCNet chunks (20.68 s boundary), plus the first-chunk extra.
+        assertEquals(39_982L, tracker.estimateMs(24.0))
         tracker.record(audioSeconds = 48.0, elapsedMs = 47_700L)
-        assertEquals(55_200L, tracker.estimateMs(48.0))
+        assertEquals(55_199L, tracker.estimateMs(48.0))
         tracker.record(audioSeconds = 0.0, elapsedMs = 999_999L)
         tracker.record(audioSeconds = 48.0, elapsedMs = 0L)
-        assertEquals(55_200L, tracker.estimateMs(48.0))
+        assertEquals(55_199L, tracker.estimateMs(48.0))
         assertTrue(tracker.estimateMs(-1.0) == null)
+    }
+
+    @Test
+    fun chunkCountsAndChunkBoundariesMatchScnetGeometry() {
+        assertEquals(1, StemChunks.count(11.0))
+        assertEquals(2, StemChunks.count(11.1))
+        assertEquals(2, StemChunks.count(20.0))
+        assertEquals(2, StemChunks.count(20.68))
+        assertEquals(3, StemChunks.count(20.69))
+        assertEquals(3, StemChunks.count(23.6))
+        assertEquals(3, StemChunks.count(28.0))
+        assertEquals(3, StemChunks.count(30.36))
+        assertEquals(4, StemChunks.count(30.37))
+        assertEquals(5, StemChunks.count(48.0))
+        assertEquals(2, StemChunks.count(StemChunks.maxSeconds(2)))
+        assertEquals(3, StemChunks.count(StemChunks.maxSeconds(3)))
+    }
+
+    @Test
+    fun targetWindowsTrimSlackToTheChunkBoundaryAndKeepTheExactWindow() {
+        // A 15.6 s overlap needs a 19.6 s exact window (2 chunks); the old 2 s each side
+        // made 23.6 s (3 chunks). The trimmed window stays 2 chunks and still contains exact.
+        val hint = CandidateScoreSummary(
+            recipeId = "F3", recipeName = "Stem shuffle", score = 1.0,
+            exitMs = 201_326L, entryMs = 12_580L, overlapMs = 15_608L,
+            needsStems = true, stemsReady = false,
+            requiredStemDecks = setOf(DeckTarget.OUT, DeckTarget.IN),
+        )
+        val dry = stemLeadPlan(frozenExitMs = 201_326L, evidence = CandidateEvidence(assumed = listOf(hint)))
+        val target = requireNotNull(EngineStemTarget.from(dry, dryVariant = false))
+        val (out, inn) = target.estimatedWindows(300.0, 300.0)
+        for ((deck, window) in listOf("out" to requireNotNull(out), "in" to requireNotNull(inn))) {
+            val exactStart = if (deck == "out") 201.326 else 12.580
+            val exact = exactStart - 2.0 to exactStart + 15.608 + 2.0
+            assertEquals(2, StemChunks.count(window.second - window.first))
+            assertTrue("$deck contains exact", window.first <= exact.first + 1e-6 && window.second >= exact.second - 1e-6)
+            assertEquals(20.68, window.second - window.first, 1e-4)
+        }
+        // An exact window above the two-chunk boundary keeps the full 2 s slack on each side.
+        val longHint = hint.copy(overlapMs = 18_000L)
+        val longDry = stemLeadPlan(frozenExitMs = 201_326L, evidence = CandidateEvidence(assumed = listOf(longHint)))
+        val longTarget = requireNotNull(EngineStemTarget.from(longDry, dryVariant = false))
+        val (longOut, _) = longTarget.estimatedWindows(300.0, 300.0)
+        assertEquals(3, StemChunks.count(requireNotNull(longOut).second - longOut.first))
+        assertEquals(26.0, longOut.second - longOut.first, 1e-4)
     }
 
     // ---- N2 exit-endpoint correction: the 45 s cold lead judges the transition

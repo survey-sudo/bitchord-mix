@@ -61,25 +61,48 @@ internal data class StemToken(
     val seq: Long,
 )
 
-/** Measured ms-per-audio-second from completed windows (EMA). Null until measured. */
+/**
+ * Measured cost per SCNet chunk (EMA). The phone measures a chunk's cold first pass at about
+ * 38 s against about 25 s for the later chunks of the same run ([FIRST_CHUNK_EXTRA_RATIO] = 13/25);
+ * the first chunk of a separation run pays that extra once, later windows in the run do not.
+ * A sample records its total elapsed time and chunk count, so its steady per-chunk cost is
+ * elapsed / (chunks + extra ratio) for a first window and elapsed / chunks for a warm later window.
+ * Null until measured; callers never refuse on an unmeasured rate.
+ */
 internal class StemTimingTracker {
-    private var msPerSecond: Double? = null
+    private var msPerChunk: Double? = null
 
     @Synchronized
-    fun record(audioSeconds: Double, elapsedMs: Long) {
+    fun record(audioSeconds: Double, elapsedMs: Long, firstChunk: Boolean = true) {
         if (!audioSeconds.isFinite() || audioSeconds <= 0.0 || elapsedMs <= 0L) return
-        val sample = elapsedMs / audioSeconds
-        val previous = msPerSecond
-        msPerSecond = if (previous == null) sample else previous * 0.5 + sample * 0.5
+        val chunks = StemChunks.count(audioSeconds)
+        if (chunks <= 0) return
+        val effectiveChunks = chunks + if (firstChunk) FIRST_CHUNK_EXTRA_RATIO else 0.0
+        val sample = elapsedMs / effectiveChunks
+        val previous = msPerChunk
+        msPerChunk = if (previous == null) sample else previous * 0.5 + sample * 0.5
     }
 
     @Synchronized
-    fun estimateMs(audioSeconds: Double): Long? {
-        val rate = msPerSecond ?: return null
+    fun estimateMs(audioSeconds: Double, firstChunk: Boolean = true): Long? {
         if (!audioSeconds.isFinite() || audioSeconds <= 0.0) return null
-        return (rate * audioSeconds).toLong().coerceAtLeast(0L)
+        val chunks = StemChunks.count(audioSeconds)
+        if (chunks <= 0) return null
+        return estimateChunksMs(chunks, firstChunk)
+    }
+
+    /** Estimated cost of [chunks] chunks; the first chunk of a run includes its measured extra. */
+    @Synchronized
+    fun estimateChunksMs(chunks: Int, firstChunk: Boolean = true): Long? {
+        val steady = msPerChunk ?: return null
+        if (chunks <= 0) return null
+        val effective = chunks + if (firstChunk) FIRST_CHUNK_EXTRA_RATIO else 0.0
+        return (steady * effective).toLong().coerceAtLeast(0L)
     }
 }
+
+/** The phone's measured first-chunk premium: (38 s - 25 s) / 25 s. */
+internal const val FIRST_CHUNK_EXTRA_RATIO = 0.52
 
 /**
  * Measured replan+build time after stems are ready (EMA), kept separate for the
@@ -267,14 +290,32 @@ internal class StemSchedule {
      *   current window first. Cached windows must already be excluded by the
      *   caller (they cost no separation; counting them wrongly refuses work
      *   that would fit).
+     * @param firstChunkExtra true when the first chunk of this remaining work is
+     *   still a cold first pass (the start of a separation run); false for later
+     *   windows of the same warm run.
      */
-    fun estimatedRemainingMs(remainingWindowSecs: List<Double>, elapsedInWindowMs: Long, frozenPlan: Boolean): Long? {
+    fun estimatedRemainingMs(
+        remainingWindowSecs: List<Double>,
+        elapsedInWindowMs: Long,
+        frozenPlan: Boolean,
+        firstChunkExtra: Boolean = true,
+    ): Long? {
         if (remainingWindowSecs.isEmpty()) return null
         val replanMs = replan.estimateMs(frozenPlan) ?: 0L
         var total = replanMs
-        for ((index, sec) in remainingWindowSecs.withIndex()) {
-            val est = timings.estimateMs(sec) ?: return null
-            total += if (index == 0) maxOf(0L, est - elapsedInWindowMs) else est
+        val firstChunks = StemChunks.count(remainingWindowSecs[0])
+        if (firstChunks <= 0) return null
+        val firstEst = timings.estimateChunksMs(firstChunks, firstChunkExtra) ?: return null
+        total += maxOf(0L, firstEst - elapsedInWindowMs)
+        var laterChunks = 0
+        for (index in 1 until remainingWindowSecs.size) {
+            val chunks = StemChunks.count(remainingWindowSecs[index])
+            if (chunks <= 0) return null
+            laterChunks += chunks
+        }
+        if (laterChunks > 0) {
+            val laterEst = timings.estimateChunksMs(laterChunks, firstChunk = false) ?: return null
+            total += laterEst
         }
         return total
     }
@@ -287,8 +328,9 @@ internal class StemSchedule {
         uncoveredSecs: List<Double>,
         remainingMs: Long?,
         frozenPlan: Boolean,
+        firstChunkExtra: Boolean = true,
     ): StemGateDecision = decide(
-        purpose, token, estimatedRemainingMs(uncoveredSecs, 0L, frozenPlan), remainingMs,
+        purpose, token, estimatedRemainingMs(uncoveredSecs, 0L, frozenPlan, firstChunkExtra), remainingMs,
     )
 
     /**
@@ -305,9 +347,11 @@ internal class StemSchedule {
         elapsedInWindowMs: Long,
         remainingMs: Long?,
         frozenPlan: Boolean,
+        firstChunkExtra: Boolean = true,
     ): String? = when (
         val decision = decide(
-            purpose, token, estimatedRemainingMs(uncoveredSecs, elapsedInWindowMs, frozenPlan), remainingMs,
+            purpose, token,
+            estimatedRemainingMs(uncoveredSecs, elapsedInWindowMs, frozenPlan, firstChunkExtra), remainingMs,
         )
     ) {
         StemGateDecision.RUN -> null
