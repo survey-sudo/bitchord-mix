@@ -10,10 +10,10 @@ class OutgoingVocalFinishTest {
     private val words = listOf(235_300L to 236_000L, 236_650L to 236_900L, 236_900L to 237_300L, 237_300L to 238_500L)
     private val lines = listOf(LyricSpanMs(232_890, 236_000), LyricSpanMs(236_650, 238_500))
 
-    private fun request(timedWords: Boolean) = PlannerRequest(1, TrackAnalysisV3("out", 243_000,
+    private fun request(timedWords: Boolean) = PlannerRequest(1, TrackAnalysisV3(trackId = "out", durationMs = 243_000,
         lyricSpans = if (timedWords) words.map { LyricPhraseSpan(it.first, it.second) }
         else listOf(LyricPhraseSpan(232_890, 236_650), LyricPhraseSpan(236_650, 238_620))),
-        TrackAnalysisV3("in", 240_000), lyricsOut = lines)
+        TrackAnalysisV3(trackId = "in", durationMs = 240_000), lyricsOut = lines)
 
     @Test
     fun aLineThatFitsIsSungToItsEnd() =
