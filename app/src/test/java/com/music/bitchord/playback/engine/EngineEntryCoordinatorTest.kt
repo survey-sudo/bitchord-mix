@@ -2558,13 +2558,16 @@ class EngineEntryCoordinatorTest {
                 if (anchors.size > 4096) anchors.subList(0, anchors.size / 2).clear()
             }
         }
-        /** What this ExoPlayer sounds at [atNanos]: the pass for that instant, carried at speed 1. */
+        /**
+         * What this ExoPlayer sounds at [atNanos]: the position of the first pass at or after that
+         * instant, or of the last pass before it. No real-time carry: between pumps this fake's
+         * position does not move, however much real time passes, and the engine's played head is
+         * frozen over the same span, so the pair stays in the pump domain at any machine speed.
+         */
         fun heardMsAt(atNanos: Long): Double = synchronized(this) {
-            val (t, pos) = anchors.firstOrNull { it.first >= atNanos } ?: anchors.lastOrNull()
-                ?: return posMs.toDouble()
-            val ageMs = (atNanos - t) / 1_000_000.0
-            // Same trust horizon as production msAt: beyond it, answer with the standing position.
-            if (kotlin.math.abs(ageMs) > 3_000.0) posMs.toDouble() else pos + ageMs
+            anchors.firstOrNull { it.first >= atNanos }?.second
+                ?: anchors.lastOrNull()?.second
+                ?: posMs.toDouble()
         }
         var posMs: Long
             get() = posFrames * 1000L / 48_000L
