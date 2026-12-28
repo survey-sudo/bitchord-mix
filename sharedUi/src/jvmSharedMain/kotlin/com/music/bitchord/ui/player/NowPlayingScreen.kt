@@ -90,6 +90,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.Snapshot
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -724,6 +725,14 @@ fun landscapePlayerAvailable(windowWidth: Dp, windowHeight: Dp): Boolean =
     windowWidth > windowHeight && windowWidth >= LANDSCAPE_PLAYER_MIN_WIDTH
 
 /**
+ * Whether the player fills a phone's window as the full-screen portrait sheet:
+ * portrait orientation and narrower than the tablet breakpoint. Used by the
+ * host when deciding whether the activity window behind it is covered.
+ */
+fun phoneFullscreenPlayer(windowWidth: Dp, windowHeight: Dp): Boolean =
+    !landscapePlayerAvailable(windowWidth, windowHeight) && !tabletSizedPlayer(windowWidth)
+
+/**
  * The smallest window side from which a music video's full screen is a layout
  * switched in place rather than a turn of the screen: Android's large-screen
  * line, past which it ignores an app's orientation requests anyway.
@@ -1013,6 +1022,13 @@ fun NowPlayingScreen(
      * rather than a still of it.
      */
     onLiveCanvasChanged: (Boolean) -> Unit = {},
+    /**
+     * Reports when anything drawn over the player is up: the ⋯ menu, the
+     * drawers, the audio/cast/quality/provider sheets, the lyrics share flow,
+     * the mix popup or the lyrics picker. The host keeps the covered activity
+     * window alive while it is true.
+     */
+    onOverlayOpenChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -1375,6 +1391,17 @@ fun NowPlayingScreen(
             }
         },
     )
+    val pickerPicking = rememberUpdatedState(lyricPicker.picking)
+    LaunchedEffect(onOverlayOpenChanged) {
+        try {
+            snapshotFlow {
+                overlayOpen.value || pickerPicking.value ||
+                    MixViewRequest.open || EngineMixReceiptRequest.open
+            }.distinctUntilChanged().collect { onOverlayOpenChanged(it) }
+        } finally {
+            onOverlayOpenChanged(false)
+        }
+    }
     // A pick lives in the lyrics panel. Leaving it any way — the cover in the
     // header, a swipe, the queue — ends the pick, or its bar stays up over the
     // main player and keeps the transport hidden (see [SlidingPlayerDeck]).
