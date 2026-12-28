@@ -1256,8 +1256,12 @@ class PlaybackService : MediaLibraryService() {
                 if (settingsYieldJob?.isActive == true) return
                 settingsYieldJob = scope.launch {
                     val loaded = preloadExoUnder(live)
+                    // A spoken prompt ducks only the engine; ExoPlayer would come in at full volume over it.
+                    if (loaded != null) withTimeoutOrNull(ENGINE_DUCK_WAIT_MS) {
+                        while (engine === live && live.ducked && onlyAutomixOff()) delay(100)
+                    }
                     // Only AutoMix off: for speed or Karaoke the listener waits to hear the change itself.
-                    val sounding = loaded != null && settingsRefusal() == AUTOMIX_OFF && alignExoUnder(live, loaded)
+                    val sounding = loaded != null && onlyAutomixOff() && alignExoUnder(live, loaded)
                     // A call's or another app's gain resumes only the player that lost focus to it.
                     while (!sounding && engine === live && live.awaitingFocusGain) delay(100)
                     val after = settingsYieldThen
@@ -1276,8 +1280,11 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun settingsRefusal() = engineSettingsRefusal(
-        automixOn = AppSettings.smartFadeEnabled.value,
+    /** [settingsRefusal] names AutoMix first and so hides a speed or output change made just after it. */
+    private fun onlyAutomixOff() = !AppSettings.smartFadeEnabled.value && settingsRefusal(automixOn = true) == null
+
+    private fun settingsRefusal(automixOn: Boolean = AppSettings.smartFadeEnabled.value) = engineSettingsRefusal(
+        automixOn = automixOn,
         bitPerfectOff = AppSettings.bitPerfectMode.value == BitPerfectMode.OFF,
         speedUnity = AppSettings.playbackSpeed.value == 1f,
         skipSilenceOff = !AppSettings.skipSilence.value,
@@ -1351,7 +1358,7 @@ class PlaybackService : MediaLibraryService() {
             stopReason = {
                 when {
                     engine !== live || player !== exo -> "owner_changed"
-                    settingsRefusal() != AUTOMIX_OFF -> "setting_changed"
+                    !onlyAutomixOff() -> "setting_changed"
                     live.transitionCommitted() -> "mix_started"
                     !live.isPlaying -> "paused"
                     live.seekCount != seeks -> "sought"
@@ -13483,7 +13490,8 @@ class PlaybackService : MediaLibraryService() {
         const val ENGINE_HANDBACK_READY_MS = 3_000L
         /** Longest a settings change waits for ExoPlayer to load under the playing engine. */
         const val ENGINE_PRELOAD_MS = 1_500L
-        const val AUTOMIX_OFF = "automix_off"
+        /** Navigation prompts last a few seconds; after this the hand-back goes ahead. */
+        const val ENGINE_DUCK_WAIT_MS = 15_000L
         /** Song left after the longest alignment, so an armed mix the listener switched off never starts under it. */
         const val ENGINE_ALIGN_MARGIN_MS = 5_000L
         /** Further apart than this, the sink and the player are not talking about the same song. */
