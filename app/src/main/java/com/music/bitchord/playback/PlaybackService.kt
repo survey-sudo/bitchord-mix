@@ -1335,6 +1335,12 @@ class PlaybackService : MediaLibraryService() {
                 exo.seekTo(index, ms)
                 exo.playWhenReady = true
             },
+            // Pitch goes with it: a plain change of rate, which the output does to the sample.
+            exoRate = { rate ->
+                val own = AppSettings.playbackSpeed.value
+                if (rate == 1f) exo.setKeyLockedPlaybackSpeed(own)
+                else exo.playbackParameters = PlaybackParameters(own * rate, rate)
+            },
             gains = { engineGain, exoGain ->
                 // Once the engine has failed or been replaced, ExoPlayer is the audible owner: leave it alone.
                 if (engine === live) {

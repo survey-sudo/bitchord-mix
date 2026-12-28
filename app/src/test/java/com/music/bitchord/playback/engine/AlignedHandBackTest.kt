@@ -20,7 +20,9 @@ class AlignedHandBackTest {
         val frameMs: Double = 26.12,
         val delayJitterMs: Int = 0,
         /** A clock that also wanders for seconds after a seek: harder than any phone seen so far. */
-        val wanderMs: Double = 18.0,
+        val wanderMs: Double = 0.0,
+        /** What is already in ExoPlayer's output buffer still plays at the old speed. */
+        val bufferMs: Long = 500,
         seed: Long = 1,
     ) {
         val random = Random(seed)
@@ -33,13 +35,18 @@ class AlignedHandBackTest {
         var exoStarts = Long.MAX_VALUE
         var exoFrom = 0.0
         var seeks = 0
+        var audibleNudges = 0
         var fadeMs = 0L
         var silentOrDoubled = 0
         var worstOffsetWhileFading = 0.0
         var at: (Phone) -> Unit = {}
 
         fun engine() = engineStart + now
-        fun exo(): Double? = if (now >= exoStarts) exoFrom + (now - exoStarts) else null
+        var asked = 1f
+        val rates = ArrayDeque<Pair<Long, Float>>()
+        var rate = 1f
+        var exoGained = 0.0
+        fun exo(): Double? = if (now >= exoStarts) exoFrom + (now - exoStarts) + exoGained else null
         private fun jitter() = random.nextDouble() * 2 - 1
 
         val handBack = AlignedHandBack(
@@ -57,7 +64,11 @@ class AlignedHandBackTest {
                 seeks++
                 exoStarts = now + startDelayMs + if (delayJitterMs > 0) random.nextInt(delayJitterMs) else 0
                 exoFrom = floor(target / frameMs) * frameMs
+                exoGained = 0.0
+                rates.clear()
+                rate = asked
             },
+            exoRate = { r -> asked = r; rates.addLast(now + bufferMs to r); if (exoGain > 0f) audibleNudges++ },
             gains = { e, x -> engineGain = e; exoGain = x },
             stopReason = { stop },
             nowMs = { now },
@@ -67,6 +78,8 @@ class AlignedHandBackTest {
         /** What reaches the ear in this millisecond. */
         private fun tick() {
             now++
+            while (rates.isNotEmpty() && rates.first().first <= now) rate = rates.removeFirst().second
+            if (now > exoStarts) exoGained += rate - 1.0
             at(this)
             val sounding = engineGain + if (exo() != null) exoGain else 0f
             if (abs(sounding - 1f) > 1e-6f) silentOrDoubled++
@@ -84,6 +97,7 @@ class AlignedHandBackTest {
         assertEquals("the engine must be at full gain", 1f, engineGain, 0f)
         assertEquals("ExoPlayer must be silent", 0f, exoGain, 0f)
         assertEquals("silent or doubled ms", 0, silentOrDoubled)
+        assertEquals("ExoPlayer must be back at the listener's speed", 1f, asked, 0f)
     }
 
     @Test fun theSongGoesOnWithoutAGapOnSlowAndFastPhones() {
@@ -109,6 +123,34 @@ class AlignedHandBackTest {
             }
         }
         assertTrue("$refused of 1000 refused", refused <= 10)
+    }
+
+    /** The M6, 28 Dec: every seek sounds up to 70 ms early or late, and six in a row missed. */
+    @Test fun aPhoneThatLandsAtRandomIsBroughtInTimeWithoutSeekingAgainAndAgain() {
+        val took = ArrayList<Long>()
+        for (buffer in listOf(250L, 500L, 2_000L)) for (seed in 1L..200L) {
+            val phone = Phone(startDelayMs = 230, delayJitterMs = 140, bufferMs = buffer, seed = seed)
+            val at = "buffer=$buffer seed=$seed offsets=${phone.handBack.offsets}"
+            assertNull(at, phone.run())
+            assertTrue("jump ${phone.worstOffsetWhileFading} ms, $at", phone.worstOffsetWhileFading <= 10.0)
+            assertTrue("${phone.seeks} seeks, $at", phone.seeks <= 2)
+            assertEquals("the listener must never hear a changed speed, $at", 1f, phone.rate, 0f)
+            assertEquals(at, 0, phone.audibleNudges)
+            assertEquals("silent or doubled ms, $at", 0, phone.silentOrDoubled)
+            took += phone.now
+        }
+        assertTrue("slowest ${took.max()} ms", took.max() <= 12_000L)
+        println("took median ${took.sorted()[took.size / 2]} ms, slowest ${took.max()} ms")
+    }
+
+    @Test fun aWanderingClockIsWaitedOutOrRefused() {
+        for (seed in 1L..100L) {
+            val phone = Phone(wanderMs = 18.0, delayJitterMs = 140, seed = seed)
+            if (phone.run() == null) assertTrue("jump ${phone.worstOffsetWhileFading}", phone.worstOffsetWhileFading <= 24.0)
+            else assertEquals(1f, phone.engineGain, 0f)
+            assertEquals(0, phone.silentOrDoubled)
+            assertEquals(1f, phone.asked, 0f)
+        }
     }
 
     @Test fun aCalmButWrongEarlyClockIsNotBelieved() {
