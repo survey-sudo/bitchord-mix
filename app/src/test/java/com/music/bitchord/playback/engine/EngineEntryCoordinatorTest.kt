@@ -2432,6 +2432,7 @@ class EngineEntryCoordinatorTest {
                         primeTimeoutMs = 5_000L,
                         alignAttempts = 12,
                         minRemainingMs = 20_000L,
+                        exoHeardMs = { _, atNanos -> fakeExoState.heardMsAt(atNanos) },
                         seekEpoch = { fakeExoState.seekEpoch },
                         stopAfterTrackPending = { sleepAfterTrack },
                         onMissedFocusLossPause = { missedLossPauseNotified = true },
@@ -2544,9 +2545,23 @@ class EngineEntryCoordinatorTest {
         val items = mutableListOf<MediaItem>()
         var index = 0
         private var posFrames = 0L
+        // Last sink-pass reading, as production's HeardPosition keeps it: position and the instant
+        // it was read, so heardMsAt can carry it to a caller's instant exactly as msAt does.
+        private var anchorPosMs = 0.0
+        private var anchorAtNanos = System.nanoTime()
+        private fun anchor() {
+            synchronized(this) {
+                anchorPosMs = posFrames * 1000.0 / 48_000.0
+                anchorAtNanos = System.nanoTime()
+            }
+        }
+        /** What this ExoPlayer sounds at [atNanos], carried forward from its last pass at speed 1. */
+        fun heardMsAt(atNanos: Long): Double = synchronized(this) {
+            anchorPosMs + (atNanos - anchorAtNanos).coerceAtLeast(0L) / 1_000_000.0
+        }
         var posMs: Long
             get() = posFrames * 1000L / 48_000L
-            set(value) { posFrames = value * 48L }
+            set(value) { posFrames = value * 48L; anchor() }
         var durationMs = 60_000L
         private var playingInternal = true
         /** Media3: isPlaying is false while BUFFERING after a seek, though play intent stands. */
@@ -2587,6 +2602,7 @@ class EngineEntryCoordinatorTest {
 
         fun advanceFrames(frames: Long) {
             posFrames += frames
+            anchor()
             if (playing && posMs >= ENGINE_ENTRY_DIRECT_GRACE_MS) markHeardPastGraceNow()
         }
         val volumeLog = CopyOnWriteArrayList<Float>()

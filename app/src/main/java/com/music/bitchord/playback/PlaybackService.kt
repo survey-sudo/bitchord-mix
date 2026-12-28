@@ -917,7 +917,7 @@ class PlaybackService : MediaLibraryService() {
             val controller = crossfade
             if (controller == null) "no_crossfade_controller" else {
                 val midSong = EngineMidSongSwitch(
-                    exoHeardMs = ::exoHeardMs,
+                    exoHeardMs = ::exoHeardMsAt,
                     checkStillValid = { e, current ->
                         engine == null && !returningToExo && player === e &&
                             e.currentMediaItem?.mediaId == current.mediaId && e.isPlaying &&
@@ -1310,6 +1310,18 @@ class PlaybackService : MediaLibraryService() {
         val reported = exo.currentPosition.toDouble()
         val heard = if (exo === player && exo.isPlaying) {
             activeFilter.heard?.msAt(System.nanoTime(), exo.playbackParameters.speed)
+        } else null
+        return heard?.takeIf { kotlin.math.abs(it - reported) < EXO_HEARD_SANITY_MS } ?: reported
+    }
+
+    /**
+     * [exoHeardMs] at a caller-sampled instant, so a two-player comparison evaluates both sides at
+     * one instant instead of whenever each read happens to land.
+     */
+    private fun exoHeardMsAt(exo: ExoPlayer, atNanos: Long): Double {
+        val reported = exo.currentPosition.toDouble()
+        val heard = if (exo === player && exo.isPlaying) {
+            activeFilter.heard?.msAt(atNanos, exo.playbackParameters.speed)
         } else null
         return heard?.takeIf { kotlin.math.abs(it - reported) < EXO_HEARD_SANITY_MS } ?: reported
     }

@@ -52,8 +52,12 @@ internal class EngineMidSongSwitch(
     private val positionToleranceMs: Long = 20L,
     /** Inner target of the first attempts; [positionToleranceMs] is what the later ones accept. */
     private val alignTightToleranceMs: Long = 8L,
-    /** What ExoPlayer sounds now, in ms of the song. Its plain position stands still for up to a second. */
-    private val exoHeardMs: (ExoPlayer) -> Double = { it.currentPosition.toDouble() },
+    /**
+     * What ExoPlayer sounds at a nanoTime instant, in ms of the song. Its plain position stands
+     * still for up to a second, so production extrapolates its sink reading to the given instant;
+     * alignment evaluates both players at one sampled instant (see [heardOffsetMs]).
+     */
+    private val exoHeardMs: (ExoPlayer, Long) -> Double = { exo, _ -> exo.currentPosition.toDouble() },
     private val rampSteps: Int = 5,
     private val rampStepMs: Long = 5L,
     private val minRemainingMs: Long = 20_000L,
@@ -204,7 +208,7 @@ internal class EngineMidSongSwitch(
                 if (attempt == alignAttempts - 1) break
                 // The first offset is from before any seek and says nothing about the aim.
                 if (attempt > 0) aheadMs = (aheadMs - offset).coerceIn(0L, MAX_SEEK_AHEAD_MS)
-                val target = (exoHeardMs(exo) + aheadMs).roundToLong().coerceAtLeast(0L)
+                val target = (exoHeardMs(exo, System.nanoTime()) + aheadMs).roundToLong().coerceAtLeast(0L)
                 next.seekTo(next.currentMediaItemIndex, target)
                 val landed = waitForSignal(primeTimeoutMs, next, exo) { next.prewarmSettled || stopped() }
                 if (!landed) { clockMoving = false; break }
@@ -314,7 +318,7 @@ internal class EngineMidSongSwitch(
     private suspend fun heardOffsetMs(next: EnginePlayer, exo: ExoPlayer, stopped: () -> Boolean): Long? {
         // An output that gave timestamps before gives them again after a flush, only a little later.
         val awaitTimestamp = next.outputLatencyFromTimestamp
-        fun usable(): EnginePlayer.HeardReading? = next.heardReading()?.takeIf {
+        fun usable(nowNanos: Long): EnginePlayer.HeardReading? = next.heardReadingAt(nowNanos)?.takeIf {
             it.soundedFrames >= HEARD_SETTLE_FRAMES &&
                 (it.fromTimestamp || !awaitTimestamp || it.soundedFrames >= OutputBuffering.LATENCY_STRETCH_FRAMES)
         }
@@ -330,9 +334,13 @@ internal class EngineMidSongSwitch(
             val played = next.outputStretchFrames
             if (played != stretch) { stretch = played; lastMoveMs = nowMs }
             if (nowMs - lastMoveMs >= primeTimeoutMs || played > MAX_MEASURE_FRAMES) return null
-            val reading = usable()
+            // Both players at one sampled instant: reading the engine at its own instant and ExoPlayer
+            // a moment later biases the offset by the gap plus however long the engine's last
+            // presentation had been carried forward, and that biased offset is what the ramp commits.
+            val nowNanos = System.nanoTime()
+            val reading = usable(nowNanos)
             if (reading != null) {
-                val offset = reading.positionMs - exoHeardMs(exo)
+                val offset = reading.positionMs - exoHeardMs(exo, nowNanos)
                 if (reading.fromTimestamp != fromTimestamp) seen.clear()
                 fromTimestamp = reading.fromTimestamp
                 if (seen.isEmpty()) firstSeenAt = played
