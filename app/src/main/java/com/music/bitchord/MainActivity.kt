@@ -5198,13 +5198,34 @@ private fun BitChordApp(
                             playerBackdrop.release()
                         }
                     }
+                    // The player's Haze source is only read by the held-item menu's
+                    // blurred backdrop, while that menu is up. Recording the whole
+                    // player into a full-screen layer every frame for a menu that
+                    // is shut cost a 10 MB target and a full extra draw pass for
+                    // the entire session; the source is attached while the menu is
+                    // up and kept through its exit animation.
+                    val playerHeldMenuOpen =
+                        songActions != null && songMenuOrigin != null && menuFromPlayer
+                    var playerHeldMenuSourceHold by remember { mutableStateOf(false) }
+                    LaunchedEffect(playerHeldMenuOpen) {
+                        if (playerHeldMenuOpen) {
+                            playerHeldMenuSourceHold = true
+                        } else if (playerHeldMenuSourceHold) {
+                            delay(HELD_MENU_HAZE_EXIT_MS)
+                            playerHeldMenuSourceHold = false
+                        }
+                    }
                     Box(
                         when {
                             reduceDynamicBlur -> Modifier
                             playerLiveCanvas -> Modifier.layerBackdrop(livePlayerBackdrop)
                             else -> Modifier.snapshotBackdropSource(playerBackdrop)
                         }.then(
-                            if (reduceDynamicBlur) Modifier else Modifier.hazeSource(playerMenuHaze),
+                            if (reduceDynamicBlur || (!playerHeldMenuOpen && !playerHeldMenuSourceHold)) {
+                                Modifier
+                            } else {
+                                Modifier.hazeSource(playerMenuHaze)
+                            },
                         ),
                     ) {
                         CompositionLocalProvider(LocalPlayerDock provides activeDock) {
@@ -6777,6 +6798,9 @@ private fun Isolated(content: @Composable () -> Unit) = content()
 
 /** Longer than the ⋯ menu's exit, so its panel keeps its frost on the way out. */
 private const val SNAPSHOT_RELEASE_DELAY_MS = 400L
+
+/** Longer than the held menu's exit, so its blurred backdrop has a source all the way out. */
+private const val HELD_MENU_HAZE_EXIT_MS = 300L
 
 /**
  * The player sheet's shape: square, as [RectangleShape] was, but reaching a
