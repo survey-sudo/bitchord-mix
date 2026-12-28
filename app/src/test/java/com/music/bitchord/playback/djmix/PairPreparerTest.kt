@@ -2085,10 +2085,21 @@ class PairPreparerTest {
             ))
             val prepared = AtomicReferenceLatch().await { preparer.state.value?.takeIf { it.state == PrepState.PREPARED } }
             assertNotNull(prepared)
-            // PREPARED is published just before the machine hears that the stems are ready.
             worker.submit {}.get(4, TimeUnit.SECONDS)
             val old = requireNotNull(prepared!!.transitionPlanV1)
             assertNotNull(prepared.outStems)
+            // PREPARED is published before StemsReady is reduced on the executor; wait for the real gate.
+            assertNotNull(
+                AtomicReferenceLatch().await {
+                    when (val machine = execution.currentState()) {
+                        is MixState.Preparing if machine.generation == gen &&
+                            machine.plan?.planId == old.planId &&
+                            machine.regionsReady &&
+                            machine.stemsReady -> machine
+                        else -> null
+                    }
+                },
+            )
             val session = testPreparedLoopSession(
                 requireNotNull(prepared.plan), prepared.outId, prepared.inId, prepared.sampleRate, gen, old.planId,
             ).also { oldSession = it }
@@ -2096,7 +2107,10 @@ class PairPreparerTest {
             val field = PairPreparer::class.java.getDeclaredField("_state").apply { isAccessible = true }
             @Suppress("UNCHECKED_CAST")
             (field.get(preparer) as MutableStateFlow<PreparedPair?>).value = working
-            val ready = execution.dispatch(MixEvent.RendererPrepared(old.planId, gen)).first as MixState.Ready
+            execution.dispatch(MixEvent.RendererPrepared(old.planId, gen))
+            val ready = requireNotNull(
+                AtomicReferenceLatch().await { execution.currentState() as? MixState.Ready },
+            ) { "RendererPrepared never reached Ready; machine=${execution.currentState()}" }
 
             analyses["A"] = fullOut
             preparer.onAnalysisUpdated("A")

@@ -470,6 +470,16 @@ void testReplayReleasedIntoMix() {
     if (release) {
       for (int i = 0; i < 200; ++i) engine.releasePlayedTapePages();
     }
+    if (release) {
+      // Read-ahead asked for the queued song lands after the walk has passed (CI: 7 MB from 46 s on).
+      const int late = ::open(pathA.c_str(), O_RDONLY);
+      std::vector<char> bytes(4 << 20);
+      CHECK(late >= 0 && ::pread(late, bytes.data(), bytes.size(), 60 * kRate * 8) == ssize_t(bytes.size()), "late read");
+      ::close(late);
+      CHECK(cachedKb(*scriptA, 60 * kRate, 70 * kRate) > 3000, "the late pages are not there");
+      std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+      for (int i = 0; i < 200; ++i) engine.releasePlayedTapePages();
+    }
     const int64_t gone = cachedKb(*scriptA, 0, 100 * kRate);
     std::printf("queued removed, release=%d: outgoing song cached %lld KiB\n", release, (long long)gone);
     CHECK(release ? gone < 100 : gone > 30000, "the outgoing song stayed after its reader left: %lld KiB",

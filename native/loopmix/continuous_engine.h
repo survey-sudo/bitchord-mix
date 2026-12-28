@@ -618,6 +618,9 @@ class ContinuousEngine {
   int64_t playedReleaseFrame_ = 0;
   TapeSource::FileKey mixedOutFile_{0, 0};
   int64_t mixedOutFrame_ = 0;
+  // One more walk a second after the first: read-ahead for a reader that just left can land behind the cursor.
+  bool mixedOutLookAgain_ = true;
+  std::chrono::steady_clock::time_point mixedOutDone_{};
   // The script the walk belongs to (compared, never dereferenced): a new mix resets it above.
   const PreparedScript* mixedOutScript_ = nullptr;
   int64_t mixedOutGeneration_ = 0;
