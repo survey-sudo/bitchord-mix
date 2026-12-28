@@ -2545,21 +2545,26 @@ class EngineEntryCoordinatorTest {
         val items = mutableListOf<MediaItem>()
         var index = 0
         private var posFrames = 0L
-        // Last sink-pass reading, as production's HeardPosition keeps it: position and the instant
-        // it was read, so heardMsAt can carry it to a caller's instant exactly as msAt does.
-        private var anchorPosMs = 0.0
-        private var anchorAtNanos = System.nanoTime()
+        // Sink-pass readings (instant, position), as production's HeardPosition keeps the last one.
+        // The history matters in this rig: passes happen only when the test pumps the speaker, and
+        // the engine writer accounts a pump just before this fake records it, so the position at an
+        // engine presentation instant is the first pass timestamped at or after that instant.
+        // Carrying across real-time gaps between pumps would invent advance that no pump produced,
+        // by an amount that depends on how loaded the machine is.
+        private val anchors = ArrayList<Pair<Long, Double>>()
         private fun anchor() {
             synchronized(this) {
-                anchorPosMs = posFrames * 1000.0 / 48_000.0
-                anchorAtNanos = System.nanoTime()
+                anchors += System.nanoTime() to posFrames * 1000.0 / 48_000.0
+                if (anchors.size > 4096) anchors.subList(0, anchors.size / 2).clear()
             }
         }
-        /** What this ExoPlayer sounds at [atNanos], carried from its last pass at speed 1 either way. */
+        /** What this ExoPlayer sounds at [atNanos]: the pass for that instant, carried at speed 1. */
         fun heardMsAt(atNanos: Long): Double = synchronized(this) {
-            val ageMs = (atNanos - anchorAtNanos) / 1_000_000.0
+            val (t, pos) = anchors.firstOrNull { it.first >= atNanos } ?: anchors.lastOrNull()
+                ?: return posMs.toDouble()
+            val ageMs = (atNanos - t) / 1_000_000.0
             // Same trust horizon as production msAt: beyond it, answer with the standing position.
-            if (kotlin.math.abs(ageMs) > 3_000.0) posMs.toDouble() else anchorPosMs + ageMs
+            if (kotlin.math.abs(ageMs) > 3_000.0) posMs.toDouble() else pos + ageMs
         }
         var posMs: Long
             get() = posFrames * 1000L / 48_000L
