@@ -976,6 +976,20 @@ class TrackAnalyzer(
         if (com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff()) null
         else StemBudgetGate.appMemoryWait(appPssBytes(), windowSec)
 
+    /**
+     * The plan for this pair is known to want no stems: stop its speculative prefetch and keep it
+     * from restarting for the same pair. The cache is untouched, so stems already separated can
+     * still serve another mix. Exact target work (if a later plan wants stems) is a separate lane.
+     */
+    @Synchronized
+    fun stopStemPrefetchForPair(outId: String, inId: String) {
+        val pair = stemPrefetchPair ?: return
+        if (pair.first != outId || pair.second != inId) return
+        if (stemPrefetchComplete) return
+        stemPrefetchComplete = true
+        stemPrefetchJob?.cancel()
+    }
+
     @Synchronized
     fun requestStemPrefetch(outId: String, inId: String, sampleRate: Int = 48_000) {
         if (released || !stemsEnabled() || outId.isBlank() || inId.isBlank()) return
@@ -1155,6 +1169,8 @@ class TrackAnalyzer(
         stemWorkActive.incrementAndGet()
         try {
         var complete = true
+        // The first separation of this run pays the cold first-chunk premium; later windows are warm.
+        var separatedAny = false
         fun yieldToLive() = !live && liveStemRequests.get() > 0
         for ((windowIndex, pendingWindow) in pending.withIndex()) {
             val (id, start, end, assetVersion, read) = pendingWindow
@@ -1179,6 +1195,8 @@ class TrackAnalyzer(
             // A prefetch under the commit→handover hold does NOT refuse here:
             // it falls through to awaitStemAdmission, which waits out the hold
             // (yield) and then runs — the request is never lost.
+            // A target is judged whole: a mix that names both songs takes nothing less, so one song's
+            // stems alone would be work for nobody.
             val remainingUncoveredSecs = uncoveredRemainingSecs(
                 pending.map { it.start to it.end }, windowIndex,
             ) { idx ->
@@ -1189,9 +1207,13 @@ class TrackAnalyzer(
                     requireFourStems && stemSeparator.fourStemAllowed(),
                 )
             }
-            val gate = stemSchedule.admission(purpose, gateToken, remainingUncoveredSecs, remainingMs(), frozenPlan)
+            val firstChunkExtraAtAdmission = !separatedAny
+            val gate = stemSchedule.admission(
+                purpose, gateToken, remainingUncoveredSecs, remainingMs(), frozenPlan, firstChunkExtraAtAdmission,
+            )
             if (gate != StemGateDecision.RUN && gate != StemGateDecision.STOP_COMMIT_HANDOVER) {
-                refusal(gate.name, id, start, stemSchedule.estimatedRemainingMs(remainingUncoveredSecs, 0L, frozenPlan))
+                refusal(gate.name, id, start,
+                    stemSchedule.estimatedRemainingMs(remainingUncoveredSecs, 0L, frozenPlan, firstChunkExtraAtAdmission))
                 scheduleStopped.set(true)
                 return StemRunOutcome(ready = false, scheduleRefused = true)
             }
@@ -1212,6 +1234,8 @@ class TrackAnalyzer(
             val yielded = AtomicBoolean(false)
             val windowReady = AtomicBoolean(false)
             val boundaryDeferred = AtomicBoolean(false)
+            separatedAny = true
+            var firstChunkOfAttempt = firstChunkExtraAtAdmission
             try {
             do {
                 thermalInterrupted.set(false)
@@ -1262,7 +1286,7 @@ class TrackAnalyzer(
                             val budgetDeferred = freshStemDeferReason(outId, purpose, admission = false)
                             val scheduleCause = stemSchedule.abortCause(
                                 purpose, gateToken, remainingUncoveredSecs,
-                                elapsedNow() - began, remainingMs(), frozenPlan,
+                                elapsedNow() - began, remainingMs(), frozenPlan, firstChunkOfAttempt,
                             )
                             if (scheduleCause == "schedule_stop") scheduleStopped.set(true)
                             // Pair-critical work arriving mid-window stops it: analysis queues for the
@@ -1362,7 +1386,9 @@ class TrackAnalyzer(
                                     // would bias the rate fast), but a stale attempt's does not.
                                     if (shouldRecordTimingSample(status, completeWindow,
                                             stemSchedule.isCurrentAttempt(purpose, gateToken))) {
-                                        stemSchedule.timings.record(end - start, elapsedNow() - began)
+                                        stemSchedule.timings.record(
+                                            end - start, elapsedNow() - began, firstChunk = firstChunkOfAttempt,
+                                        )
                                     }
                                     stemTelemetry(outId, inId, id, start, "window", elapsedNow() - began, status,
                                         stems?.stemCount ?: 0, detail = abortCause.get(),
@@ -1394,6 +1420,7 @@ class TrackAnalyzer(
                 if (boundaryDeferred.get()) {
                     return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
                 }
+                firstChunkOfAttempt = false
             } while (thermalInterrupted.get() || yielded.get())
             } finally {
                 memoryTrace.close()
