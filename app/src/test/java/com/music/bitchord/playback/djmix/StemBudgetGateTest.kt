@@ -110,6 +110,19 @@ class StemBudgetGateTest {
     }
 
     @Test
+    fun stagedScnetFitsTheBudgetAndThenWaitsForRoomInTheApp() {
+        assertNull(StemBudgetGate.deferReason(nominal, 100, 90_000L,
+            peakIncrementBytes = StemBudgetGate.STAGED_SCNET_PEAK_INCREMENT_BYTES))
+        val mb = 1024L * 1024L
+        // 24 s of tracks are 40 MB: 323 MB of app leave room, 324 do not. A longer window needs more.
+        assertNull(StemBudgetGate.appMemoryWait(323 * mb, 24.0))
+        assertEquals(StemBudgetGate.APP_MEMORY_REASON, StemBudgetGate.appMemoryWait(324 * mb, 24.0))
+        assertEquals(StemBudgetGate.APP_MEMORY_REASON, StemBudgetGate.appMemoryWait(323 * mb, 48.0))
+        assertEquals(StemBudgetGate.APP_MEMORY_REASON, StemBudgetGate.appMemoryWait(null, 24.0))
+        assertEquals(StemBudgetGate.APP_MEMORY_REASON, StemBudgetGate.appMemoryWait(0L, 24.0))
+    }
+
+    @Test
     fun certifiedAcceleratorSkipsMemoryCheckButNotOtherResources() {
         // A certified accelerator path (none exists today: QNN is disabled and every
         // NpuSession session runs on CPU) may run the graph without the CPU peak

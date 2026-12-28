@@ -1207,18 +1207,25 @@ int64_t ContinuousEngine::releaseMixedOutTapePages(const TapeSource* active, int
     if (file != mixedOutFile_ || script != mixedOutScript_ || script->generation != mixedOutGeneration_) {
       mixedOutFile_ = file; mixedOutFrame_ = 0; mixedOutScript_ = script;
       mixedOutGeneration_ = script->generation;
+      mixedOutLookAgain_ = true;
     }
     const int64_t end = std::min(script->outTape->decodedFrames(), script->outTape->totalFrames());
     // Any window means a deck or a mix has the song again. The engine keeps those pages; the walk
     // restarts from zero once they are gone, because loading that reader faulted pages back in
     // behind the cursor.
-    if (!tapeKeepWindows(file).empty()) { mixedOutFrame_ = 0; continue; }
-    if (mixedOutFrame_ >= end) continue;
+    if (!tapeKeepWindows(file).empty()) { mixedOutFrame_ = 0; mixedOutLookAgain_ = true; continue; }
+    if (mixedOutFrame_ >= end) {
+      // Pages still being read when the walk passed could not leave, and nothing asks for them again.
+      if (!mixedOutLookAgain_ || std::chrono::steady_clock::now() - mixedOutDone_ < std::chrono::seconds(1)) continue;
+      mixedOutLookAgain_ = false;
+      mixedOutFrame_ = 0;
+    }
     const auto files = liveTapes();
     const auto mappings = files.find(file);
     const int64_t from = mixedOutFrame_, to = std::min(end, from + kIdleReleaseFrames);
     if (mappings == files.end() || !releaseTapeRange(file, mappings->second, from, to)) return 0;
     mixedOutFrame_ = to;
+    if (to >= end) mixedOutDone_ = std::chrono::steady_clock::now();
     return (to - from) * 8;
   }
   return 0;

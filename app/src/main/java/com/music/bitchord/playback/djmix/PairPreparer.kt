@@ -54,6 +54,7 @@ import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
 import com.music.bitchord.playback.loopmix.LoopRegion
 import com.music.bitchord.djmix.core.planner.StemReadiness
+import com.music.bitchord.djmix.core.planner.maestro.isStemDependentMove
 import com.music.bitchord.playback.smart.PortfolioCandidateRef
 import com.music.bitchord.playback.smart.TryAnotherMoveDecision
 import com.music.bitchord.playback.smart.TRY_ANOTHER_MOVE_MIN_LEAD_MS
@@ -495,6 +496,8 @@ class PairPreparer(
     private val cachedStemProvider: (String) -> com.music.bitchord.playback.smart.StemProvider? = { null },
     private val cachedStemCoverage: (String, Int, Double, Double, Boolean) -> Boolean = { _, _, _, _, _ -> false },
     private val requestPairStemPrefetch: (PrepRequest) -> Unit = {},
+    /** The selected plan needs no stem work: stop this pair's speculative prefetch. */
+    private val stopPairStemPrefetch: (String, String) -> Unit = { _, _ -> },
     private val lookupAnalyzerStems: ((String, LoopRegion, Int, Collection<StemKind>) -> StemSet?)? = null,
     private val mayHaveAnalyzerStems: ((String, String, Int, Collection<StemKind>) -> Boolean)? = null,
     private val pcmAssetVersion: (PrepTrack) -> String? = { it.uri?.toString() ?: it.id },
@@ -546,7 +549,12 @@ class PairPreparer(
     @Volatile private var activeGeneration: Long = 0L
     @Volatile private var generationStartedElapsedMs: Long = 0L
     @Volatile private var released = false
-    private var lookaheadGeneration: Long = Long.MIN_VALUE
+    private val lookaheadLock = Any()
+    private var lookaheadGen: Long = Long.MIN_VALUE
+    private var lookaheadTrackId: String? = null
+    private var lookaheadAttempts: Int = 0
+    private var lookaheadNextAtMs: Long = 0L
+    private var lookaheadRetryJob: Job? = null
     @Volatile private var retainedMixOwner: DjmixServices? = null
     private var retainedPlayerEpoch = 0L
 
@@ -646,7 +654,13 @@ class PairPreparer(
         ): Map<String, Double> = this@PairPreparer.plannerWeightsFor(outTrackId, outAnalysis, inTrackId, inAnalysis)
         override fun selectPlan(input: PlanInput): SelectedPlan? = PrepPriority.planning {
             val floorFrom = input.floorFrom ?: activeRequest?.takeIf { it.machineGeneration == input.machineGeneration }?.floorFrom
-            val selected = planSelector.select(input.copy(floorFrom = floorFrom)) ?: return@planning null
+            fun decided(selected: SelectedPlan): SelectedPlan {
+                if (floorFrom == null && selectedWantsNoStemWork(selected)) {
+                    stopPairStemPrefetch(input.outTrack.id, input.inTrack.id)
+                }
+                return selected
+            }
+            val selected = decided(planSelector.select(input.copy(floorFrom = floorFrom)) ?: return@planning null)
             if (floorFrom != null || selected.transitionPlanV1?.isFloor == true) return@planning selected
             val pin = pinnedRecipeId.getAndSet("")
             if (pin.isBlank()) return@planning selected
@@ -654,7 +668,7 @@ class PairPreparer(
                 it.recipeId == pin && it.outTrackId == input.outTrack.id && it.inTrackId == input.inTrack.id &&
                     pin !in input.excludedRecipeIds && input.excludedRecipes.none { recipe -> recipe.code == pin }
             } ?: return@planning selected
-            selected.copy(transitionPlanV1 = pinned)
+            decided(selected.copy(transitionPlanV1 = pinned))
         }
         override fun telemetryEvent(name: String, fields: Map<String, Any?>) = this@PairPreparer.telemetryEvent(name, fields)
         override fun resolveTransitionPlanV1(
@@ -1430,7 +1444,21 @@ class PairPreparer(
     fun onAnalysisUpdated(trackId: String) {
         if (released) return
         val req = activeRequest ?: refusedRequest ?: return
-        if (trackId != req.outTrack.id && trackId != req.inTrack.id) return
+        if (trackId != req.outTrack.id && trackId != req.inTrack.id) {
+            // The lookahead track's own pass ended/aborted/landed: check whether it still needs
+            // another bounded attempt once the foreground pair is idle.
+            if (req.lookaheadTrack != null && trackId == req.lookaheadTrack.id) {
+                val state = _state.value ?: return
+                val lookaheadGen = state.generation
+                runCatching {
+                    executor.execute {
+                        if (released || generation.get() != lookaheadGen) return@execute
+                        requestLookaheadIfReady(lookaheadGen, req)
+                    }
+                }
+            }
+            return
+        }
         val current = _state.value ?: return
         if (current.state in ACTIVE_EXECUTION_STATES && req.lookaheadTrack == null) return
         val targetGen = current.generation
@@ -1715,6 +1743,10 @@ class PairPreparer(
     fun release() {
         clearVerifiedPortfolio()
         released = true
+        synchronized(lookaheadLock) {
+            cancelLookaheadRetryLocked()
+            lookaheadAttempts = LOOKAHEAD_MAX_ATTEMPTS
+        }
         synchronized(historyLock) { pendingCraftMove = null }
         retainedMixOwner = null
         generation.set(-1L)
@@ -1835,6 +1867,15 @@ class PairPreparer(
                 StemWindowPlanner.hasRequiredKinds(it, kinds) && it.sampleRate == rate &&
                     it.frames == dry.left.size && kotlin.math.abs(it.regionStartSec - dry.start) <= 0.5 / rate
             }
+    }
+
+    /** Mirrors EngineStemTarget.from: no stem target will be issued for this plan, so generic prefetch is wasted. */
+    private fun selectedWantsNoStemWork(selected: SelectedPlan): Boolean {
+        val v1 = selected.transitionPlanV1 ?: return false
+        if (v1.requiredStems.isNotEmpty() || v1.isFloor) return false
+        if (v1.choreography?.technique?.isStemDependentMove == true) return false
+        val hint = v1.candidateEvidence?.assumed?.firstOrNull() ?: return true
+        return !(hint.needsStems && hint.stemsReady == false)
     }
 
     private fun liveStemsExpected(request: PrepRequest): Boolean {
@@ -2135,6 +2176,74 @@ class PairPreparer(
         return Triple(resolved, exitSec, entrySec)
     }
 
+    /**
+     * Read-only selection of the next pair (B -> C) for speculative stem windows.
+     * Uses the real planner, song maps, history plus the armed A->B recipe, AUTO energy
+     * resolved exactly as the engine resolves it, stemsExpected=false and both tapes'
+     * full decode ranges. Never publishes, arms, records history or stops generic prefetch.
+     */
+    internal fun lookaheadStemPlan(
+        request: PrepRequest,
+        armed: TransitionPlanV1,
+        outFrames: Long,
+        inFrames: Long,
+    ): TransitionPlanV1? {
+        if (released) return null
+        val out = analysisFor(request.outTrack.id)
+        val into = analysisFor(request.inTrack.id)
+        if (!out.isUsable || !into.isUsable || !out.isComplete || !into.isComplete) return null
+        val gen = armed.generation
+        val resolved = if (request.energyMode == MixEnergyMode.AUTO && request.autoEnergyDecision == null) {
+            autoEnergyInputs(gen, request, out, into).first
+        } else request
+        val outMap = songMapFor(request.outTrack.id, out)
+        val inMap = songMapFor(request.inTrack.id, into)
+        val armedId = craftLoopMoveName(armed) ?: armed.recipeId
+        val history = recentRecipeIdsSnapshot(gen) + armedId
+        val sinceAbrupt = if (armedId in ABRUPT_RECIPE_IDS) 0
+        else (currentTransitionsSinceLastAbrupt() + 1).coerceAtMost(999)
+        val input = PlanInput(
+            outTrack = request.outTrack,
+            inTrack = request.inTrack,
+            outAnalysis = out,
+            inAnalysis = into,
+            outSongMap = outMap,
+            inSongMap = inMap,
+            sungOut = sungFor(request.outTrack.id),
+            sungIn = sungFor(request.inTrack.id),
+            djLevel = resolved.djLevel,
+            mixEnergy = resolved.mixEnergy,
+            sampleRate = request.sampleRate,
+            positionSec = request.positionSec,
+            albumOrder = request.albumOrder,
+            stemsExpected = false,
+            preferStraight = request.preferStraight,
+            excludedRecipes = request.excludedRecipes,
+            fallbackSeconds = request.fallbackSeconds,
+            lyricsOut = request.lyricsOut,
+            lyricsIn = request.lyricsIn,
+            upcomingTracks = request.upcomingTracks,
+            caps = capabilities(),
+            recentRecipeIds = history,
+            transitionsSinceLastAbrupt = sinceAbrupt,
+            minExitMs = request.minExitMs,
+            preferNoStemVariant = false,
+            tasteWeights = plannerWeightsFor(request.outTrack.id, out, request.inTrack.id, into),
+            tasteShape = plannerTasteShape(),
+            machineGeneration = gen,
+            outDecodeRangeMs = TimeRangeMs(0, outFrames / 48),
+            inDecodeRangeMs = TimeRangeMs(0, inFrames / 48),
+            excludedRecipeIds = request.excludedRecipeIds,
+            // Stems are not in hand yet: keep stem moves non-executable so the dry plan wins
+            // while its assumed stem evidence names the windows to prepare.
+            stemReadiness = StemReadiness { false },
+            lookahead = true,
+        )
+        return PrepPriority.planning {
+            planSelector.select(input)?.transitionPlanV1
+        }
+    }
+
     /** Rebuild only the previously admitted musical placement. All native checks still run. */
     internal fun seekSession(
         request: PrepRequest, a: Tape, b: Tape, assets: EngineSeekAssets,
@@ -2357,14 +2466,69 @@ class PairPreparer(
     }
 
     private fun requestLookaheadIfReady(gen: Long, request: PrepRequest) {
-        if (released || generation.get() != gen || lookaheadGeneration == gen) return
+        if (released || generation.get() != gen) return
         val track = request.lookaheadTrack ?: return
         if (track.id.isBlank() || track.id == request.outTrack.id || track.id == request.inTrack.id) return
+        synchronized(lookaheadLock) {
+            if (lookaheadGen != gen || lookaheadTrackId != track.id) {
+                cancelLookaheadRetryLocked()
+                lookaheadGen = gen
+                lookaheadTrackId = track.id
+                lookaheadAttempts = 0
+                lookaheadNextAtMs = 0L
+            }
+            if (lookaheadAttempts >= LOOKAHEAD_MAX_ATTEMPTS) return
+        }
+        val cached = analysisFor(track.id)
+        if (cached.isUsable && cached.isComplete) {
+            synchronized(lookaheadLock) { cancelLookaheadRetryLocked() }
+            return
+        }
+        // Never run beside the foreground pair or a lookahead pass already in flight.
+        if (analysisRunningFor(track.id)) return
         val status = thermalStatus() ?: return
         if (status >= PowerManager.THERMAL_STATUS_MODERATE || PrepThermalGate.shouldPause(status)) return
         if (!analysisFor(request.outTrack.id).isUsable || !analysisFor(request.inTrack.id).isUsable ||
             analysisRunningFor(request.outTrack.id) || analysisRunningFor(request.inTrack.id)) return
-        if (requestLookaheadAnalysis(track)) lookaheadGeneration = gen
+        val now = nowMs()
+        val proceed = synchronized(lookaheadLock) {
+            if (now < lookaheadNextAtMs) {
+                if (lookaheadRetryJob?.isActive != true) {
+                    scheduleLookaheadRetryLocked(gen, request, lookaheadNextAtMs - now)
+                }
+                false
+            } else {
+                lookaheadAttempts++
+                val nextDelay = if (lookaheadAttempts < LOOKAHEAD_MAX_ATTEMPTS) {
+                    LOOKAHEAD_RETRY_BASE_MS shl (lookaheadAttempts - 1).coerceAtMost(3)
+                } else 0L
+                lookaheadNextAtMs = now + nextDelay
+                if (nextDelay > 0L) scheduleLookaheadRetryLocked(gen, request, nextDelay)
+                else cancelLookaheadRetryLocked()
+                true
+            }
+        }
+        if (proceed) requestLookaheadAnalysis(track)
+    }
+
+    private fun scheduleLookaheadRetryLocked(gen: Long, request: PrepRequest, delayMs: Long) {
+        if (released || delayMs <= 0L) return
+        lookaheadRetryJob?.cancel()
+        lookaheadRetryJob = scope.launch {
+            delay(delayMs)
+            if (released || generation.get() != gen) return@launch
+            runCatching {
+                executor.execute {
+                    if (released || generation.get() != gen) return@execute
+                    requestLookaheadIfReady(gen, request)
+                }
+            }
+        }
+    }
+
+    private fun cancelLookaheadRetryLocked() {
+        lookaheadRetryJob?.cancel()
+        lookaheadRetryJob = null
     }
 
     private enum class AnalysisWaitStage { USABLE, FULL_STRUCTURE }
@@ -3359,6 +3523,8 @@ class PairPreparer(
         private const val MAX_CONCURRENT_SHADOW_STEM_BYTES = 80L * 1024L * 1024L
         private const val MIN_SHADOW_JAVA_HEAP_HEADROOM_BYTES = 64L * 1024L * 1024L
         private const val RECIPE_HISTORY_CAP = 12
+        private const val LOOKAHEAD_MAX_ATTEMPTS = 3
+        private const val LOOKAHEAD_RETRY_BASE_MS = 10_000L
         private val ABRUPT_RECIPE_IDS = setOf("F2", "F7", "F9")
         private val COMMITTED_EXECUTION_STATES = setOf(PrepState.ARMED, PrepState.RUNNING)
 

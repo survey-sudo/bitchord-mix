@@ -100,6 +100,10 @@ class TransitionFilterProcessor : BaseAudioProcessor() {
     @Volatile
     var leadUs: Long = 0L
 
+    /** What this filter's sink last reported as heard; null after a flush. Written by the sink. */
+    @Volatile
+    var heard: com.music.bitchord.playback.audio.HeardPosition? = null
+
     /**
      * This sink's side of the Automix loop mix. Carried here, on the processor
      * that already trades roles with its player at every handoff, so the

@@ -29,6 +29,7 @@ import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.learning.TransitionTasteAttribution
 import com.music.bitchord.djmix.core.machine.MixMachine
 import com.music.bitchord.djmix.core.machine.MixMachine.EngineStep
+import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.playback.CrossfadeController
 import com.music.bitchord.playback.DirectSourceGate
 import com.music.bitchord.playback.audio.DspChain
@@ -43,10 +44,12 @@ import com.music.bitchord.playback.djmix.automixExecutionProvider
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
 import com.music.bitchord.playback.smart.automixDspAssistFor
 import com.music.bitchord.playback.smart.StemPrepOutcome
+import com.music.bitchord.playback.smart.StemToken
 import com.music.bitchord.playback.smart.TrackAnalysis
 import com.music.bitchord.playback.smart.TrackAnalyzer
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -180,6 +183,7 @@ internal class EnginePlayer(
     private var positionEvent: Int? = null
     /** The ducking factor a "may duck" focus request asked for (1 = none); multiplies the listener's volume. */
     private var ducking = 1f
+    internal val ducked: Boolean get() = ducking < 1f
     private val focus = EngineFocus(
         context,
         duck = { factor -> ducking = factor; output?.volume = gain * ducking },
@@ -200,12 +204,19 @@ internal class EnginePlayer(
     private var afterDryArm: (() -> Unit)? = null
     private var pendingStemMix: PreparedPair? = null
     /** A re-plan on whole-track analysis awaiting its SCRIPT_ARMED receipt, with the analysis it was built on. */
-    private var pendingReplan: Pair<PreparedPair, Pair<String, String>>? = null
+    private var pendingReplan: PendingReplan? = null
+
+    /** A replacement for the armed script, waiting for the engine's receipt. [upgradeStems] starts its own stem target. */
+    internal class PendingReplan(val pair: PreparedPair, val quality: Pair<String, String>,
+        val upgradeStems: (TransitionPlanV1) -> Unit)
     /** The analysis quality (out, in) [anchor] was planned on. */
     private var plannedQuality: Pair<String, String>? = null
     private var replanGeneration = -1L
     private var dryVariant = false
     private fun newGeneration(): Long {
+        cancelLookaheadStems("new_generation")
+        aStemTargetOpen = false
+        replanBuilding = false
         afterDryArm = null
         pendingStemMix = null
         pendingReplan = null
@@ -226,8 +237,8 @@ internal class EnginePlayer(
         return next
     }
     @Volatile private var output: EngineOutput? = null
-    private var active: Tape? = null
-    private var incoming: Tape? = null
+    @Volatile private var active: Tape? = null
+    @Volatile private var incoming: Tape? = null
     /** Monotonic id of every deck load handed to the native engine. The tape path alone cannot tell
      * two occurrences of one song ([A, A]) apart; the token can. [activeToken] and [incomingToken] are
      * the loads [active] and [incoming] came from (0 = none). Main thread. */
@@ -246,10 +257,24 @@ internal class EnginePlayer(
         fun cancel() { cancelled = true; job?.cancel() }
     }
     private var warming: WarmDecode? = null
+    /** C's decoded tape (local or fully cached only), kept while it is still the track after B. */
+    @Volatile private var followingTape: Tape? = null
+    @Volatile private var followingEntry: Entry? = null
+    /** Speculative B->C stem separation beside [warming]. Never arms, replans or issues a target. */
+    private var lookaheadStems: Job? = null
+    private var lookaheadStop: AtomicReference<String?>? = null
+    private var lookaheadAnchorKey: Pair<Long, String>? = null
+    private var aStemTargetOpen = false
+    private var replanBuilding = false
+    private data class LookaheadPrediction(
+        val bId: String, val cId: String, val bAsset: String, val cAsset: String,
+        val recipe: String, val outWindow: Pair<Double, Double>?, val inWindow: Pair<Double, Double>?,
+    )
+    private var lookaheadPrediction: LookaheadPrediction? = null
     private var terminal: TerminalHandoffState? = null
     private var base = 0L
     private var since = 0L
-    private var closed = false
+    @Volatile private var closed = false
     /** A play was refused audio focus and nothing has since changed the listener's intent. The app
      * is retried when it next comes to the foreground; ExoPlayer would simply stay paused. */
     private var focusRefused = false
@@ -264,7 +289,7 @@ internal class EnginePlayer(
     }
     @Volatile private var committed = false
     /** The safety-net fade into B has begun. It is as audible as a committed mix and is protected like one. */
-    private var fading = false
+    @Volatile private var fading = false
     /** The song the native engine says it moved to at [boundary] (its tape path); null when it names none. */
     private var boundaryIn: String? = null
     /** The last few songs given to the engine as next. An edit can arrive after the mix into an earlier one
@@ -331,7 +356,7 @@ internal class EnginePlayer(
     private var heatDeferredGeneration = -1L
     /** Generation whose native safety-net fade (the real fallback crossfade) was armed; -1 when none. */
     private var crossfadeArmedGeneration = -1L
-    private var anchor: TransitionPlanV1? = null
+    @Volatile private var anchor: TransitionPlanV1? = null
     /** The last mix that handed over (plan, generation, output frame) while its audio can still be in the capture ring. */
     private var handedOver: Triple<String, Long, Long>? = null
     /** Exact completed identity for the short post-handover skip-attribution window. */
@@ -380,11 +405,17 @@ internal class EnginePlayer(
                     attempt = EngineStep.UPGRADE
                     plan()
                 } else if (armed && (id == active?.id || id == incoming?.id)) replanOnFullAnalysis()
+                if (armed && !committed && lookaheadTarget()?.second?.item?.mediaId == id) {
+                    maybeStartLookaheadStems()
+                }
             }
         }
         scope.launch {
             while (isActive) {
                 delay(20)
+                if (lookaheadStems?.isActive == true && (!enabled() || !analyzer.stemsEnabled())) {
+                    cancelLookaheadStems(if (!enabled()) "automix_off" else "stems_off")
+                }
                 val out = output ?: continue
                 if (state != Player.STATE_READY) continue
                 val token = epoch
@@ -540,6 +571,23 @@ internal class EnginePlayer(
     /** True when a paused pre-warmed deck is ready at its target and no in-place seek is still running. */
     internal val prewarmSettled: Boolean get() = state == Player.STATE_READY && active != null && !inPlaceSeeking
 
+    /** Paused by a call or another app that will give the sound back: that gain resumes this player, and only it. */
+    internal val awaitingFocusGain: Boolean get() = !play && focus.awaitingGain
+
+    /** Changes with every seek, so a hand-back in progress knows the listener moved. */
+    internal val seekCount: Long get() = seekEpoch.toLong()
+
+    /** Song time left before an armed mix or the end of the song; [Long.MAX_VALUE] when neither is known. */
+    internal val msUntilNextSong: Long
+        get() {
+            val end = minOf(duration.takeIf { it > 0L } ?: Long.MAX_VALUE,
+                anchor?.takeIf { armed }?.frozenExitMs ?: Long.MAX_VALUE)
+            return if (end == Long.MAX_VALUE) end else end - position()
+        }
+
+    /** The engine's side of the hand-back fade. The listener's own volume, which the session shows, stays put. */
+    internal fun fadeForHandBack(factor: Float) { output?.volume = gain * ducking * factor }
+
     /** Heard source position without the controller-facing wall-clock extrapolation, for switch alignment. */
     internal val rawPositionMs: Long get() = position()
 
@@ -550,6 +598,10 @@ internal class EnginePlayer(
         val soundedFrames: Long,
         /** False: worked out from the playback head, which some phones move in 2,048-frame steps. */
         val fromTimestamp: Boolean,
+        /** The instant ([System.nanoTime]) [positionAtNanosMs] describes: the writer pass that read the device. */
+        val atNanos: Long,
+        /** Heard position at [atNanos], before any carry-forward to the read instant. */
+        val positionAtNanosMs: Double,
     )
 
     /**
@@ -568,7 +620,10 @@ internal class EnginePlayer(
         val sounded = reading.heardFrames - out.trackStartFrames
         if (sounded <= 0L) return null
         val source = ownSource(reading.sourceFrames, reading.headFrames) - (reading.headFrames - reading.heardFrames)
-        return HeardReading((source + sinceNanos * 48L / 1_000_000L) / 48.0, sounded, reading.heardFromTimestamp)
+        return HeardReading(
+            (source + sinceNanos * 48L / 1_000_000L) / 48.0, sounded, reading.heardFromTimestamp,
+            reading.heardAtNanos, source / 48.0,
+        )
     }
 
     /**
@@ -851,6 +906,9 @@ internal class EnginePlayer(
     }
 
     private fun clearTransitionState() {
+        cancelLookaheadStems("stopped")
+        dropFollowingTape()
+        aStemTargetOpen = false
         terminal = null
         boundary = null
         boundaryIn = null
@@ -877,6 +935,7 @@ internal class EnginePlayer(
 
     private fun move(to: Int, ms: Long, skip: Boolean, exactFrame: Long? = null,
         reuse: EngineSeekAssets? = null) {
+        cancelLookaheadStems(if (skip) "skip" else "seek")
         seekAssets = null
         loading?.cancel()
         seeking?.cancel()
@@ -1047,6 +1106,7 @@ internal class EnginePlayer(
         seekAssets = null
         val token = epoch
         staging?.cancel()
+        dropFollowingTape()
         val old = generation
         val gen = newGeneration()
         val prevSuccessor = successor
@@ -1111,21 +1171,231 @@ internal class EnginePlayer(
      * staging decode that later asks for the same tape finds it complete instead of decoding it twice.
      */
     private fun warmFollowing(token: Long, after: Int) {
-        if (after < 0) return
-        val target = items.getOrNull(indexAfter(after))?.takeIf { it !== items[after] } ?: return
-        if (needsExoSource(target.item)) return
-        val uri = target.item.localConfiguration?.uri ?: return
+        val target = if (after >= 0) items.getOrNull(indexAfter(after))?.takeIf { it !== items[after] } else null
+        if (followingEntry !== target) {
+            followingTape = null
+            followingEntry = target
+        }
+        if (target == null) return
+        if (needsExoSource(target.item)) { followingTape = null; return }
+        val uri = target.item.localConfiguration?.uri ?: run { followingTape = null; return }
         warming?.cancel()
         val warm = WarmDecode()
         warming = warm
         warm.job = scope.launch {
             val aborted = { warm.cancelled || !isActive || epoch != token || closed }
-            withContext(decode) {
-                if (aborted() || analyzer.tapeRefusal(target.item, streamAllowed = false) != null) return@withContext
+            val tape = withContext(decode) {
+                if (aborted() || analyzer.tapeRefusal(target.item, streamAllowed = false) != null) return@withContext null
                 runCatching { store.get(target.item.mediaId, uri, tapeDurationSeconds(target.item), 0L, null, aborted) }
                     .onFailure { android.util.Log.w("BitChordEngine", "Tape warm failed", it) }
+                    .getOrNull()
+            }
+            if (aborted() || tape == null || followingEntry !== target) return@launch
+            followingTape = tape
+            maybeStartLookaheadStems()
+        }
+    }
+
+    /** The track after B while A->B is armed: B and C queue entries in order. */
+    private fun lookaheadTarget(): Pair<Entry, Entry>? {
+        val bEntry = successor?.takeIf { items.contains(it) } ?: items.getOrNull(nextIndex()) ?: return null
+        val bIndex = items.indexOf(bEntry)
+        if (bIndex < 0) return null
+        val cIndex = indexAfter(bIndex)
+        if (cIndex !in items.indices) return null
+        val cEntry = items[cIndex].takeIf { it !== bEntry } ?: return null
+        return bEntry to cEntry
+    }
+
+    private fun dropFollowingTape() {
+        followingTape = null
+        followingEntry = null
+    }
+
+    private fun cancelLookaheadStems(reason: String) {
+        val job = lookaheadStems ?: return
+        if (job.isActive) {
+            lookaheadStop?.set(reason)
+            job.cancel()
+        }
+        lookaheadStems = null
+        lookaheadAnchorKey = null
+    }
+
+    private fun emitLookaheadSkip(bId: String, cId: String, reason: String) {
+        AutomixTelemetry.event("engine.stem_lookahead", mapOf(
+            "stage" to "skipped", "pair" to "$bId->$cId", "outId" to bId, "inId" to cId,
+            "reason" to reason,
+        ))
+    }
+
+    private fun windowTelemetry(window: Pair<Double, Double>?): String? =
+        window?.let { "${it.first}-${it.second}" }
+
+    /**
+     * Once A->B is settled and armed, speculate the exact stem windows the likely B->C
+     * plan needs on the background stem lane, so B->C's normal exact-cache planning
+     * finds them. Re-evaluated on arm, stem upgrade arm/miss, C's tape ready and C's
+     * analysis update. All failures are silent skips with one telemetry reason; it never
+     * arms, replans, issues a target, or touches [anchor].
+     */
+    private fun maybeStartLookaheadStems() {
+        if (lookaheadStems?.isActive == true) return
+        if (closed || committed || fading) return
+        if (!armed || preparing || pendingReplan != null || pendingStemMix != null ||
+            aStemTargetOpen || replanBuilding) return
+        if (!enabled() || !analyzer.stemsEnabled()) return
+        val a = active ?: return
+        val b = incoming ?: return
+        val out = output ?: return
+        val plan = anchor?.takeIf { it.generation == generation } ?: return
+        if (lookaheadAnchorKey == (generation to plan.planId)) return
+        val entries = lookaheadTarget() ?: return
+        val (bEntry, cEntry) = entries
+        if (bEntry.item.mediaId != b.id) return
+        val cTape = followingTape?.takeIf { followingEntry === cEntry && it.id == cEntry.item.mediaId } ?: return
+        if (quality(b.id) != TrackAnalysis.QUALITY_FULL ||
+            quality(cTape.id) != TrackAnalysis.QUALITY_FULL) return
+        val commitAtMs = plan.frozenExitMs - MixMachineConfig.DEFAULT.commitLeadMs(plan.barDurationMs)
+        if (out.source / 48 >= commitAtMs) return
+        val bIndex = items.indexOf(bEntry)
+        val cIndex = items.indexOf(cEntry)
+        if (bIndex < 0 || cIndex < 0) return
+        val prep = controller.enginePreparer() ?: return
+        val request = controller.engineLookaheadRequest(
+            this, bEntry.item, bIndex, cEntry.item, cIndex,
+            positionSec = (plan.frozenEntryMs + plan.overlapDurationMs) / 1000.0,
+            outDurationMs = b.frames / 48L,
+            inDurationMs = cTape.frames / 48L,
+        ) ?: run { emitLookaheadSkip(b.id, cTape.id, "no_request"); return }
+        analyzer.stopStemPrefetchForPair(a.id, b.id)
+        val gen = generation
+        val epochToken = epoch
+        val aRef = a
+        val bRef = b
+        val cRef = cTape
+        val bId = b.id
+        val cId = cTape.id
+        val bAsset = b.asset
+        val cAsset = cTape.asset
+        val stop = AtomicReference<String?>(null)
+        fun stillWanted(): Boolean {
+            if (closed || generation != gen || epoch != epochToken || committed || fading) return false
+            if (stop.get() != null) return false
+            if (!enabled() || !analyzer.stemsEnabled()) return false
+            if (active !== aRef || incoming !== bRef) return false
+            if (followingEntry !== cEntry || followingTape !== cRef) return false
+            if (anchor !== plan) return false
+            if ((output?.source ?: Long.MAX_VALUE) / 48L >= commitAtMs) return false
+            return true
+        }
+        fun unwanted(): String? = stop.get() ?: when {
+            generation != gen || epoch != epochToken -> "superseded"
+            committed -> "commit"
+            fading -> "fallback"
+            !enabled() -> "automix_off"
+            !analyzer.stemsEnabled() -> "stems_off"
+            anchor !== plan -> "anchor_changed"
+            else -> if (stillWanted()) null else "pair_changed"
+        }
+        val remaining = { (commitAtMs - (out.source / 48L)).coerceAtLeast(0L) }
+        lookaheadAnchorKey = gen to plan.planId
+        lookaheadStop = stop
+        lookaheadStems = scope.launch {
+            val windowReported = java.util.concurrent.atomic.AtomicBoolean(false)
+            val onWindow: (TrackAnalyzer.PendingStemWindow, String, String?, Long) -> Unit = { window, result, reason, seconds ->
+                windowReported.set(true)
+                AutomixTelemetry.event("engine.stem_lookahead", mapOf(
+                    "stage" to "window", "pair" to "$bId->$cId", "outId" to bId, "inId" to cId,
+                    "trackId" to window.trackId, "windowStartSec" to window.start, "windowEndSec" to window.end,
+                    "result" to result, "reason" to reason.orEmpty(), "seconds" to seconds / 1000.0,
+                ))
+            }
+            try {
+                val selected = withContext(Dispatchers.Default) {
+                    prep.lookaheadStemPlan(request, plan, bRef.frames, cRef.frames)
+                }
+                if (!stillWanted()) {
+                    emitLookaheadSkip(bId, cId, unwanted() ?: "cancelled")
+                    return@launch
+                }
+                if (selected == null) {
+                    emitLookaheadSkip(bId, cId, "no_plan")
+                    return@launch
+                }
+                val hint = EngineStemTarget.from(selected, false)
+                if (hint == null) {
+                    emitLookaheadSkip(bId, cId, "no_stem_target")
+                    return@launch
+                }
+                val windows = hint.estimatedWindows(bRef.seconds, cRef.seconds)
+                if (windows.first == null && windows.second == null) {
+                    emitLookaheadSkip(bId, cId, "no_windows")
+                    return@launch
+                }
+                lookaheadPrediction = LookaheadPrediction(
+                    bId, cId, bAsset, cAsset, hint.recipeId, windows.first, windows.second,
+                )
+                val estimateMs = listOfNotNull(windows.first, windows.second).sumOf { window ->
+                    analyzer.estimateStemWindowMs(window.second - window.first) ?: 0L
+                }
+                AutomixTelemetry.event("engine.stem_lookahead", mapOf(
+                    "stage" to "start", "pair" to "$bId->$cId", "outId" to bId, "inId" to cId,
+                    "recipe" to hint.recipeId,
+                    "outWindow" to windowTelemetry(windows.first),
+                    "inWindow" to windowTelemetry(windows.second),
+                    "outStartSec" to windows.first?.first, "outEndSec" to windows.first?.second,
+                    "inStartSec" to windows.second?.first, "inEndSec" to windows.second?.second,
+                    "estimateMs" to estimateMs,
+                    "secondsToCommit" to remaining() / 1000.0,
+                ))
+                val outcome = withContext(Dispatchers.Default) {
+                    analyzer.prepareLookaheadStems(
+                        bRef, cRef, windows,
+                        stillWanted = { stillWanted() },
+                        remainingMs = { remaining() },
+                        unwantedReason = { unwanted() },
+                        onWindowOutcome = onWindow,
+                    )
+                }
+                if (!windowReported.get() && outcome != StemPrepOutcome.READY) {
+                    emitLookaheadSkip(bId, cId,
+                        if (!stillWanted()) unwanted() ?: "cancelled" else outcome.name.lowercase())
+                }
+            } catch (cancelled: CancellationException) {
+                if (!windowReported.get()) emitLookaheadSkip(bId, cId, stop.get() ?: unwanted() ?: "cancelled")
+                throw cancelled
+            } catch (error: Throwable) {
+                if (!windowReported.get()) emitLookaheadSkip(bId, cId, error.javaClass.simpleName)
+                android.util.Log.w("BitChordEngine", "Lookahead stems failed", error)
+            } finally {
+                if (lookaheadStop === stop) {
+                    lookaheadStems = null
+                    lookaheadStop = null
+                }
             }
         }
+    }
+
+    /** One telemetry line at B->C's first real plan: predicted vs real windows and coverage. */
+    private fun emitLookaheadUsed(a: Tape, b: Tape, plan: TransitionPlanV1) {
+        val pred = lookaheadPrediction ?: return
+        if (pred.bId != a.id || pred.cId != b.id || pred.bAsset != a.asset || pred.cAsset != b.asset) return
+        lookaheadPrediction = null
+        val target = EngineStemTarget.from(plan, plan.requiredStems.isNotEmpty())
+        val real = target?.estimatedWindows(a.seconds, b.seconds)
+        AutomixTelemetry.event("engine.stem_lookahead_used", mapOf(
+            "pair" to "${a.id}->${b.id}", "outId" to a.id, "inId" to b.id,
+            "recipe" to pred.recipe, "realRecipe" to plan.recipeId,
+            "predictedOutWindow" to windowTelemetry(pred.outWindow),
+            "predictedInWindow" to windowTelemetry(pred.inWindow),
+            "realOutWindow" to windowTelemetry(real?.first),
+            "realInWindow" to windowTelemetry(real?.second),
+            "predictedOutCovered" to analyzer.lookaheadWindowCovered(a, pred.outWindow),
+            "predictedInCovered" to analyzer.lookaheadWindowCovered(b, pred.inWindow),
+            "realOutCovered" to analyzer.lookaheadWindowCovered(a, real?.first),
+            "realInCovered" to analyzer.lookaheadWindowCovered(b, real?.second),
+        ))
     }
 
     private fun restageIfSuperseded(tape: Tape): Boolean {
@@ -1274,7 +1544,9 @@ internal class EnginePlayer(
             }
             seekAssets = nextAssets.takeUnless { committed }
             if (reused) log("SEEK_REBUILT", "plan=${selected?.planId}")
+            if (selected != null && anchor !== selected) cancelLookaheadStems("anchor_changed")
             anchor = selected
+            if (selected != null) emitLookaheadUsed(a, b, selected)
             plannedQuality = planned.takeIf { selected != null }
             attempt = settled
             if (settled == EngineStep.GAPLESS) {
@@ -1302,6 +1574,7 @@ internal class EnginePlayer(
                     if (armed) start() else afterDryArm = start
                 }
             }
+            maybeStartLookaheadStems()
             if (settled != step && selected == null) {
                 log("ANALYSIS_PENDING", "step=$step out=${quality(a.id)} in=${quality(b.id)}")
             }
@@ -1413,6 +1686,7 @@ internal class EnginePlayer(
             ?.copy(machineGeneration = gen, sampleRate = 48000, positionSec = out.source / 48000.0) ?: return
         if (request.outTrack.id != a.id || request.inTrack.id != b.id) return
         replanGeneration = gen
+        replanBuilding = true
         val prior = terminal
         val origin = base
         val outToken = activeToken
@@ -1433,7 +1707,7 @@ internal class EnginePlayer(
                             if (expired() || pendingStemMix != null) return@publish "superseded"
                             if (plan.frozenExitMs - out.source / 48 < REPLAN_ARM_MARGIN_MS) return@publish "late"
                             // Install the receipt before submitting: the render thread may acknowledge first.
-                            val pending = pair to now
+                            val pending = PendingReplan(pair, now) { startStemUpgrade(request, it, pair, a, b, out, origin, prior) }
                             pendingReplan = pending
                             val sent = withContext(serial) submit@{
                                 if (expired() || !matchesAnalysis(a) || !matchesAnalysis(b) ||
@@ -1456,7 +1730,11 @@ internal class EnginePlayer(
             } catch (e: Exception) {
                 e.javaClass.simpleName
             }
-            if (missed != null && generation == gen) log("ANALYSIS_REPLAN_MISSED", "reason=$missed")
+            if (generation == gen) {
+                replanBuilding = false
+                if (missed != null) log("ANALYSIS_REPLAN_MISSED", "reason=$missed")
+                if (lookaheadStems?.isActive != true) maybeStartLookaheadStems()
+            }
         }
     }
 
@@ -1476,6 +1754,7 @@ internal class EnginePlayer(
         val request = controller.engineRequest(this)
             ?.copy(machineGeneration = gen, sampleRate = 48000, positionSec = out.source / 48000.0) ?: return
         if (request.outTrack.id != a.id || request.inTrack.id != b.id) return
+        replanBuilding = true
         val targetBassSwapHz = AudioOutputStatus.mixTransducerTrim().bassSwapHz
         val prior = terminal
         val origin = base
@@ -1495,7 +1774,7 @@ internal class EnginePlayer(
                         withContext(Dispatchers.Main.immediate) publish@{
                             if (expired() || pendingStemMix != null) return@publish
                             if (plan.frozenExitMs - out.source / 48 < REPLAN_ARM_MARGIN_MS) return@publish
-                            val pending = pair to planned
+                            val pending = PendingReplan(pair, planned) { startStemUpgrade(request, it, pair, a, b, out, origin, prior) }
                             pendingReplan = pending
                             val sent = withContext(serial) submit@{
                                 if (expired() || !matchesAnalysis(a) || !matchesAnalysis(b)) return@submit false
@@ -1513,8 +1792,21 @@ internal class EnginePlayer(
                 throw e
             } catch (_: Exception) {
                 // Leave the existing armed script untouched if route-trim re-preparation fails.
+            } finally {
+                if (generation == gen) {
+                    replanBuilding = false
+                    if (lookaheadStems?.isActive != true) maybeStartLookaheadStems()
+                }
             }
         }
+    }
+
+    /** The stem target of a re-planned mix the engine has just taken, if that plan names one. */
+    private fun startStemUpgrade(request: PrepRequest, plan: TransitionPlanV1, pair: PreparedPair, a: Tape, b: Tape,
+        out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
+        val dry = pair.preparedSessionNoStem
+        val hint = EngineStemTarget.from(plan, dry) ?: return
+        tryStemUpgrade(request, plan, hint, pair.takeIf { dry && hint.samePlan }, a, b, out, origin, prior)
     }
 
     /** The ranker's assumed winner is a prefetch hint, never permission to play it. Keep the
@@ -1522,12 +1814,18 @@ internal class EnginePlayer(
     private fun tryStemUpgrade(request: PrepRequest, dry: TransitionPlanV1, hint: EngineStemTarget,
         frozen: PreparedPair?, a: Tape, b: Tape, out: EngineOutput, origin: Long, prior: TerminalHandoffState?) {
         val gen = dry.generation
+        var issued: StemToken? = null
+        // Closes THIS attempt in the schedule gate. A re-planned mix issues a newer target in the same
+        // generation, so once a token exists only the token may close it: a late miss leaves the newer one alone.
+        fun close() = issued?.let { analyzer.onStemAttemptClosed(it) } ?: analyzer.onStemAttemptClosed(a.id, b.id, gen)
         fun missed(reason: String, detail: String = "") {
-            // Wave 6: a miss closes THIS attempt (pair+generation) in the schedule
-            // gate. A stale miss can never close a newer attempt for the same pair.
-            analyzer.onStemAttemptClosed(a.id, b.id, gen)
-            if (generation == gen) log("STEM_UPGRADE_MISSED",
-                "reason=$reason $detail recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs}")
+            aStemTargetOpen = false
+            close()
+            if (generation == gen) {
+                log("STEM_UPGRADE_MISSED",
+                    "reason=$reason $detail recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs}")
+                scope.launch { maybeStartLookaheadStems() }
+            }
         }
         if (request.preferNoStemVariant || !analyzer.stemsEnabled()) {
             missed("stems_disabled", "preferNoStem=${request.preferNoStemVariant}")
@@ -1553,6 +1851,8 @@ internal class EnginePlayer(
         // windows do not), and arms the pair's cutoff for measured estimates.
         // The token keys every later gate decision to THIS attempt.
         val stemToken = analyzer.onStemTargetIssued(a.id, b.id, gen)
+        issued = stemToken
+        aStemTargetOpen = true
         log("STEM_TARGET", "recipe=${hint.recipeId} exit=${hint.exitMs} cue=${hint.entryMs} samePlan=${hint.samePlan} " +
             "decks=${hint.requiredStemDecks.joinToString(",")} purpose=target cutoffMs=$cutoff transitionStartMs=${hint.exitMs}")
         scope.launch {
@@ -1680,8 +1980,8 @@ internal class EnginePlayer(
                                     outToken, inToken)
                             }
                             if (!sent) {
-                                missed("submit_refused", submitRefusal.ifEmpty { "arm_refused" } + " plan=${plan.planId}")
                                 if (pendingStemMix === pair) pendingStemMix = null
+                                missed("submit_refused", submitRefusal.ifEmpty { "arm_refused" } + " plan=${plan.planId}")
                             }
                         }
                     } finally { session.close() }
@@ -1691,8 +1991,12 @@ internal class EnginePlayer(
             } catch (e: Exception) {
                 // Close this attempt in the schedule gate even on the exception path,
                 // or same-pair prefetch stays superseded until commit/new generation.
-                analyzer.onStemAttemptClosed(a.id, b.id, gen)
-                if (generation == gen) log("STEM_UPGRADE_MISSED", e.javaClass.simpleName)
+                aStemTargetOpen = false
+                close()
+                if (generation == gen) {
+                    log("STEM_UPGRADE_MISSED", e.javaClass.simpleName)
+                    scope.launch { maybeStartLookaheadStems() }
+                }
             }
         }
     }
@@ -1703,12 +2007,14 @@ internal class EnginePlayer(
         val info = text.split('|').take(2).joinToString("|")
         val heardIn = text.split('|').getOrNull(2)?.takeIf { it.isNotEmpty() }
         if (v[2] == generation && (name == "SCRIPT_ARMED" || name == "SWAP_REFUSED")) {
-            pendingReplan?.takeIf { it.first.transitionPlanV1?.planId == info.substringBefore('|') }?.let { (pair, quality) ->
+            pendingReplan?.takeIf { it.pair.transitionPlanV1?.planId == info.substringBefore('|') }?.let { replan ->
+                val pair = replan.pair
                 pendingReplan = null
                 if (name == "SCRIPT_ARMED") {
+                    cancelLookaheadStems("anchor_changed")
                     anchor = pair.transitionPlanV1
-                    plannedQuality = quality
-                    dryVariant = false
+                    plannedQuality = replan.quality
+                    dryVariant = pair.preparedSessionNoStem
                     seekAssets = null
                     controller.enginePreparer()?.retainEngineMix(pair)
                     log("ANALYSIS_REPLAN_ARMED", "plan=${anchor?.planId} technique=${anchor?.choreography?.technique}")
@@ -1718,14 +2024,19 @@ internal class EnginePlayer(
                     // keeps the old armed anchor, so the target stays valid and
                     // must NOT be closed here (review 2, N3).
                     active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
+                    aStemTargetOpen = false
+                    // The plan that replaced it may want stems of its own. Nothing else asks for them.
+                    if (!committed) anchor?.let(replan.upgradeStems)
                 }
             }
             pendingStemMix?.takeIf { it.transitionPlanV1?.planId == info.substringBefore('|') }?.let { pair ->
                 pendingStemMix = null
+                aStemTargetOpen = false
                 if (name == "SWAP_REFUSED") {
                     active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
                 }
                 if (name == "SCRIPT_ARMED") {
+                    cancelLookaheadStems("anchor_changed")
                     anchor = pair.transitionPlanV1
                     dryVariant = false
                     seekAssets = null
@@ -1751,13 +2062,20 @@ internal class EnginePlayer(
                 afterDryArm = null
                 if (anchor?.planId == info.substringBefore('|')) start?.invoke()
                 replanOnFullAnalysis()
+                maybeStartLookaheadStems()
             }
-            "SWAP_REFUSED" -> if (v[2] == generation && !committed && !armed) {
-                afterDryArm = null
-                attempt = MixMachine.engineStep(true, null, attempt)
-                plan()
+            "SWAP_REFUSED" -> if (v[2] == generation) {
+                if (!committed && !armed) {
+                    afterDryArm = null
+                    attempt = MixMachine.engineStep(true, null, attempt)
+                    plan()
+                } else if (armed && !committed) {
+                    maybeStartLookaheadStems()
+                }
             }
             "SCRIPT_COMMITTED" -> if (v[2] == generation) {
+                cancelLookaheadStems("commit")
+                aStemTargetOpen = false
                 committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null
                 // Wave 6 schedule gate: this attempt's stem purpose ends at commit,
                 // and later-pair prefetch stays off the cores until handover —
@@ -1765,10 +2083,15 @@ internal class EnginePlayer(
                 active?.let { a -> incoming?.let { b -> analyzer.onStemCommit(a.id, b.id, v[2]) } }
             }
             "SCRIPT_STARTED" -> if (v[2] == generation) {
+                cancelLookaheadStems("started")
+                aStemTargetOpen = false
                 active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
             }
             "FALLBACK_ARMED" -> if (v[2] == generation) crossfadeArmedGeneration = v[2]
-            "FALLBACK_STARTED" -> if (v[2] == generation) { fading = true; attempt = EngineStep.CROSSFADE }
+            "FALLBACK_STARTED" -> if (v[2] == generation) {
+                cancelLookaheadStems("fallback")
+                fading = true; attempt = EngineStep.CROSSFADE
+            }
             "FALLBACK_REFUSED" -> if (v[2] == generation) {
                 crossfadeArmedGeneration = -1L
                 if (info.endsWith("no_standby") && incoming != null && !armed) {
@@ -1794,6 +2117,8 @@ internal class EnginePlayer(
                 // Generation-guarded like the commit/start calls: a stale boundary
                 // must never close or revive the current attempt.
                 if (v[2] == generation) {
+                    cancelLookaheadStems("handover")
+                    aStemTargetOpen = false
                     active?.let { a -> incoming?.let { b -> analyzer.onStemHandover(a.id, b.id, v[2]) } }
                 }
             }
@@ -1818,7 +2143,7 @@ internal class EnginePlayer(
         }
         val safetyNet = state == LIVE_FALLBACK_ARMED || state == LIVE_FALLBACK_RUNNING
         val id = if (safetyNet) "fallback-${v[1]}" else
-            listOfNotNull(anchor?.planId, pendingStemMix?.transitionPlanV1?.planId, pendingReplan?.first?.transitionPlanV1?.planId)
+            listOfNotNull(anchor?.planId, pendingStemMix?.transitionPlanV1?.planId, pendingReplan?.pair?.transitionPlanV1?.planId)
                 .firstOrNull { scriptIdHash(it) == v[2] } ?: "script-${v[2]}"
         val bpm = analyzer.analysisFor(a.id).takeIf { it.isUsable }?.bpm?.takeIf { it in 60.0..200.0 }
         val next = MixTimeline(id, generation, a.id, b.id, firstIn = v[5], takeover = v[6], outSilent = maxOf(v[7], v[6]),
@@ -2071,7 +2396,7 @@ internal class EnginePlayer(
     }
     override fun handleSetRepeatMode(repeatMode: Int): ListenableFuture<*> {
         repeat = repeatMode
-        if (successor !== items.getOrNull(nextIndex())) stage()
+        if (successor !== items.getOrNull(nextIndex())) stage() else cancelLookaheadStems("queue_edit")
         return done()
     }
     override fun handleSetShuffleModeEnabled(enabled: Boolean): ListenableFuture<*> {
@@ -2083,6 +2408,7 @@ internal class EnginePlayer(
         val out = output ?: run { move(index, ms, false); return }
         val entry = items.getOrNull(index) ?: return
         seeking?.cancel()
+        cancelLookaheadStems("seek")
         // A handover or boundary noted before this seek no longer describes where the engine is going.
         boundary = null
         boundaryIn = null
@@ -2225,6 +2551,7 @@ internal class EnginePlayer(
     private fun edit(change: () -> Unit): ListenableFuture<*> {
         val current = items.getOrNull(index)
         val promised = sounding()
+        cancelLookaheadStems("queue_edit")
         change()
         val now = items.indexOf(current)
         val shown = presented?.let { items.indexOf(it) }?.takeIf { it >= 0 }
@@ -2248,6 +2575,15 @@ internal class EnginePlayer(
                         }
                     }
                 } else stage()
+            }
+            val target = lookaheadTarget()?.second
+            if (followingEntry !== target) {
+                dropFollowingTape()
+                if (incoming != null) {
+                    val bEntry = successor ?: items.getOrNull(nextIndex())
+                    val bIndex = if (bEntry != null) items.indexOf(bEntry) else -1
+                    if (bIndex >= 0) warmFollowing(epoch, bIndex)
+                }
             }
         }
         return done()

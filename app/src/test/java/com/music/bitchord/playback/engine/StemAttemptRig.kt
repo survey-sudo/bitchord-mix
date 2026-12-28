@@ -27,12 +27,15 @@ import com.music.bitchord.playback.djmix.PrepTrack
 import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.loopmix.LoopMixRenderer
 import com.music.bitchord.playback.loopmix.LoopMixSession
+import com.music.bitchord.playback.smart.AudioCopy
 import com.music.bitchord.playback.smart.RawStems
 import com.music.bitchord.playback.smart.StemCache
 import com.music.bitchord.playback.smart.StemEngine
 import com.music.bitchord.playback.smart.StemGateDecision
 import com.music.bitchord.playback.smart.StemModelSpec
+import com.music.bitchord.playback.smart.StemEngines
 import com.music.bitchord.playback.smart.StemModelStore
+import com.music.bitchord.playback.smart.StemPrepOutcome
 import com.music.bitchord.playback.smart.StemPurpose
 import com.music.bitchord.playback.smart.StemSchedule
 import com.music.bitchord.playback.smart.StemSeparator
@@ -45,6 +48,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkConstructor
 import io.mockk.mockkObject
+import io.mockk.mockkStatic
 import java.io.File
 import java.nio.file.Files
 import java.time.Duration
@@ -60,6 +64,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.LockSupport
 import kotlin.math.PI
 import kotlin.math.sin
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -142,7 +147,12 @@ internal class BuiltStem(val generation: Long, val pair: PreparedPair, val submi
  * [StemSchedule], [StemSeparator], stem cache and heavy-job permit. Faked: the separation model, the
  * planner/builder ([PairPreparer]), tape decoding and the speaker. Song position only moves in [tick].
  */
-internal class StemAttemptRig {
+internal class StemAttemptRig(
+    /** Null: the memory guard is off, as with the QA switch. Else the guard is on and reads this as the app's PSS in KB. */
+    private val appPssKb: (() -> Long)? = null,
+    /** Whether this phone has the staged stem model; only asked with the guard on. */
+    private val staged: Boolean = true,
+) {
     private val app = RuntimeEnvironment.getApplication()
     val separator = FakeStemEngine()
     /** Holds the dry plan's preparation, so no target can be issued yet. */
@@ -153,10 +163,16 @@ internal class StemAttemptRig {
     val replanGate = Gate()
     /** Moves a whole-track replan's renderer start later, making its audio and handover distinct. */
     @Volatile var replanShiftFrames = 0L
+    /** A whole-track replan's plan wants stems too, as the planner's scores usually say. */
+    @Volatile var replanWantsStems = false
     /** Renderers handed to the native engine by whole-track replans. */
     val replanTaken = AtomicInteger()
     /** The next upgrade build yields nothing: a plain miss. */
     @Volatile var failNextBuild = false
+    /** Whether the dry plan carries the assumed-stem hint that starts A->B's target immediately. */
+    @Volatile var dryWantsStems = true
+    /** Engine Player's AutoMix-enabled callback. */
+    @Volatile var automixEnabled = true
     private val building = AtomicInteger()
     private var blocker: Future<*>? = null
     private val blockerGate = Gate()
@@ -168,8 +184,10 @@ internal class StemAttemptRig {
     private val preparer = mockk<PairPreparer>(relaxed = true)
     val updates = MutableSharedFlow<String>(extraBufferCapacity = 64)
     @Volatile private var quality = TrackAnalysis.QUALITY_HEAD
+    private val qualityById = ConcurrentHashMap<String, String>()
     @Volatile private var shownId: String? = null
     @Volatile private var shownMs = 0L
+    val controller: CrossfadeController = mockk(relaxed = true)
     val player: EnginePlayer
 
     /** Every engine log line, once. */
@@ -195,7 +213,11 @@ internal class StemAttemptRig {
             .setIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY, 80)
         // The guarded build refuses every fresh separation; the lane under test is the one that runs.
         mockkObject(DevOverrides)
-        every { DevOverrides.qaScnetGuardOff() } returns true
+        every { DevOverrides.qaScnetGuardOff() } returns (appPssKb == null)
+        appPssKb?.let { pss ->
+            mockkStatic(android.os.Debug::class)
+            every { android.os.Debug.getPss() } answers { pss() }
+        }
 
         lane = TrackAnalyzer(app, mockk<AudioCache>(relaxed = true), playbackTrackId = { shownId },
             playbackPositionMs = { shownMs })
@@ -207,6 +229,7 @@ internal class StemAttemptRig {
         every { models.resolveTwoStage(any(), any()) } returns
             TwoStageStemModels(null, mockk<StemModelSpec>(relaxed = true) to emptyList())
         replaceLazy("stemModels", models)
+        if (appPssKb != null) replaceLazy("stemEngines", mockk<StemEngines>(relaxed = true) { every { runsStaged() } returns staged })
         replaceLazy("stemSeparator", StemSeparator(engine = { separator }, legacy = null,
             cache = StemCache({ File(cacheDir, "stems") })))
         check(lane.stemSeparator.hasCachedCoverage("nothing", 48_000, 0.0, 1.0).not() && lane.stemModels === models)
@@ -214,11 +237,24 @@ internal class StemAttemptRig {
 
         every { analyzer.analysisUpdates } returns updates
         every { analyzer.analysisFor(any()) } answers {
-            TrackAnalysis(status = TrackAnalysis.STATUS_READY, trackId = firstArg(), bpm = 120.0,
-                duration = 60.0, quality = quality)
+            val id = firstArg<String>()
+            TrackAnalysis(status = TrackAnalysis.STATUS_READY, trackId = id, bpm = 120.0,
+                duration = 60.0, quality = qualityById[id] ?: quality)
         }
         every { analyzer.shouldDeferAnalysisForLiveTape(any(), any(), any()) } returns false
         every { analyzer.tapeGateMediaId(any(), any(), any()) } returns null
+        every { analyzer.tapeInput(any(), any(), any(), any(), any()) } answers {
+            TrackAnalyzer.TapeInput(
+                copy = AudioCopy("stub", null) { null },
+                asset = "test-asset-${firstArg<String>()}",
+                streaming = false,
+                resolvedUri = secondArg<Uri>(),
+                cacheKey = "",
+                gateMediaId = null,
+                sourceHash = null,
+                canonical = true,
+            )
+        }
         every { analyzer.hasCanonicalTapeSource(any()) } returns false
         every { analyzer.analysisMatchesSource(any(), any(), any(), any()) } returns true
         every { analyzer.stemsEnabled() } returns true
@@ -231,6 +267,9 @@ internal class StemAttemptRig {
         }
         every { analyzer.onStemAttemptClosed(any(), any(), any()) } answers {
             closed += thirdArg<Long>(); lane.onStemAttemptClosed(firstArg<String>(), secondArg<String>(), thirdArg<Long>())
+        }
+        every { analyzer.onStemAttemptClosed(any<StemToken>()) } answers {
+            closed += firstArg<StemToken>().generation; lane.onStemAttemptClosed(firstArg<StemToken>())
         }
         every { analyzer.onStemAttemptRevived(any(), any(), any()) } answers {
             lane.onStemAttemptRevived(firstArg(), secondArg(), thirdArg())
@@ -247,9 +286,10 @@ internal class StemAttemptRig {
         mockkObject(EngineSeekAssets.Companion)
         every { EngineSeekAssets.capture(any(), any(), any(), any()) } returns null
 
-        val controller = mockk<CrossfadeController>(relaxed = true)
         every { controller.enginePreparer() } returns preparer
-        player = EnginePlayer(app, analyzer, controller, DspChain(), null, loudness = { 1f }, enabled = { true },
+        every { controller.engineLookaheadRequest(any(), any(), any(), any(), any(), any(), any(), any()) } returns null
+        coEvery { analyzer.prepareLookaheadStems(any(), any(), any(), any(), any(), any(), any()) } returns StemPrepOutcome.INCOMPLETE
+        player = EnginePlayer(app, analyzer, controller, DspChain(), null, loudness = { 1f }, enabled = { automixEnabled },
             needsExoSource = { false }, fallback = { i, ms, id, failed -> error("left the engine at $i/$ms $id $failed") },
             stopAfterTrack = { false })
         every { controller.engineRequest(any()) } answers {
@@ -302,7 +342,7 @@ internal class StemAttemptRig {
                 recipeId = "F4", recipeName = "Mashup",
                 requiredStems = if (upgrade) stems else emptySet(),
                 attachedStems = if (upgrade) stems else emptySet(),
-                candidateEvidence = if (kind != "dry") null else CandidateEvidence(assumed = listOf(CandidateScoreSummary(
+                candidateEvidence = if (upgrade || replan && !replanWantsStems || !replan && !dryWantsStems) null else CandidateEvidence(assumed = listOf(CandidateScoreSummary(
                     "F4", "Mashup", 1.0, exitMs = exit, entryMs = 0, overlapMs = length / 48L, needsStems = true,
                     stemsReady = false, requiredStemDecks = setOf(DeckTarget.OUT)))))
             val pair = mockk<PreparedPair>(relaxed = true)
@@ -562,6 +602,93 @@ internal class StemAttemptRig {
         quality = TrackAnalysis.QUALITY_FULL
         val a = player.currentMediaItem!!.mediaId
         check(updates.tryEmit(a))
+    }
+
+    fun setQuality(id: String, quality: String) { qualityById[id] = quality }
+
+    /** Lane playback snapshot for direct lane calls without a running player. */
+    fun showPlaying(id: String?, ms: Long = 0L) { shownId = id; shownMs = ms }
+
+    fun lookaheadActive(): Boolean = ((field(player, "lookaheadStems") as? Job)?.isActive == true)
+    fun lookaheadPresent(): Boolean = field(player, "lookaheadStems") != null
+
+    /** A conservative measured rate so a 1-2 chunk lookahead window fits before A->B commit. */
+    fun seedStemTiming() = schedule.timings.record(10.0, 10_000L, firstChunk = true)
+
+    fun lookaheadPlan(
+        exitMs: Long = 45_000L,
+        entryMs: Long = 0L,
+        overlapMs: Long = 6_000L,
+        decks: Set<DeckTarget> = setOf(DeckTarget.OUT, DeckTarget.IN),
+    ): TransitionPlanV1 = TransitionPlanV1(
+        planId = "lookahead-plan", generation = 1L, outTrackId = "song1", inTrackId = "song2",
+        djLevel = DjLevel.CLUB, geometry = TransitionGeometry.STRAIGHT,
+        frozenExitMs = exitMs, frozenEntryMs = entryMs, swapDownbeatMs = exitMs,
+        overlapDurationMs = overlapMs, barDurationMs = 2_000L,
+        recipeId = "F4", recipeName = "Mashup",
+        candidateEvidence = CandidateEvidence(assumed = listOf(CandidateScoreSummary(
+            "F4", "Mashup", 1.0, exitMs = exitMs, entryMs = entryMs, overlapMs = overlapMs,
+            needsStems = true, stemsReady = false, requiredStemDecks = decks,
+        ))),
+    )
+
+    /**
+     * Issues the current pair's real stem target while leaving [EnginePlayer]'s armed anchor
+     * unchanged, so a running lookahead can only yield through the live-target preemption path.
+     */
+    fun issueCurrentTarget() {
+        val gen = player.generationNow()
+        val exit = 56_800L
+        val hintPlan = TransitionPlanV1(
+            planId = "hint-$gen", generation = gen, outTrackId = "song0", inTrackId = "song1",
+            djLevel = DjLevel.CLUB, geometry = TransitionGeometry.STRAIGHT,
+            frozenExitMs = exit, frozenEntryMs = 0L, swapDownbeatMs = exit,
+            overlapDurationMs = 2_000L, barDurationMs = 2_000L,
+            recipeId = "F4", recipeName = "Mashup",
+            candidateEvidence = CandidateEvidence(assumed = listOf(CandidateScoreSummary(
+                "F4", "Mashup", 1.0, exitMs = exit, entryMs = 0L, overlapMs = 2_000L,
+                needsStems = true, stemsReady = false,
+                requiredStemDecks = setOf(DeckTarget.OUT),
+            ))),
+        )
+        val hint = EngineStemTarget.from(hintPlan, false) ?: error("no current-pair hint")
+        val request = (controller.engineRequest(player) ?: error("no current-pair request"))
+            .copy(machineGeneration = gen, sampleRate = 48_000)
+        val dry = field(player, "anchor") as TransitionPlanV1
+        val a = field(player, "active") as Tape
+        val b = field(player, "incoming") as Tape
+        val out = field(player, "output") as EngineOutput
+        val origin = field(player, "base") as Long
+        val prior = field(player, "terminal")
+        val method = EnginePlayer::class.java.getDeclaredMethod(
+            "tryStemUpgrade",
+            PrepRequest::class.java, TransitionPlanV1::class.java, EngineStemTarget::class.java,
+            PreparedPair::class.java, Tape::class.java, Tape::class.java, EngineOutput::class.java,
+            java.lang.Long.TYPE, com.music.bitchord.djmix.core.contracts.TerminalHandoffState::class.java,
+        )
+        method.isAccessible = true
+        method.invoke(player, request, dry, hint, null, a, b, out, origin, prior)
+    }
+
+    /** Wire the engine's B->C lookahead selection request and lane calls to the real analyzer/lane. */
+    fun enableLookaheadStems(plan: TransitionPlanV1) {
+        every { controller.engineLookaheadRequest(any(), any(), any(), any(), any(), any(), any(), any()) } answers {
+            PrepRequest(
+                PrepTrack(arg<MediaItem>(1).mediaId, arg<Long>(6) / 1000.0),
+                PrepTrack(arg<MediaItem>(3).mediaId, arg<Long>(7) / 1000.0),
+                com.music.bitchord.playback.smart.choreo.DjLevel.entries.last(),
+                arg<Double>(5),
+            )
+        }
+        every { preparer.lookaheadStemPlan(any(), any(), any(), any()) } returns plan
+        every { analyzer.estimateStemWindowMs(any()) } answers { lane.estimateStemWindowMs(firstArg()) }
+        every { analyzer.lookaheadWindowCovered(any(), any()) } answers { lane.lookaheadWindowCovered(firstArg(), secondArg()) }
+        every { analyzer.stopStemPrefetchForPair(any(), any()) } answers {
+            lane.stopStemPrefetchForPair(firstArg(), secondArg())
+        }
+        coEvery { analyzer.prepareLookaheadStems(any(), any(), any(), any(), any(), any(), any()) } coAnswers {
+            lane.prepareLookaheadStems(firstArg(), secondArg(), thirdArg(), arg(3), arg(4), arg(5), arg(6))
+        }
     }
 
     /** Keeps the stem schedule from starting an upgrade alongside a whole-track replan. */

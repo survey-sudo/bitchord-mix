@@ -57,6 +57,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.lazy.LazyListState
@@ -107,6 +109,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -342,6 +345,10 @@ import kotlinx.coroutines.CompletableDeferred
 import com.music.bitchord.ui.player.MixViewRequest
 import com.music.bitchord.ui.player.MusicVideoEngine
 import com.music.bitchord.ui.player.PlayerSheetMotion
+import com.music.bitchord.ui.player.CoveredActivityWindow
+import com.music.bitchord.ui.player.PlayerBackHandler
+import com.music.bitchord.ui.player.PlayerBackStarted
+import com.music.bitchord.ui.player.phoneFullscreenPlayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.window.DialogWindowProvider
@@ -406,6 +413,7 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.materials.ExperimentalHazeMaterialsApi
 import dev.chrisbanes.haze.materials.HazeMaterials
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -453,9 +461,15 @@ internal fun <T> loadedWhole(songs: List<T>, continuation: String?): List<T> =
 
 
 class MainActivity : AppCompatActivity() {
+    /** Owns hiding and restoring this activity's surface behind the full player. */
+    private lateinit var coveredWindow: CoveredActivityWindow
+    private val backStartListener: () -> Unit = { coveredWindow.show("predictive_back_start") }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        coveredWindow = CoveredActivityWindow(this)
+        PlayerBackStarted.listener = backStartListener
         // Before the composition, so a cold launch from a widget's artwork has
         // the request already standing by the time BitChordApp first reads it.
         PlayerDeepLink.consume(intent)
@@ -477,6 +491,11 @@ class MainActivity : AppCompatActivity() {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.LIGHT -> false
                 ThemeMode.DARK -> true
+            }
+            // A theme or theme-colour change repaints the page; never do it into
+            // a window whose surface is let go.
+            LaunchedEffect(theme, darkTheme, appFont) {
+                coveredWindow.show("theme_change")
             }
             BitChordTheme(darkTheme = darkTheme, font = appFont) {
                 // The glass surfaces sample this layer, and a layer records only
@@ -525,6 +544,7 @@ class MainActivity : AppCompatActivity() {
                         windowWidth = maxWidth,
                         windowHeight = maxHeight,
                         appBackdrop = appBackdrop,
+                        coveredWindow = coveredWindow,
                     )
                 }
                 }
@@ -577,6 +597,55 @@ class MainActivity : AppCompatActivity() {
         JamInviteLink.consume(intent)
         MusicLink.consume(intent)
     }
+
+    override fun onStart() {
+        super.onStart()
+        coveredWindow.onActivityStart()
+    }
+
+    override fun onStop() {
+        coveredWindow.onActivityStop()
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        coveredWindow.onActivityResume()
+    }
+
+    override fun onPause() {
+        coveredWindow.onActivityPause()
+        super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        coveredWindow.show("config_change")
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        coveredWindow.show("multi_window_change")
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        coveredWindow.show("pip_change")
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) coveredWindow.show("activity_focus")
+    }
+
+    override fun onDestroy() {
+        if (PlayerBackStarted.listener === backStartListener) PlayerBackStarted.listener = null
+        coveredWindow.release()
+        super.onDestroy()
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -595,6 +664,7 @@ private fun BitChordApp(
      */
     windowHeight: Dp,
     appBackdrop: LayerBackdrop,
+    coveredWindow: CoveredActivityWindow,
     viewModel: MainViewModel = viewModel(),
 ) {
     val context = LocalContext.current
@@ -653,23 +723,36 @@ private fun BitChordApp(
             scope = playerSheetScope,
             dock = playerDock,
             shown = { showNowPlaying },
-            setShown = { showNowPlaying = it },
+            setShown = { shown ->
+                if (shown) {
+                    showNowPlaying = true
+                } else {
+                    // Never let the sheet leave while the activity window is
+                    // still hidden or has not drawn its first frame back.
+                    coveredWindow.runAfterPageDrawn("sheet_set_shown_false") { showNowPlaying = false }
+                }
+            },
         )
     }
     playerSheetMotion.windowInfo = LocalWindowInfo.current
-    // Whether a portrait player fully up has the page covered. Derived, so the
-    // page's draw below hears when that flips rather than on every frame of the
-    // sheet's travel: read straight off the fraction, each of those frames
-    // redrew the page's whole window behind the player, glass and blurs and all.
-    val coveredByPlayer by remember {
-        derivedStateOf { showNowPlaying && playerDock.attached && playerDock.openFraction() >= 1f }
-    }
     // "Reduce animation" keeps the player as it always was: M3's own slide up
     // and down, its own scrim and window animations, no pull from the mini
     // player and no artwork flying between the two. Everything below that
     // takes part in the docking asks for [activeDock] / this, never for the
     // dock or the motion directly.
     val reducePlayerMotion by AppSettings.reduceAnimation.collectAsStateWithLifecycle()
+    // Whether a portrait player fully up has the page covered and its window
+    // surface let go. While the activity surface is up (opening, a show trigger
+    // about to reveal the page, or a snapshot about to record it) the page
+    // keeps drawing so the reveal never shows a stale or background-only frame.
+    // Where that surface is never let go, the page rests as soon as it is covered.
+    val keepsPageWindow = reducePlayerMotion || !phoneFullscreenPlayer(windowWidth, windowHeight)
+    val coveredByPlayer by remember(keepsPageWindow) {
+        derivedStateOf {
+            showNowPlaying && playerDock.attached && playerDock.openFraction() >= 1f &&
+                (keepsPageWindow || coveredWindow.state == CoveredActivityWindow.State.HIDDEN)
+        }
+    }
     val activeDock = playerDock.takeIf { !reducePlayerMotion }
     playerSheetMotion.flingVelocity = with(LocalDensity.current) { PLAYER_PULL_FLING_VELOCITY.toPx() }
     // How the app takes the player down, whatever for: a back press, or a page
@@ -677,7 +760,11 @@ private fun BitChordApp(
     // on its window's own exit animation — the old fast drop, with a copy of the
     // artwork slipping down out of the mini player's cover after it.
     val dismissPlayer: () -> Unit = {
-        if (reducePlayerMotion) showNowPlaying = false else playerSheetMotion.close()
+        // If the page's surface was let go, show it and let its first frame
+        // commit before the sheet starts revealing it.
+        coveredWindow.runAfterPageDrawn("dismiss_player") {
+            if (reducePlayerMotion) showNowPlaying = false else playerSheetMotion.close()
+        }
     }
     // The far end of the relay from a widget's artwork. Cleared here rather than
     // where it was set, so the request is spent by being served — see
@@ -2752,6 +2839,7 @@ private fun BitChordApp(
             // the parameter.
             menuOpen = { songActions != null && menuFromPlayer && songMenuOrigin == null },
             onLiveCanvasChanged = { playerLiveCanvas = it },
+            onOverlayOpenChanged = coveredWindow::setPlayerOverlayOpen,
             isPlaying = player.isPlaying,
             isLoading = playPauseBusy,
             position = player.position,
@@ -4628,6 +4716,9 @@ private fun BitChordApp(
                     (browseActions != null && browseMenuOrigin == null && !browseRenameInSheet)
             LaunchedEffect(pageMenuUp, reduceDynamicBlur) {
                 if (pageMenuUp && !reduceDynamicBlur && isGlassSupported()) {
+                    // The page's own still is taken by recording its window:
+                    // bring the window back before asking for it.
+                    coveredWindow.show("page_snapshot")
                     pageBackdrop.capture()
                 } else {
                     delay(SNAPSHOT_RELEASE_DELAY_MS)
@@ -5068,7 +5159,7 @@ private fun BitChordApp(
                 // Read when asked, not when the sheet was made: the setting
                 // can change while the player is up.
                 if (value == SheetValue.Hidden && !reducePlayerMotion) {
-                    playerSheetMotion.close()
+                    coveredWindow.runAfterPageDrawn("sheet_confirm_hide") { playerSheetMotion.close() }
                     false
                 } else {
                     true
@@ -5100,7 +5191,9 @@ private fun BitChordApp(
                 }
             }
             ModalBottomSheet(
-                onDismissRequest = { showNowPlaying = false },
+                onDismissRequest = {
+                    coveredWindow.runAfterPageDrawn("dismiss_request") { showNowPlaying = false }
+                },
                 sheetState = nowPlayingSheetState,
                 // None of M3's: it follows the sheet's own animation, which is
                 // no longer what moves the player. The player draws its own,
@@ -5138,8 +5231,12 @@ private fun BitChordApp(
                 // With M3's own back off, the dialog's dispatcher ends here.
                 // Composed ahead of the player, so the player's own handlers —
                 // the lyrics and the queue putting themselves away first — are
-                // newer and are asked before this one.
-                BackHandler(enabled = !reducePlayerMotion) { playerSheetMotion.close() }
+                // newer and are asked before this one. PlayerBackHandler also
+                // reports a predictive-back start, so the covered activity
+                // window is back before the sheet can reveal it.
+                PlayerBackHandler(enabled = !reducePlayerMotion) {
+                    coveredWindow.runAfterPageDrawn("player_back") { playerSheetMotion.close() }
+                }
                 // Keeps a sheet still "settling" after a lyrics or queue
                 // scroll from taking the next touch meant for that list.
                 // See [PlayerSheetMotion.attachWindow].
@@ -5149,7 +5246,63 @@ private fun BitChordApp(
                 DacVolumeKeys()
                 DisposableEffect(sheetWindow, reducePlayerMotion) {
                     if (!reducePlayerMotion) playerSheetMotion.attachWindow(sheetWindow)
-                    onDispose { }
+                    coveredWindow.attachPlayerWindow(sheetWindow)
+                    onDispose {
+                        coveredWindow.detachPlayerWindow(sheetWindow)
+                    }
+                }
+                // The activity window behind this sheet may let its surface go
+                // only while the player is settled, opaque, phone-fullscreen
+                // and nothing is drawn over it or owned by the activity. The
+                // second-stillness timer and the actual hide/show live in
+                // CoveredActivityWindow.
+                LaunchedEffect(
+                    coveredWindow,
+                    nowPlayingSheetState,
+                    windowWidth,
+                    windowHeight,
+                    reducePlayerMotion,
+                ) {
+                    try {
+                        snapshotFlow {
+                            val sheetExpanded = nowPlayingSheetState.currentValue == SheetValue.Expanded
+                            val sheetSettled = playerSheetMotion.laidOut && sheetExpanded &&
+                                (reducePlayerMotion || (
+                                    playerDock.attached && playerDock.openFraction() >= 1f &&
+                                        !playerSheetMotion.holding
+                                    ))
+                            val phoneFullscreen = phoneFullscreenPlayer(windowWidth, windowHeight)
+                            val activityOverlayUp = songActions != null || browseActions != null ||
+                                playlistTarget != null || creatingPlaylist ||
+                                artistPickerTarget != null || albumPlaylistTarget != null ||
+                                queuePlaylistSongs != null || queueNotice != null ||
+                                queueUndoNotice != null || reorderTarget != null ||
+                                showLyricsOffset || showUpdateDialog || replayStory != null ||
+                                showReplayShare || yearStoryOpen || webSession != null ||
+                                showLyricsSources || showHomeLayoutEditor || showAppLanguage ||
+                                showTranslationLanguage || showAccountSelector ||
+                                showListenBrainzLogin || showLastfmLogin ||
+                                showResonanceLogin || showWebDavEditor || showSmbEditor ||
+                                showDiscordLogin || showSpotifyLogin || discordDialog != null ||
+                                showSpotifyImportDialog || showSpotifyCanvasAuth ||
+                                editingSource != null || editingSourceProxy != null ||
+                                showProxyEditor || choosingSourceQuality != null ||
+                                confirmJioSaavn || confirmBitPerfect != null ||
+                                confirmFixedVolume || editingPartyServer ||
+                                editingSignatureApi || browseRenameInSheet
+                            when {
+                                reducePlayerMotion -> "reduce_animation" to false
+                                !sheetSettled -> "sheet_moving" to false
+                                !phoneFullscreen -> "not_phone_fullscreen" to false
+                                activityOverlayUp -> "activity_overlay" to false
+                                else -> "player_settled" to true
+                            }
+                        }.distinctUntilChanged().collect { (reason, ready) ->
+                            coveredWindow.setEligible(ready, reason)
+                        }
+                    } finally {
+                        coveredWindow.setEligible(false, "player_closed")
+                    }
                 }
                 val playerMenuHaze = remember { HazeState() }
                 Box(
@@ -5157,6 +5310,24 @@ private fun BitChordApp(
                         // Where the app is holding the player, if it is — see
                         // [PlayerSheetMotion.contentOffsetPx]. Placement only.
                         .offset { IntOffset(0, playerSheetMotion.contentOffsetPx()) }
+                        // Any touch on the player is the earliest sign the page
+                        // may be uncovered; show the activity window before the
+                        // finger can move the sheet.
+                        .pointerInput(coveredWindow) {
+                            awaitPointerEventScope {
+                                var pressed = false
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val anyPressed = event.changes.any { it.pressed }
+                                    if (anyPressed && !pressed) {
+                                        coveredWindow.onPointerDown()
+                                    } else if (!anyPressed && pressed) {
+                                        coveredWindow.onPointerUp()
+                                    }
+                                    pressed = anyPressed
+                                }
+                            }
+                        }
                         // The dim behind the player, from the window's top to
                         // its bottom whatever the player's offset, and as deep
                         // as the player is open.
@@ -5198,13 +5369,34 @@ private fun BitChordApp(
                             playerBackdrop.release()
                         }
                     }
+                    // The player's Haze source is only read by the held-item menu's
+                    // blurred backdrop, while that menu is up. Recording the whole
+                    // player into a full-screen layer every frame for a menu that
+                    // is shut cost a 10 MB target and a full extra draw pass for
+                    // the entire session; the source is attached while the menu is
+                    // up and kept through its exit animation.
+                    val playerHeldMenuOpen =
+                        songActions != null && songMenuOrigin != null && menuFromPlayer
+                    var playerHeldMenuSourceHold by remember { mutableStateOf(false) }
+                    LaunchedEffect(playerHeldMenuOpen) {
+                        if (playerHeldMenuOpen) {
+                            playerHeldMenuSourceHold = true
+                        } else if (playerHeldMenuSourceHold) {
+                            delay(HELD_MENU_HAZE_EXIT_MS)
+                            playerHeldMenuSourceHold = false
+                        }
+                    }
                     Box(
                         when {
                             reduceDynamicBlur -> Modifier
                             playerLiveCanvas -> Modifier.layerBackdrop(livePlayerBackdrop)
                             else -> Modifier.snapshotBackdropSource(playerBackdrop)
                         }.then(
-                            if (reduceDynamicBlur) Modifier else Modifier.hazeSource(playerMenuHaze),
+                            if (reduceDynamicBlur || (!playerHeldMenuOpen && !playerHeldMenuSourceHold)) {
+                                Modifier
+                            } else {
+                                Modifier.hazeSource(playerMenuHaze)
+                            },
                         ),
                     ) {
                         CompositionLocalProvider(LocalPlayerDock provides activeDock) {
@@ -6777,6 +6969,9 @@ private fun Isolated(content: @Composable () -> Unit) = content()
 
 /** Longer than the ⋯ menu's exit, so its panel keeps its frost on the way out. */
 private const val SNAPSHOT_RELEASE_DELAY_MS = 400L
+
+/** Longer than the held menu's exit, so its blurred backdrop has a source all the way out. */
+private const val HELD_MENU_HAZE_EXIT_MS = 300L
 
 /**
  * The player sheet's shape: square, as [RectangleShape] was, but reaching a

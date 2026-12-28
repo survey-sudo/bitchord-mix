@@ -151,6 +151,18 @@ Java_com_music_bitchord_playback_smart_StemNative_nativeConsumeChunk(
   return job->ConsumeChunk(static_cast<size_t>(index), in, outputs) ? JNI_TRUE : JNI_FALSE;
 }
 
+// Frames [from, to) of a chunk's output, [16, bins, to - from]. See StemJob::ConsumeFrames.
+JNIEXPORT jboolean JNICALL
+Java_com_music_bitchord_playback_smart_StemNative_nativeConsumeFrames(
+    JNIEnv* env, jclass /* clazz */, jlong handle, jint index, jint from, jint to, jobject output) {
+  StemJob* job = FromHandle(handle);
+  if (job == nullptr || index < 0 || from < 0 || to <= from) return JNI_FALSE;
+  const float* out = Floats(env, output, 16 * bitchord::stems::kStemBins * static_cast<size_t>(to - from));
+  if (out == nullptr) return JNI_FALSE;
+  return job->ConsumeFrames(static_cast<size_t>(index), static_cast<size_t>(from), static_cast<size_t>(to), out)
+             ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jdouble JNICALL
 Java_com_music_bitchord_playback_smart_StemNative_nativeResidualRatio(JNIEnv* /* env */, jclass /* clazz */, jlong handle) {
   StemJob* job = FromHandle(handle);

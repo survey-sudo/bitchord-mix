@@ -52,6 +52,12 @@ internal class EngineMidSongSwitch(
     private val positionToleranceMs: Long = 20L,
     /** Inner target of the first attempts; [positionToleranceMs] is what the later ones accept. */
     private val alignTightToleranceMs: Long = 8L,
+    /**
+     * What ExoPlayer sounds at a nanoTime instant, in ms of the song. Its plain position stands
+     * still for up to a second, so production extrapolates its sink reading to the given instant;
+     * alignment evaluates both players at the engine reading's instant (see [heardOffsetMs]).
+     */
+    private val exoHeardMs: (ExoPlayer, Long) -> Double = { exo, _ -> exo.currentPosition.toDouble() },
     private val rampSteps: Int = 5,
     private val rampStepMs: Long = 5L,
     private val minRemainingMs: Long = 20_000L,
@@ -202,7 +208,7 @@ internal class EngineMidSongSwitch(
                 if (attempt == alignAttempts - 1) break
                 // The first offset is from before any seek and says nothing about the aim.
                 if (attempt > 0) aheadMs = (aheadMs - offset).coerceIn(0L, MAX_SEEK_AHEAD_MS)
-                val target = (exo.currentPosition + aheadMs).coerceAtLeast(0L)
+                val target = (exoHeardMs(exo, System.nanoTime()) + aheadMs).roundToLong().coerceAtLeast(0L)
                 next.seekTo(next.currentMediaItemIndex, target)
                 val landed = waitForSignal(primeTimeoutMs, next, exo) { next.prewarmSettled || stopped() }
                 if (!landed) { clockMoving = false; break }
@@ -330,7 +336,11 @@ internal class EngineMidSongSwitch(
             if (nowMs - lastMoveMs >= primeTimeoutMs || played > MAX_MEASURE_FRAMES) return null
             val reading = usable()
             if (reading != null) {
-                val offset = reading.positionMs - exo.currentPosition
+                // Both players at the engine presentation instant: the engine position there needs no
+                // carry-forward, and ExoPlayer is evaluated for that same instant. Carrying the engine
+                // to the read instant while ExoPlayer is read at another biases the offset by the gap
+                // plus the presentation age, and that biased offset is what the ramp commits.
+                val offset = reading.positionAtNanosMs - exoHeardMs(exo, reading.atNanos)
                 if (reading.fromTimestamp != fromTimestamp) seen.clear()
                 fromTimestamp = reading.fromTimestamp
                 if (seen.isEmpty()) firstSeenAt = played

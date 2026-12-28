@@ -139,6 +139,80 @@ class EngineStemAttemptTransportTest {
         }
     }
 
+    /** The guard is on and the app is full: the target waits its turn, and runs once there is room. */
+    @Test(timeout = 120_000)
+    fun aFullAppHoldsTheTargetUntilThereIsRoom() {
+        val pssKb = AtomicLong(450_000)
+        val r = StemAttemptRig(appPssKb = pssKb::get).also { rig = it }
+        try {
+            r.start()
+            r.play("the target") { r.count("STEM_TARGET") == 1 }
+            val gen = r.tokens.first().generation
+            val until = System.nanoTime() + 3_000_000_000L
+            r.await("three seconds of waiting") { System.nanoTime() >= until }
+            assertEquals("separated in a full app", 0, r.separator.calls.get())
+            assertEquals("given up while waiting", 0, r.endings(gen))
+            pssKb.set(250_000)
+            r.await("the upgrade once there is room") { r.endings(gen) == 1 }
+            assertEquals("armed", 1, r.logged("STEM_UPGRADE_ARMED", gen))
+        } finally {
+            r.releaseAll()
+            r.close()
+            rig = null
+            unmockkAll()
+        }
+    }
+
+    /** No room before the cutoff, or no staged model at all: nothing separates and the dry mix plays. */
+    @Test(timeout = 120_000)
+    fun withoutRoomOrTheStagedModelTheDryMixPlays() {
+        for (staged in listOf(true, false)) {
+            val r = StemAttemptRig(appPssKb = { if (staged) 450_000L else 250_000L }, staged = staged).also { rig = it }
+            try {
+                r.start()
+                r.play("the target") { r.count("STEM_TARGET") == 1 }
+                val gen = r.tokens.first().generation
+                if (staged) {
+                    r.player.seekTo(40_000)
+                    r.await("the seek") { r.player.currentPosition >= 40_000 }
+                }
+                r.await("the miss, staged=$staged") { r.logged("STEM_UPGRADE_MISSED", gen) == 1 }
+                r.settle()
+                assertEquals("separated, staged=$staged", 0, r.separator.calls.get())
+                assertEquals("armed, staged=$staged", 0, r.logged("STEM_UPGRADE_ARMED", gen))
+                assertTrue("dry mix, staged=$staged", r.player.planId()?.startsWith("dry") == true)
+            } finally {
+                r.releaseAll()
+                r.close()
+                rig = null
+                unmockkAll()
+            }
+        }
+    }
+
+    /** Phone, 28 Dec: the re-planned mix still wanted stems, but only the first plan's target was ever asked for. */
+    @Test fun aReplannedMixGetsItsOwnStems() = replanned(oldRunStopsItself = true)
+
+    /** The old separation comes back late and logs its miss: that must not close the new plan's target. */
+    @Test fun aLateOldRunDoesNotCloseTheNewTarget() = replanned(oldRunStopsItself = false)
+
+    private fun replanned(oldRunStopsItself: Boolean) {
+        val r = StemAttemptRig().also { rig = it }
+        r.replanWantsStems = true
+        arrive(r, if (oldRunStopsItself) AttemptStage.SEPARATING else AttemptStage.LATE_STEMS)
+        val gen = r.tokens.single().generation
+        r.replanOnAnalysis()
+        r.await("the new plan's own target") { r.tokens.size == 2 }
+        assertEquals(1, r.count("ANALYSIS_REPLAN_ARMED"))
+        assertEquals("both targets belong to this pair", listOf(gen, gen), r.targets())
+        r.releaseAll()
+        r.await("the new plan's stems") { r.logged("STEM_UPGRADE_ARMED", gen) == 1 }
+        r.settle()
+        r.assertLaneFree()
+        assertEquals("stem-$gen", r.player.planId())
+        assertEquals("the old target's miss", 1, r.logged("STEM_UPGRADE_MISSED", gen))
+    }
+
     private fun every(stage: AttemptStage) {
         val failures = mutableListOf<String>()
         val only = System.getProperty("bitchord.stem.only")?.let { Transport.valueOf(it) }

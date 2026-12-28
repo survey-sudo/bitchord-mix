@@ -9,6 +9,7 @@
 // Exit 0 means every check passed.
 #include "analyzer/stem_dsp.h"
 
+#include <cstring>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -330,6 +331,60 @@ int main() {
     std::vector<float> out(n);
     check(job && !job->CopyStem(0, 0, 0, n, out.data()), "stems unavailable before every chunk ran");
     check(job && !job->ConsumeChunk(99, nullptr, nullptr), "bad chunk index rejected");
+  }
+
+  {  // time slices of the network's output, as the staged model hands them over
+    const size_t n = 44100 * 4;
+    std::vector<float> left(n), right(n);
+    for (size_t i = 0; i < n; ++i) {
+      left[i] = 0.5f * std::sin(i * 0.031f) + 0.2f * std::sin(i * 0.41f);
+      right[i] = 0.4f * std::sin(i * 0.023f) + 0.3f * std::sin(i * 0.17f);
+    }
+    JobConfig config;
+    config.layout = Layout::kScnetCac;
+    config.frames = 64;
+    config.segment_samples = 63000;
+    config.post = PostFilter::kDirect;
+    const Result whole = run(left, right, config);
+    auto job = StemJob::Create(left.data(), right.data(), n, config);
+    check(whole.ok && job && job->chunk_count() > 1, "slice test needs several chunks");
+    const size_t plane = kStemBins * config.frames;
+    std::vector<float> input(job->input_floats());
+    std::vector<std::vector<float>> out(1, std::vector<float>(job->output_floats()));
+    const size_t edges[] = {0, 1, 9, 40, 64};
+    for (size_t i = 0; i < job->chunk_count(); ++i) {
+      check(job->PrepareChunk(i, input.data()), "slice prepare");
+      fake_network(*job, config.layout, input, out, config.frames);
+      for (size_t e = 0; e + 1 < 5; ++e) {
+        const size_t from = edges[e], to = edges[e + 1], width = to - from;
+        std::vector<float> slice(16 * kStemBins * width);
+        for (size_t p = 0; p < 16; ++p) {
+          for (size_t f = 0; f < kStemBins; ++f) {
+            std::memcpy(&slice[(p * kStemBins + f) * width], &out[0][p * plane + f * config.frames + from],
+                        width * sizeof(float));
+          }
+        }
+        if (e == 1) {
+          check(!job->ConsumeFrames(i, 0, 1, slice.data()), "a slice twice is refused");
+          check(!job->ConsumeFrames(i, 9, 40, slice.data()), "a skipped slice is refused");
+          std::fill(input.begin(), input.end(), 0.0f);  // the input is not needed any more
+        }
+        check(job->ConsumeFrames(i, from, to, slice.data()), "slice consumed");
+      }
+      check(job->complete() == (i + 1 == job->chunk_count()), "complete only after the last frame of the last chunk");
+    }
+    bool same = job->residual_ratio() == whole.residual;
+    std::vector<float> stem(n);
+    for (size_t k = 0; k < kStemCount; ++k) {
+      for (size_t c = 0; c < kStemChannels; ++c) {
+        same = same && job->CopyStem(k, c, 0, n, stem.data()) &&
+               std::memcmp(stem.data(), whole.stem[k][c].data(), n * sizeof(float)) == 0;
+      }
+    }
+    check(same, "slices give the same stems bit for bit");
+    config.post = PostFilter::kWienerEm1;
+    auto wiener = StemJob::Create(left.data(), right.data(), n, config);
+    check(wiener && !wiener->ConsumeFrames(0, 0, 64, out[0].data()), "slices refused for the Wiener filter");
   }
 
   if (failures != 0) {

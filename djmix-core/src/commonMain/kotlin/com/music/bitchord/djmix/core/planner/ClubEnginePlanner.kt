@@ -2560,10 +2560,11 @@ internal object ClubEnginePlanner {
                     ?.times(1000)?.roundToLong() ?: (holdMs + ((it - from) / move.incomingRate).roundToLong())
             }.filter { it >= holdMs + plan.barDurationMs && it < release - 40 }.minOrNull() ?: return null
         } else null
-        val finish = if (bed) null else request.outgoingPhraseAt(outAt).phraseFinishMs?.let { finishAt ->
+        val finish = if (bed) null else request.outgoingVocalFinishAt(outAt, plan.frozenExitMs,
+            plan.outgoingAt((release - VOCAL_RELEASE_MS).toDouble()))?.let { finishAt ->
             (tempoClock?.mixTimeAtAdvance(DeckTarget.OUT, (finishAt - plan.frozenExitMs) / 1000.0)
                 ?.times(1000)?.roundToLong() ?: (swap + (finishAt - outAt) / move.outgoingRate).roundToLong())
-                .takeIf { it in 0..(release - 450) }
+                .takeIf { it in 0..(release - VOCAL_RELEASE_MS) }
         }
         val globalKeyClash = move.technique == DjTechnique.PHRASE_BLEND && move.beatMatched && !move.nativeDrop &&
             out.keyConfidence >= .65f && incoming.keyConfidence >= .65f &&
@@ -2694,7 +2695,7 @@ internal object ClubEnginePlanner {
             vocalFinishOffsetMs = finish,
             outgoingVocalMuteMs = vocalEntry?.minus(40) ?: move.outgoingVocalMuteMs,
             incomingVocalDelayMs = if (bed || move.technique == DjTechnique.GROOVE_TRADE) 0 else
-                maxOf(finish ?: 0, release.takeIf { (move.tempoGlide?.settleSeconds ?: 0.0) > 0 } ?: 0),
+                maxOf(finish?.let { maxOf(it, swap) } ?: 0, release.takeIf { (move.tempoGlide?.settleSeconds ?: 0.0) > 0 } ?: 0),
             outgoingVocalMatchDb = (-vocalDelta).coerceIn(-8f, 0f), incomingVocalMatchDb = vocalDelta.coerceIn(-8f, 0f)))
         val refinedCentre = if (bassEdges.size == 1)
             BassContinuity.chooseExchangeCentreSec(request, stamped, strikeSec) else null

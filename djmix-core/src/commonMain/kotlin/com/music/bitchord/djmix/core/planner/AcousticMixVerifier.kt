@@ -147,6 +147,28 @@ internal fun PlannerRequest.outgoingPhraseAt(ms: Long) = VocalPhraseTracker.reso
     breathPocketsMs = outTrack.breathPocketsMs,
 )
 
+/** The separated outgoing voice takes this long to fade once its line is over. */
+internal const val VOCAL_RELEASE_MS = 450L
+
+/**
+ * Where the outgoing voice should stop when it hands over at [ms], in source time. Words are timed one by one, so the
+ * end of a word is not the end of a line: the voice sings its line to the end when that comes by [latestMs]. When it
+ * does not, the voice leaves with the line before, faded out before this one starts, unless this one was already
+ * being sung at [earliestMs]. Lyrics timed only by the line guess where a line ends; there the phrase evidence decides the end.
+ */
+internal fun PlannerRequest.outgoingVocalFinishAt(ms: Long, earliestMs: Long, latestMs: Long): Long? {
+    val phrase = outgoingPhraseAt(ms).phraseFinishMs ?: return null
+    val line = lyricsOut.lastOrNull { ms >= it.startMs && ms < it.endMs } ?: return phrase
+    val wordTimed = outTrack.lyricSpans.any { it.startMs >= line.startMs && it.endMs < line.endMs }
+    val end = if (wordTimed) line.endMs else phrase
+    if (end <= latestMs) return end
+    val quiet = line.startMs - VOCAL_RELEASE_MS
+    if (quiet < earliestMs) return phrase
+    if (!wordTimed) return quiet
+    val before = lyricsOut.filter { it.endMs <= line.startMs }.maxOfOrNull { it.endMs } ?: earliestMs
+    return before.coerceIn(earliestMs, quiet)
+}
+
 internal val TransitionPlanV1.approachMs: Double get() = (choreography?.approachSeconds ?: 0.0) * 1_000
 
 internal fun TransitionPlanV1.outgoingAt(ms: Double): Long {
