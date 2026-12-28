@@ -103,6 +103,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.positionOnScreen
@@ -413,13 +414,40 @@ private const val SPOTIFY_CANVAS_RESUME_DELAY_MS = 1_000L
 /** How long an outgoing Spotify Canvas takes to fade back to its cover once an AutoMix starts. */
 private const val AUTOMIX_CANVAS_RETIRE_MS = 700
 
-/** [image] filling this scope, centred and cropped as [ContentScale.Crop] would. */
-/** Draws as usual, and keeps what it drew in [layer] for a still taken later. */
-private fun Modifier.recordBackdrop(layer: GraphicsLayer): Modifier = drawWithContent {
-    layer.record { this@drawWithContent.drawContent() }
-    drawLayer(layer)
+/**
+ * Records the player's backdrop into [layer] for one frame when a shared lyrics
+ * card asks for a still, and lets the node draw normally the rest of the time.
+ *
+ * Recording into a layer on every frame kept a full-screen offscreen target
+ * (10 MB on the phone) alive for the whole player session when the still is
+ * only read the moment a card is shared. The recorder runs in the next draw
+ * after [capture]; the caller waits two frames so that draw has finished
+ * before reading the layer.
+ */
+private class BackdropStill {
+    private var request by mutableIntStateOf(0)
+    private var handled by mutableIntStateOf(0)
+
+    fun capture() {
+        request++
+    }
+
+    fun modifier(layer: GraphicsLayer): Modifier = Modifier.drawWithContent {
+        if (request == handled) {
+            drawContent()
+        } else {
+            handled = request
+            if (size.width >= 1f && size.height >= 1f) {
+                layer.record { this@drawWithContent.drawContent() }
+                drawLayer(layer)
+            } else {
+                drawContent()
+            }
+        }
+    }
 }
 
+/** [image] filling this scope, centred and cropped as [ContentScale.Crop] would. */
 internal fun DrawScope.drawCropped(image: ImageBitmap, alpha: Float = 1f) {
     if (size.width <= 0f || size.height <= 0f) return
     val scale = maxOf(size.width / image.width, size.height / image.height)
@@ -1302,9 +1330,16 @@ fun NowPlayingScreen(
     // phone's to make, so the request is handed down and the sheet comes back
     // through [PlayerHost.LyricsShareSheet].
     var lyricsShare by remember { mutableStateOf<LyricsShareRequest?>(null) }
-    // The backdrop the lyrics and queue sit on, kept as it draws, so a shared
+    // The backdrop the lyrics and queue sit on, recorded on demand so a shared
     // card carries the player's own background rather than a redrawing of it.
+    // Recorded only for the one frame a card is made, not every frame the
+    // player is open: it is a full-screen offscreen layer, and nothing else
+    // reads it.
     val backdropLayer = rememberGraphicsLayer()
+    val backdropStill = remember { BackdropStill() }
+    val backdropStillModifier = remember(backdropLayer, backdropStill) {
+        backdropStill.modifier(backdropLayer)
+    }
     val shareScope = rememberCoroutineScope()
     // Whether anything is up over the player: a drawer, a popup, the ⋯ menu.
     // A canvas holds still under them, as it does for the lyrics and the
@@ -1330,6 +1365,11 @@ fun NowPlayingScreen(
         haptics = haptics,
         onCard = { request ->
             shareScope.launch {
+                backdropStill.capture()
+                // The layer records in the next draw; wait until that frame has
+                // been drawn and its recording ended before reading it back.
+                withFrameNanos { }
+                withFrameNanos { }
                 val backdrop = runCatching { backdropLayer.toImageBitmap() }.getOrNull()
                 lyricsShare = request.copy(backdrop = backdrop)
             }
@@ -2466,7 +2506,7 @@ fun NowPlayingScreen(
                         // no full-bleed banner here to be it instead.
                         fullArtworkBlurContent(
                             backgroundModifier
-                                .recordBackdrop(backdropLayer)
+                                .then(backdropStillModifier)
                                 .hazeSource(playerHaze)
                                 .then(if (!frostOff) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier),
                         )
@@ -2811,17 +2851,24 @@ fun NowPlayingScreen(
                     animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
                     label = "fullArtworkBackdropCrossfade",
                 )
-                // One layer for all three, recorded for a shared lyrics card.
+                // One layer for all three, recorded for a shared lyrics card only
+                // on the frame the card is made.
                 //
-                // And a source of the player's frost, under the sleeve and the
+                // And the sources of the player's frost, under the sleeve and the
                 // clip: the banner dissolves into this towards its bottom edge,
                 // and glass over that stretch (the Best Part button, a menu)
-                // found nothing behind it but the frost's flat charcoal.
+                // found nothing behind it but the frost's flat charcoal. One
+                // source per HazeState for the whole backdrop: the mesh and the
+                // blurred cover used to each record the full screen separately,
+                // which made every queue/lyrics bar sample two full-screen
+                // copies of the same pixels. The visual backdrop here is what
+                // both states should see, crossfade and all.
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .recordBackdrop(backdropLayer)
-                        .hazeSource(playerHaze, zIndex = -1f),
+                        .then(backdropStillModifier)
+                        .hazeSource(playerHaze, zIndex = -1f)
+                        .then(if (!frostOff) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier),
                 ) {
                     if (legacyMeshBackdrop) {
                         // v1.5's backdrop, restored verbatim: no seam, because the blobs
@@ -2836,7 +2883,6 @@ fun NowPlayingScreen(
                             canvasKey = ambientCanvasKey,
                             trackKey = song.videoId,
                             modifier = Modifier
-                                .then(if (!frostOff) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier)
                                 .graphicsLayer { alpha = 1f - fullArtworkBackdropAlpha },
                         )
                     }
@@ -2857,7 +2903,7 @@ fun NowPlayingScreen(
                             imageUrl = remoteArt,
                             canvasFrame = { canvasFrame.takeIf { canvasOwnsAmbient } },
                             canvasKey = ambientCanvasKey,
-                            modifier = if (!frostOff) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier,
+                            modifier = Modifier,
                             seamTarget = {
                                 val stillBottom = stillBottomPx()
                                 when {
@@ -2877,7 +2923,6 @@ fun NowPlayingScreen(
                     }
                     fullArtworkBlurContent(
                         Modifier
-                            .then(if (!frostOff) Modifier.hazeSource(queueHaze, zIndex = -1f) else Modifier)
                             .graphicsLayer { alpha = fullArtworkBackdropAlpha },
                     )
                 }
