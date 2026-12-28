@@ -357,7 +357,7 @@ class CrossfadeController(
      * them, and this class is the only place that already knows it.
      */
     private val requestAnalysis: (MediaItem, Long) -> Unit = { _, _ -> },
-    private val requestLookaheadAnalysis: (MediaItem, Long) -> Unit = { _, _ -> },
+    private val requestLookaheadAnalysis: (MediaItem, Long) -> Boolean = { _, _ -> false },
     /**
      * The low-pass and high-pass riding each side of a transition. This is what
      * makes a plan's
@@ -872,7 +872,7 @@ class CrossfadeController(
                 set(value) { this@CrossfadeController.replanning = value }
             override val requestAnalysis: (MediaItem, Long) -> Unit
                 get() = this@CrossfadeController.requestAnalysis
-            override val requestLookaheadAnalysis: (MediaItem, Long) -> Unit
+            override val requestLookaheadAnalysis: (MediaItem, Long) -> Boolean
                 get() = this@CrossfadeController.requestLookaheadAnalysis
             override val routingEvidenceKeys: MutableSet<String>
                 get() = this@CrossfadeController.routingEvidenceKeys
@@ -1481,6 +1481,18 @@ class CrossfadeController(
      * this to clear rather than proceed anyway.
      */
     internal fun engineRequest(owner: Player) = prepCoordinator.prepRequestFor(owner)
+    internal fun engineLookaheadRequest(
+        owner: Player,
+        outItem: MediaItem,
+        outIndex: Int,
+        inItem: MediaItem,
+        inIndex: Int,
+        positionSec: Double,
+        outDurationMs: Long,
+        inDurationMs: Long,
+    ) = prepCoordinator.lookaheadRequestFor(
+        owner, outItem, outIndex, inItem, inIndex, positionSec, outDurationMs, inDurationMs,
+    )
     /** Set by the service: the engine while it owns playback, else null. The status and analysis
      * publishers read the queue from it then, since the ExoPlayer it took over from is empty. */
     internal var enginePlayer: () -> Player? = { null }

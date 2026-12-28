@@ -74,6 +74,8 @@ data class PlanInput(
     val previousHandoff: com.music.bitchord.djmix.core.contracts.TerminalHandoffState? = null,
     /** Negative-only metadata filter; a hit still needs exact PCM/window validation. */
     val mayHaveStemInputs: ((TransitionPlanV1) -> Boolean)? = null,
+    /** Speculative next-pair selection for lookahead stems: read-only, tagged in telemetry. */
+    val lookahead: Boolean = false,
 )
 
 /** Selected transition geometry, concrete `LoopMix.Plan`, and frozen V1 contract for [PairPreparer]. */
@@ -214,6 +216,7 @@ class DefaultTransitionPlanSelector(
                         "${c.recipeId}:${c.choreography?.technique?.name ?: "none"}@${c.frozenExitMs}->${c.frozenEntryMs}/${c.overlapDurationMs}ms"
                     }
                     AutomixTelemetry.event("mix.plan.trace", mapOf(
+                        "lookahead" to input.lookahead,
                         "generation" to req.generation,
                         "outId" to outV3.trackId,
                         "inId" to inV3.trackId,

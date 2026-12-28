@@ -1196,18 +1196,71 @@ internal class PrepCoordinator(
             ) return null
             if (player.repeatMode == Player.REPEAT_MODE_ONE) return null
             val currentItem = player.currentMediaItem ?: return null
+            val currentIndex = player.currentMediaItemIndex
             val nextIndex = player.nextMediaItemIndex
-            if (nextIndex !in 0 until player.mediaItemCount || isSelfTransition(player.currentMediaItemIndex, nextIndex)) return null
+            if (nextIndex !in 0 until player.mediaItemCount || isSelfTransition(currentIndex, nextIndex)) return null
             val nextItem = player.getMediaItemAt(nextIndex)
-            val sameMediaDistinctOccurrence = nextItem.mediaId == currentItem.mediaId
-            val outDurMs = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
-                ?: queuedDurationMs(currentItem).takeIf { it > 0L }
-                ?: (analysisFor(currentItem).duration * 1000.0).roundToLong().coerceAtLeast(0L)
-            val inDurMs = if (player is ExoPlayer) nextItemDurationMs(nextIndex, nextItem).coerceAtLeast(0L)
-            else player.currentTimeline.getWindow(nextIndex, androidx.media3.common.Timeline.Window()).durationMs.coerceAtLeast(0L)
+            // The one extra track the warm-up is allowed to analyse: next+1,
+            // captured here on the player thread. PairPreparer admits it only
+            // after the current pair drains and below MODERATE heat.
+            val lookaheadTrack = (nextIndex + 1)
+                .takeIf { it < player.mediaItemCount }
+                ?.let { index -> player.getMediaItemAt(index) }
+                ?.let { item ->
+                    com.music.bitchord.playback.djmix.PrepTrack(
+                        id = item.mediaId,
+                        durationSec = nextItemDurationMs(nextIndex + 1, item).coerceAtLeast(0L) / 1000.0,
+                        title = item.mediaMetadata.title?.toString().orEmpty(),
+                        artist = item.mediaMetadata.artist?.toString().orEmpty(),
+                        albumTitle = item.mediaMetadata.albumTitle?.toString().orEmpty(),
+                        trackNumber = item.mediaMetadata.trackNumber ?: 0,
+                        mediaItem = item,
+                        uri = item.localConfiguration?.uri,
+                    )
+                }
+            return prepRequestForItems(
+                player, currentItem, currentIndex, nextItem, nextIndex,
+                djLevelOverride = djLevelOverride,
+                positionSec = player.currentPosition.coerceAtLeast(0L) / 1000.0,
+                lookaheadTrack = lookaheadTrack,
+                occurrenceToken = QueueOccurrence.token(player),
+            )
+        }
+    }
+
+    /**
+     * Shared pair-request builder for [prepRequestFor] and the engine's speculative
+     * next-pair stem lookahead. [prepRequestFor] passes the same fields as before;
+     * lookahead supplies explicit B/C durations, position and no lookahead token.
+     */
+    internal fun prepRequestForItems(
+        player: Player,
+        outItem: MediaItem,
+        outIndex: Int,
+        inItem: MediaItem,
+        inIndex: Int,
+        djLevelOverride: com.music.bitchord.playback.smart.choreo.DjLevel? = null,
+        positionSec: Double = player.currentPosition.coerceAtLeast(0L) / 1000.0,
+        outDurationMs: Long? = null,
+        inDurationMs: Long? = null,
+        lookaheadTrack: com.music.bitchord.playback.djmix.PrepTrack? = null,
+        occurrenceToken: String? = null,
+    ): com.music.bitchord.playback.djmix.PrepRequest? {
+        with(host) {
+            if (!AppSettings.smartFadeEnabled.value || mixingHeld() ||
+                BitPerfectOutput.status.value.active || versionSwapActive()
+            ) return null
+            if (player.repeatMode == Player.REPEAT_MODE_ONE) return null
+            if (inIndex !in 0 until player.mediaItemCount || isSelfTransition(outIndex, inIndex)) return null
+            val sameMediaDistinctOccurrence = inItem.mediaId == outItem.mediaId
+            val outDurMs = outDurationMs ?: player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+                ?: queuedDurationMs(outItem).takeIf { it > 0L }
+                ?: (analysisFor(outItem).duration * 1000.0).roundToLong().coerceAtLeast(0L)
+            val inDurMs = inDurationMs ?: if (player is ExoPlayer) nextItemDurationMs(inIndex, inItem).coerceAtLeast(0L)
+            else player.currentTimeline.getWindow(inIndex, androidx.media3.common.Timeline.Window()).durationMs.coerceAtLeast(0L)
             val sampleRate = (player as? ExoPlayer)?.let(loopPortOf)?.sampleRate?.takeIf { it > 0 } ?: 48_000
-            val currentMetadata = currentItem.mediaMetadata
-            val nextMetadata = nextItem.mediaMetadata
+            val currentMetadata = outItem.mediaMetadata
+            val nextMetadata = inItem.mediaMetadata
             val albumOrder = runCatching {
                 TransitionMoves.isConsecutiveAlbumPair(
                     currentMetadata.albumTitle?.toString().orEmpty(),
@@ -1230,67 +1283,72 @@ internal class PrepCoordinator(
             } else AppSettings.automixDjLevel.value
             return com.music.bitchord.playback.djmix.PrepRequest(
                 outTrack = com.music.bitchord.playback.djmix.PrepTrack(
-                    id = currentItem.mediaId,
+                    id = outItem.mediaId,
                     durationSec = outDurMs / 1000.0,
-                    title = currentItem.mediaMetadata.title?.toString().orEmpty(),
-                    artist = currentItem.mediaMetadata.artist?.toString().orEmpty(),
-                    albumTitle = currentItem.mediaMetadata.albumTitle?.toString().orEmpty(),
+                    title = outItem.mediaMetadata.title?.toString().orEmpty(),
+                    artist = outItem.mediaMetadata.artist?.toString().orEmpty(),
+                    albumTitle = outItem.mediaMetadata.albumTitle?.toString().orEmpty(),
                     trackNumber = currentMetadata.trackNumber ?: 0,
                     albumArtist = currentMetadata.albumArtist?.toString().orEmpty(),
-                    mediaItem = currentItem,
-                    uri = currentItem.localConfiguration?.uri,
-                    genre = currentItem.mediaMetadata.genre?.toString(),
+                    mediaItem = outItem,
+                    uri = outItem.localConfiguration?.uri,
+                    genre = outItem.mediaMetadata.genre?.toString(),
                 ),
                 inTrack = com.music.bitchord.playback.djmix.PrepTrack(
-                    id = nextItem.mediaId,
+                    id = inItem.mediaId,
                     durationSec = inDurMs / 1000.0,
-                    title = nextItem.mediaMetadata.title?.toString().orEmpty(),
-                    artist = nextItem.mediaMetadata.artist?.toString().orEmpty(),
-                    albumTitle = nextItem.mediaMetadata.albumTitle?.toString().orEmpty(),
+                    title = inItem.mediaMetadata.title?.toString().orEmpty(),
+                    artist = inItem.mediaMetadata.artist?.toString().orEmpty(),
+                    albumTitle = inItem.mediaMetadata.albumTitle?.toString().orEmpty(),
                     trackNumber = nextMetadata.trackNumber ?: 0,
                     albumArtist = nextMetadata.albumArtist?.toString().orEmpty(),
-                    mediaItem = nextItem,
-                    uri = nextItem.localConfiguration?.uri,
-                    genre = nextItem.mediaMetadata.genre?.toString(),
+                    mediaItem = inItem,
+                    uri = inItem.localConfiguration?.uri,
+                    genre = inItem.mediaMetadata.genre?.toString(),
                 ),
                 djLevel = effectiveDjLevel,
                 mixEnergy = if (energyMode == com.music.bitchord.djmix.core.contracts.MixEnergyMode.AUTO) 50
                     else AppSettings.automixEnergy.value,
                 energyMode = energyMode,
-                positionSec = player.currentPosition.coerceAtLeast(0L) / 1000.0,
+                positionSec = positionSec,
                 sampleRate = sampleRate,
                 albumOrder = albumOrder,
                 preferStraight = false,
                 fallbackSeconds = fallbackSeconds,
-                lyricsOut = lyricSpans[currentItem.mediaId]?.cues.orEmpty().toList(),
-                lyricsIn = lyricSpans[nextItem.mediaId]?.cues.orEmpty().toList(),
-                upcomingTracks = upcomingAfter(player, nextIndex),
-                occurrenceToken = QueueOccurrence.token(player),
-                // The one extra track the warm-up is allowed to analyse: next+1,
-                // captured here on the player thread. PairPreparer admits it only
-                // after the current pair drains and below MODERATE heat.
-                lookaheadTrack = (nextIndex + 1)
-                    .takeIf { it < player.mediaItemCount }
-                    ?.let { index -> player.getMediaItemAt(index) }
-                    ?.let { item ->
-                        com.music.bitchord.playback.djmix.PrepTrack(
-                            id = item.mediaId,
-                            durationSec = nextItemDurationMs(nextIndex + 1, item).coerceAtLeast(0L) / 1000.0,
-                            title = item.mediaMetadata.title?.toString().orEmpty(),
-                            artist = item.mediaMetadata.artist?.toString().orEmpty(),
-                            albumTitle = item.mediaMetadata.albumTitle?.toString().orEmpty(),
-                            trackNumber = item.mediaMetadata.trackNumber ?: 0,
-                            mediaItem = item,
-                            uri = item.localConfiguration?.uri,
-                        )
-                    },
+                lyricsOut = lyricSpans[outItem.mediaId]?.cues.orEmpty().toList(),
+                lyricsIn = lyricSpans[inItem.mediaId]?.cues.orEmpty().toList(),
+                upcomingTracks = upcomingAfter(player, inIndex),
+                occurrenceToken = occurrenceToken,
+                lookaheadTrack = lookaheadTrack,
                 // Derived from the actual queue: distinct adjacent occurrences of one media item
                 // share a mediaId but are different PCM windows, so the self-pair is mixable.
-                sameMediaDistinctOccurrence = sameMediaDistinctOccurrence &&
-                    nextIndex != player.currentMediaItemIndex,
+                sameMediaDistinctOccurrence = sameMediaDistinctOccurrence && inIndex != outIndex,
             )
         }
     }
+
+    /**
+     * Read-only request for the pair after the playing one, built by the same builder as
+     * [prepRequestFor] with explicit B/C durations and the A->B entry position handed in.
+     */
+    internal fun lookaheadRequestFor(
+        player: Player,
+        outItem: MediaItem,
+        outIndex: Int,
+        inItem: MediaItem,
+        inIndex: Int,
+        positionSec: Double,
+        outDurationMs: Long,
+        inDurationMs: Long,
+    ): com.music.bitchord.playback.djmix.PrepRequest? = prepRequestForItems(
+        player, outItem, outIndex, inItem, inIndex,
+        djLevelOverride = null,
+        positionSec = positionSec,
+        outDurationMs = outDurationMs,
+        inDurationMs = inDurationMs,
+        lookaheadTrack = null,
+        occurrenceToken = null,
+    )
 
     fun notifyPairPreparer(force: Boolean = false, fromSeek: Boolean = false) {
         with(host) {
