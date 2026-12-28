@@ -4,6 +4,10 @@ import android.app.Application
 import com.music.bitchord.playback.smart.StemPrepOutcome
 import com.music.bitchord.playback.smart.TrackAnalysis
 import io.mockk.unmockkAll
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -139,6 +143,50 @@ class EngineStemAttemptLookaheadTest {
             }
             assertEquals(StemPrepOutcome.READY, live)
             assertEquals("a B->C plan must hit the lookahead cache", separated, r.separator.calls.get())
+        } finally {
+            r.releaseAll()
+            r.close()
+            rig = null
+        }
+    }
+
+    /** Coverage landing behind a fresh-work memory wait must release the live target immediately. */
+    @Test(timeout = 120_000)
+    fun targetRechecksCoverageThatArrivesDuringMemoryWait() {
+        val pssKb = AtomicLong(500_000L)
+        val pssReads = AtomicInteger()
+        val r = StemAttemptRig(appPssKb = { pssReads.incrementAndGet(); pssKb.get() }).also { rig = it }
+        try {
+            val a = StemRigTapes.songs.getValue("song1")
+            val b = StemRigTapes.songs.getValue("song2")
+            val out = 40.0 to 50.0
+            val incoming = 0.0 to 10.0
+            r.showPlaying(a.id)
+            val token = r.lane.onStemTargetIssued(a.id, b.id, 100L)
+            val outcome = runBlocking {
+                val target = async(Dispatchers.Default) {
+                    r.lane.prepareEngineStems(
+                        a, b, out, incoming, { true }, cutoffMs = 2_000L,
+                        transitionStartMs = 4_000L, token = token,
+                    )
+                }
+                val readsBeforeTarget = pssReads.get()
+                r.await("the target to reach the memory gate") { pssReads.get() > readsBeforeTarget }
+
+                // Another owner completes the exact target windows while its fresh-work gate is closed.
+                listOf(a to out, b to incoming).map { (tape, window) ->
+                    async(Dispatchers.Default) {
+                        val frames = ((window.second - window.first) * 48_000).toInt()
+                        r.lane.stemSeparator.separateFor(
+                            "${tape.id}|test-asset-${tape.id}", FloatArray(frames), FloatArray(frames),
+                            48_000, window.first,
+                        )
+                    }
+                }.forEach { assertTrue("the other owner did not populate the cache", it.await() != null) }
+                assertTrue(r.lane.stemSeparator.hasCachedCoverage("${a.id}|test-asset-${a.id}", 48_000, out.first, out.second))
+                target.await()
+            }
+            assertEquals(StemPrepOutcome.READY, outcome)
         } finally {
             r.releaseAll()
             r.close()
