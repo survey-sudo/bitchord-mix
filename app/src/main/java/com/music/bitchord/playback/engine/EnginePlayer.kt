@@ -1309,11 +1309,11 @@ internal class EnginePlayer(
         }
         // Up to the commit; with [throughMix] up to the handover. The mix runs in wall time, so a pause makes this too small,
         // never too large.
-        val mixMs = plan.frozenExitMs - commitAtMs + plan.overlapDurationMs
         val remaining = {
             val ends = mixEndsAtMs
-            if (ends != null) (ends - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-            else (commitAtMs - (out.source / 48L)).coerceAtLeast(0L) + if (throughMix) mixMs else 0L
+            val at = out.source / 48L
+            (if (ends != null) ends - SystemClock.elapsedRealtime()
+            else if (throughMix) plan.frozenExitMs + plan.overlapDurationMs - at else commitAtMs - at).coerceAtLeast(0L)
         }
         // B's own time between this mix's handover and the last moment its stems are of use.
         var afterHandover = 0L
@@ -2097,9 +2097,11 @@ internal class EnginePlayer(
                 }
             }
             "SCRIPT_COMMITTED" -> if (v[2] == generation) {
+                // The engine commits a fraction of a second before the exit, not a commit lead before it.
                 if (lookaheadThroughMix) anchor?.let {
-                    mixEndsAtMs = SystemClock.elapsedRealtime() + it.overlapDurationMs +
-                        MixMachineConfig.DEFAULT.commitLeadMs(it.barDurationMs)
+                    val toExit = (it.frozenExitMs - (output?.source ?: 0L) / 48L)
+                        .coerceIn(0L, MixMachineConfig.DEFAULT.commitLeadMs(it.barDurationMs))
+                    mixEndsAtMs = SystemClock.elapsedRealtime() + toExit + it.overlapDurationMs
                 } else cancelLookaheadStems("commit")
                 aStemTargetOpen = false
                 committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null

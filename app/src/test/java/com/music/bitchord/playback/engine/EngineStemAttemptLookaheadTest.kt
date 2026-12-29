@@ -211,10 +211,11 @@ class EngineStemAttemptLookaheadTest {
                 r.setQuality("song1", TrackAnalysis.QUALITY_FULL)
                 r.setQuality("song2", TrackAnalysis.QUALITY_FULL)
                 r.seedStemTiming()
-                r.enableLookaheadStems(r.lookaheadPlan())
+                // The next exit leaves time for the second window after a first one held up to the commit.
+                r.enableLookaheadStems(r.lookaheadPlan(exitMs = 55_000L))
                 r.separator.gate.hold()
                 r.start()
-                r.player.seekTo(40_000)
+                r.player.seekTo(47_000)
                 r.await("lookahead stems to start, switch $on") { r.lookaheadActive() && r.separator.running.get() == 1 }
                 r.play("the commit") { r.count("SCRIPT_COMMITTED") > 0 }
                 if (!on) {
@@ -223,6 +224,9 @@ class EngineStemAttemptLookaheadTest {
                 }
                 assertTrue("the commit stopped the lookahead\n${r.dump()}", r.lookaheadActive())
                 assertEquals(1, r.separator.running.get())
+                val ends = EnginePlayer::class.java.getDeclaredField("mixEndsAtMs").apply { isAccessible = true }.get(r.player) as Long
+                val left = ends - android.os.SystemClock.elapsedRealtime()
+                assertTrue("a 2 s mix cannot have $left ms left at its commit", left in 1L..3_000L)
                 val calls = r.separator.calls.get()
                 r.separator.gate.release()
                 r.await("the second window during the mix") { r.separator.calls.get() > calls }
