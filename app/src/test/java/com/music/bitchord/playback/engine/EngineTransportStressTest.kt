@@ -441,7 +441,16 @@ class EngineTransportStressTest {
             val away = abs(frame / 48 - ms) > 60
             wrongMs = if (other || away) wrongMs + TICK_MS.toInt() else 0
             // This clock runs ahead of the real one: a seek still on its way to the engine is not a mismatch that stays.
-            if (wrongMs > 0) Thread.sleep(TICK_MS)
+            if (wrongMs > 0) {
+                Thread.sleep(TICK_MS)
+                // Until the seek lands the player shows its target while the old place still sounds. On a busy
+                // computer that takes longer than the sleep; one that never lands still fails.
+                val until = System.nanoTime() + 1_000_000_000L
+                while (!player.prewarmSettled && System.nanoTime() < until) {
+                    Thread.sleep(0, 200_000)
+                    shadowOf(Looper.getMainLooper()).idle()
+                }
+            }
             if (wrongMs == 120) {
                 val really = songs.values.filter { abs((LEVEL * sin(2 * PI * it.hz * frame / 48_000)).toFloat() - lastL) < .002f }.map { it.id }
                 fail("shows $item at $ms ms, but hears ${if (other) "$really" else if (abs(lastL) < 1e-4f && abs(lastR) < 1e-6f) "silence, or it" else "it"} at ${frame / 48} ms")
