@@ -617,7 +617,8 @@ class StemCache(
 
     companion object {
         private const val MAGIC = 0x42435354 // "BCST"
-        private const val VERSION = 3
+        /** 4: the stored residual is that of the audio; version 3 held the spectral one, which rejected good stems. */
+        private const val VERSION = 4
         private const val SUFFIX = ".stm"
         private const val HEADER_BYTES = 52L
         private const val CHUNK = 1 shl 15

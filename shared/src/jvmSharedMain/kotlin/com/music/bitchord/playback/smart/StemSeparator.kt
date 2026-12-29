@@ -39,7 +39,7 @@ interface StemEngine {
 class RawStems(
     val left: Array<FloatArray?>,
     val right: Array<FloatArray?>,
-    /** Spectral energy of (mixture - sum of raw estimates) / mixture energy. */
+    /** Spectral energy of (mixture - sum of raw estimates) / mixture energy, frame by frame. Diagnostic only: see [StemSeparator]. */
     val residualRatio: Double,
 )
 
@@ -321,9 +321,11 @@ class StemSeparator(
         val residualRight = StemMath.foldResidualIntoOther(
             right, outRight[StemKind.VOCALS], outRight[StemKind.DRUMS], outRight[StemKind.BASS], otherRight,
         )
-        val foldedResidual = 0.5 * (residualLeft + residualRight)
-        val worstResidual = maxOf(raw.residualRatio.coerceAtLeast(0.0), foldedResidual)
-        val confidence = confidenceFor(active.baseConfidence, raw.residualRatio, foldedResidual)
+        // Judged on the audio, not on the network's spectra ([RawStems.residualRatio]). SCNet's frames come out
+        // shaped like a Hann window: they sum to the song once overlapped (error 0.0004-0.002 on real songs), yet
+        // frame by frame they differ from its rectangular analysis by 0.88, which rejected every good separation.
+        val residual = 0.5 * (residualLeft + residualRight)
+        val confidence = confidenceFor(active.baseConfidence, residual)
         return StemSet(
             sampleRate = rate,
             frames = n,
@@ -332,7 +334,7 @@ class StemSeparator(
             right = outRight,
             stemCount = 4,
             confidence = confidence,
-            residualRatio = worstResidual,
+            residualRatio = residual,
         )
     }
 
@@ -408,9 +410,8 @@ class StemSeparator(
          * Network confidence scaled down when its raw estimates did not add up to the mixture
          * (spectral residual) or the time-domain fold had to move a lot of energy into OTHER.
          */
-        internal fun confidenceFor(base: Float, spectralResidual: Double, foldedResidual: Double): Float {
-            val worst = maxOf(spectralResidual.coerceAtLeast(0.0), foldedResidual.coerceAtLeast(0.0))
-            val factor = (1.0 - 2.0 * sqrt(worst)).coerceIn(0.3, 1.0)
+        internal fun confidenceFor(base: Float, residual: Double): Float {
+            val factor = (1.0 - 2.0 * sqrt(residual.coerceAtLeast(0.0))).coerceIn(0.3, 1.0)
             return (base * factor).toFloat()
         }
     }

@@ -130,13 +130,14 @@ class StemResidualContractTest {
         val rate = 8_000
         val (l, r) = region(2.0, rate)
 
-        // Spectral residual dominates the exact folded residual (0.0).
+        // SCNet on real songs: spectra 0.88 off frame by frame, audio exact. Only the audio counts.
         val spectral = assertNotNull(
-            separator(FixedEngine(rate, rawResidual = 0.1, otherGain = 0.1f))
+            separator(FixedEngine(rate, rawResidual = 0.88, otherGain = 0.1f))
                 .forTrack("spectral").separate(l, r, rate, 0.0),
         )
         assertEquals(4, spectral.stemCount)
-        assertEquals(0.1, spectral.residualRatio, 1e-9)
+        assertEquals(0.0, spectral.residualRatio, 1e-9)
+        assertFalse(spectral.shouldFallbackToErbUnmasker())
         assertTrue(maxMixtureError(spectral, l, r) < 1e-5)
 
         // Network OTHER omitted: fold moves 0.1 of dry into OTHER -> folded residual 0.01 wins.
@@ -148,7 +149,7 @@ class StemResidualContractTest {
         assertEquals(0.01, folded.residualRatio, 1e-6)
         assertTrue(maxMixtureError(folded, l, r) < 1e-5)
 
-        // Negative raw residual is coerced to 0.0 rather than poisoning the worst-of.
+        // A job without a spectral figure (-1) changes nothing either.
         val coerced = assertNotNull(
             separator(FixedEngine(rate, rawResidual = -1.0, otherGain = 0.1f))
                 .forTrack("coerced").separate(l, r, rate, 0.0),
