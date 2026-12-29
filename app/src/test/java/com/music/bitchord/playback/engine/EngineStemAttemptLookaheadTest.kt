@@ -1,8 +1,10 @@
 package com.music.bitchord.playback.engine
 
 import android.app.Application
+import com.music.bitchord.playback.djmix.DevOverrides
 import com.music.bitchord.playback.smart.StemPrepOutcome
 import com.music.bitchord.playback.smart.TrackAnalysis
+import io.mockk.every
 import io.mockk.unmockkAll
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -192,6 +194,75 @@ class EngineStemAttemptLookaheadTest {
             r.releaseAll()
             r.close()
             rig = null
+        }
+    }
+
+    /**
+     * M6, 29 Dec: separation stood still from every commit to the handover, about 37 s a song, and a short next song
+     * missed its stems by less. Behind its QA switch the next pair's work goes on; without it nothing changes.
+     */
+    @Test(timeout = 180_000)
+    fun nextPairWorksThroughTheMixOnlyBehindItsSwitch() {
+        for (on in listOf(false, true)) {
+            val r = StemAttemptRig()
+            try {
+                every { DevOverrides.qaStemsThroughMix() } returns on
+                r.dryWantsStems = false
+                r.setQuality("song1", TrackAnalysis.QUALITY_FULL)
+                r.setQuality("song2", TrackAnalysis.QUALITY_FULL)
+                r.seedStemTiming()
+                r.enableLookaheadStems(r.lookaheadPlan())
+                r.separator.gate.hold()
+                r.start()
+                r.player.seekTo(40_000)
+                r.await("lookahead stems to start, switch $on") { r.lookaheadActive() && r.separator.running.get() == 1 }
+                r.play("the commit") { r.count("SCRIPT_COMMITTED") > 0 }
+                if (!on) {
+                    r.await("the commit to stop the lookahead") { !r.lookaheadActive() && r.separator.running.get() == 0 }
+                    continue
+                }
+                assertTrue("the commit stopped the lookahead\n${r.dump()}", r.lookaheadActive())
+                assertEquals(1, r.separator.running.get())
+                val calls = r.separator.calls.get()
+                r.separator.gate.release()
+                r.await("the second window during the mix") { r.separator.calls.get() > calls }
+                assertEquals("the mix was already over", 0, r.count("HANDOVER"))
+                r.play("the handover") { r.count("HANDOVER") > 0 }
+                r.await("the lookahead to end with its mix") { !r.lookaheadActive() }
+            } finally {
+                r.separator.gate.release()
+                r.releaseAll()
+                r.close()
+                unmockkAll()
+            }
+        }
+    }
+
+    /** During a mix the app's memory limit holds as ever: no room, no separation. */
+    @Test(timeout = 120_000)
+    fun memoryLimitHoldsThroughTheMix() {
+        for ((pssKb, on, runs) in listOf(Triple(500_000L, true, false), Triple(250_000L, true, true), Triple(250_000L, false, false))) {
+            val r = StemAttemptRig(appPssKb = { pssKb })
+            try {
+                every { DevOverrides.qaStemsThroughMix() } returns on
+                val b = StemRigTapes.songs.getValue("song1")
+                val c = StemRigTapes.songs.getValue("song2")
+                r.showPlaying("song0")
+                r.lane.onStemGeneration(7L)
+                r.lane.onStemCommit("song0", b.id, 7L)
+                val outcome = runBlocking(Dispatchers.Default) {
+                    withTimeoutOrNull(if (runs) 20_000L else 2_000L) {
+                        r.lane.prepareLookaheadStems(b, c, (40.0 to 50.0) to (0.0 to 10.0), { true }, remainingMs = { 600_000L })
+                    }
+                }
+                val what = "PSS $pssKb KB, switch $on"
+                assertEquals(what, if (runs) StemPrepOutcome.READY else null, outcome)
+                assertEquals(what, if (runs) 2 else 0, r.separator.calls.get())
+            } finally {
+                r.releaseAll()
+                r.close()
+                unmockkAll()
+            }
         }
     }
 }

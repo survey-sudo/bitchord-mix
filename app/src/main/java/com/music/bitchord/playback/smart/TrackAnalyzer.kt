@@ -920,7 +920,8 @@ class TrackAnalyzer(
         }
         val pending = listOfNotNull(window(b, windows.first), window(c, windows.second))
         if (pending.isEmpty()) return StemPrepOutcome.INCOMPLETE
-        val token = stemSchedule.beginPrefetch(b.id to c.id)
+        val token = stemSchedule.beginPrefetch(b.id to c.id,
+            throughMix = com.music.bitchord.playback.djmix.DevOverrides.qaStemsThroughMix())
         val memoryGeneration = stemMemoryGeneration.get()
         val outcome = runStemWindows(
             b.id, c.id, 48_000, pending, memoryGeneration, fourStemWanted(background = true),

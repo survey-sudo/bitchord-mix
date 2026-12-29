@@ -33,6 +33,7 @@ import com.music.bitchord.djmix.core.machine.MixMachineConfig
 import com.music.bitchord.playback.CrossfadeController
 import com.music.bitchord.playback.DirectSourceGate
 import com.music.bitchord.playback.audio.DspChain
+import com.music.bitchord.playback.djmix.DevOverrides
 import com.music.bitchord.playback.djmix.EngineMixReceipt
 import com.music.bitchord.playback.djmix.EngineSeekAssets
 import com.music.bitchord.playback.djmix.PairPreparer
@@ -1213,6 +1214,10 @@ internal class EnginePlayer(
         followingEntry = null
     }
 
+    /** The running lookahead goes on through this mix, up to [mixEndsAtMs] (elapsed realtime, known from the commit on). */
+    private var lookaheadThroughMix = false
+    @Volatile private var mixEndsAtMs: Long? = null
+
     private fun cancelLookaheadStems(reason: String) {
         val job = lookaheadStems ?: return
         if (job.isActive) {
@@ -1280,26 +1285,36 @@ internal class EnginePlayer(
         val bAsset = b.asset
         val cAsset = cTape.asset
         val stop = AtomicReference<String?>(null)
+        val throughMix = DevOverrides.qaStemsThroughMix()
+        lookaheadThroughMix = throughMix
+        mixEndsAtMs = null
         fun stillWanted(): Boolean {
-            if (closed || generation != gen || epoch != epochToken || committed || fading) return false
+            if (closed || generation != gen || epoch != epochToken || committed && !throughMix || fading) return false
             if (stop.get() != null) return false
             if (!enabled() || !analyzer.stemsEnabled()) return false
             if (active !== aRef || incoming !== bRef) return false
             if (followingEntry !== cEntry || followingTape !== cRef) return false
             if (anchor !== plan) return false
-            if ((output?.source ?: Long.MAX_VALUE) / 48L >= commitAtMs) return false
+            if (!throughMix && (output?.source ?: Long.MAX_VALUE) / 48L >= commitAtMs) return false
             return true
         }
         fun unwanted(): String? = stop.get() ?: when {
             generation != gen || epoch != epochToken -> "superseded"
-            committed -> "commit"
+            committed && !throughMix -> "commit"
             fading -> "fallback"
             !enabled() -> "automix_off"
             !analyzer.stemsEnabled() -> "stems_off"
             anchor !== plan -> "anchor_changed"
             else -> if (stillWanted()) null else "pair_changed"
         }
-        val remaining = { (commitAtMs - (out.source / 48L)).coerceAtLeast(0L) }
+        // Up to the commit; with [throughMix] up to the handover. The mix runs in wall time, so a pause makes this too small,
+        // never too large.
+        val mixMs = plan.frozenExitMs - commitAtMs + plan.overlapDurationMs
+        val remaining = {
+            val ends = mixEndsAtMs
+            if (ends != null) (ends - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+            else (commitAtMs - (out.source / 48L)).coerceAtLeast(0L) + if (throughMix) mixMs else 0L
+        }
         // B's own time between this mix's handover and the last moment its stems are of use.
         var afterHandover = 0L
         lookaheadAnchorKey = gen to plan.planId
@@ -1353,7 +1368,7 @@ internal class EnginePlayer(
                     "inStartSec" to windows.second?.first, "inEndSec" to windows.second?.second,
                     "estimateMs" to estimateMs,
                     "secondsToCommit" to remaining() / 1000.0,
-                    "secondsAfterHandover" to afterHandover / 1000.0,
+                    "secondsAfterHandover" to afterHandover / 1000.0, "throughMix" to throughMix,
                 ))
                 val outcome = withContext(Dispatchers.Default) {
                     analyzer.prepareLookaheadStems(
@@ -2082,7 +2097,10 @@ internal class EnginePlayer(
                 }
             }
             "SCRIPT_COMMITTED" -> if (v[2] == generation) {
-                cancelLookaheadStems("commit")
+                if (lookaheadThroughMix) anchor?.let {
+                    mixEndsAtMs = SystemClock.elapsedRealtime() + it.overlapDurationMs +
+                        MixMachineConfig.DEFAULT.commitLeadMs(it.barDurationMs)
+                } else cancelLookaheadStems("commit")
                 aStemTargetOpen = false
                 committed = true; seekAssets = null; pendingStemMix = null; pendingReplan = null
                 // Wave 6 schedule gate: this attempt's stem purpose ends at commit,
@@ -2091,7 +2109,7 @@ internal class EnginePlayer(
                 active?.let { a -> incoming?.let { b -> analyzer.onStemCommit(a.id, b.id, v[2]) } }
             }
             "SCRIPT_STARTED" -> if (v[2] == generation) {
-                cancelLookaheadStems("started")
+                if (!lookaheadThroughMix) cancelLookaheadStems("started")
                 aStemTargetOpen = false
                 active?.let { a -> incoming?.let { b -> analyzer.onStemAttemptClosed(a.id, b.id, v[2]) } }
             }

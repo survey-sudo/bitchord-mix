@@ -106,6 +106,19 @@ class StemScheduleGateTest {
     }
 
     @Test
+    fun onlyThroughMixWorkPassesTheCommitHoldAndItsOwnTargetStillWins() {
+        val s = StemSchedule()
+        target(s, gen = 5L)
+        s.onCommit(pair, generation = 5L)
+        val held = s.beginPrefetch(nextPair)
+        val through = s.beginPrefetch(nextPair, throughMix = true)
+        assertEquals(StemGateDecision.STOP_COMMIT_HANDOVER, s.decide(StemPurpose.PREFETCH, held, null, null))
+        assertEquals(StemGateDecision.RUN, s.decide(StemPurpose.PREFETCH, through, null, null))
+        target(s, nextPair, gen = 6L)
+        assertEquals(StemGateDecision.STOP_PURPOSE_SUPERSEDED, s.decide(StemPurpose.PREFETCH, through, null, null))
+    }
+
+    @Test
     fun commitHoldExpiresOnEveryExitPath() {
         fun scenario(exit: (StemSchedule) -> Unit, expected: StemGateDecision) {
             val s = StemSchedule()

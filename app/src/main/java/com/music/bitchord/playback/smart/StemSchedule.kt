@@ -59,6 +59,8 @@ internal data class StemToken(
     val pair: Pair<String, String>,
     val generation: Long,
     val seq: Long,
+    /** Work for the pair after this one that goes on while the mix plays: the commit→handover hold does not apply. */
+    val throughMix: Boolean = false,
 )
 
 /**
@@ -238,8 +240,8 @@ internal class StemSchedule(val timings: StemTimingTracker = StemTimingTracker()
 
     /** Prefetch identity: snapshots the latest generation seen for the pair. */
     @Synchronized
-    fun beginPrefetch(pair: Pair<String, String>): StemToken =
-        StemToken(pair, latestGeneration, ++seqCounter)
+    fun beginPrefetch(pair: Pair<String, String>, throughMix: Boolean = false): StemToken =
+        StemToken(pair, latestGeneration, ++seqCounter, throughMix)
 
     /** This attempt missed (any reason, incl. superseded): closes only itself, never a newer target of its generation. */
     @Synchronized
@@ -425,7 +427,7 @@ internal class StemSchedule(val timings: StemTimingTracker = StemTimingTracker()
             return StemGateDecision.STOP_PAIR_CLOSED
         }
         val committed = commitGeneration
-        if (committed != null && token.generation >= committed) return StemGateDecision.STOP_COMMIT_HANDOVER
+        if (committed != null && token.generation >= committed && !token.throughMix) return StemGateDecision.STOP_COMMIT_HANDOVER
         val target = activeTarget
         if (target != null && target.pair == token.pair) {
             return StemGateDecision.STOP_PURPOSE_SUPERSEDED

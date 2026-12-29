@@ -34,5 +34,7 @@ class QaScnetGuardOverrideTest {
         // No dev_overrides.json is registered in unit tests: the guard stays on.
         assertFalse(DevOverrides.qaScnetGuardOff())
         assertFalse(DevOverrides.snapshot().qaScnetGuardOff)
+        assertFalse(DevOverrides.qaStemsThroughMix())
+        assertFalse(DevOverrides.snapshot().qaStemsThroughMix)
     }
 }

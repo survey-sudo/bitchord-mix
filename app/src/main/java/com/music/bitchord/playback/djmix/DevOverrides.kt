@@ -31,6 +31,8 @@ object DevOverrides {
         val stemsEnabledOverride: Boolean? = null,
         /** QA-only: lets a test build run fresh CPU SCNet past the memory budget guard. */
         val qaScnetGuardOff: Boolean = false,
+        /** QA-only: the next pair's stems are worked on through a playing mix. Off until a phone run clears the audio path. */
+        val qaStemsThroughMix: Boolean = false,
     )
 
     /**
@@ -48,6 +50,13 @@ object DevOverrides {
         if (!qaOverrideAllowed(BuildConfig.DEBUG, BuildConfig.FLAVOR)) return false
         refreshIfNeeded(force = false)
         return cached.qaScnetGuardOff
+    }
+
+    /** Same rule as [qaScnetGuardOff]: never true in a build that ships. */
+    fun qaStemsThroughMix(): Boolean {
+        if (!qaOverrideAllowed(BuildConfig.DEBUG, BuildConfig.FLAVOR)) return false
+        refreshIfNeeded(force = false)
+        return cached.qaStemsThroughMix
     }
 
     @Volatile private var dir: File? = null
@@ -101,6 +110,7 @@ object DevOverrides {
                     json.optBoolean("stemsEnabled")
                 } else null,
                 qaScnetGuardOff = json.optBoolean("qaScnetGuardOff", false),
+                qaStemsThroughMix = json.optBoolean("qaStemsThroughMix", false),
             )
         }
     }
