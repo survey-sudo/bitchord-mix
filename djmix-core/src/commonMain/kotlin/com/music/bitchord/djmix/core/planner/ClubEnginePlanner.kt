@@ -723,6 +723,8 @@ internal object ClubEnginePlanner {
         }
         val songA = SongPulse(out.beatsMs, out.bpm)
         val songB = SongPulse(incoming.beatsMs, incoming.bpm)
+        val lagRequest = if (relaxed) request.copy(outTrack = out.copy(beatsMs = songA.throughBreaks()),
+            inTrack = incoming.copy(beatsMs = songB.throughBreaks())) else request
         val inBeatSec = 60.0 / incoming.bpm
         val trim = (out.loudSectionP90Lufs - incoming.loudSectionP90Lufs).takeIf { it.isFinite() }?.coerceIn(-9f, 9f) ?: 0f
         val exitFloor = maxOf(request.positionMs + TrackSignalOps.MIN_COMMIT_LEAD_MS, request.minExitMs ?: 0,
@@ -988,7 +990,8 @@ internal object ClubEnginePlanner {
                     // from the first beats to the last — isolated stray detections pass,
                     // a bar of drifting kicks does not. Looped moves keep the maximum even
                     // when relaxed: the same slice beats repeat every cycle.
-                    val signedLags = AcousticMixVerifier.gridKickLags(request, frozen)
+                    // The relaxed pass also plays through a break the detector lost (see SongPulse.throughBreaks).
+                    val signedLags = AcousticMixVerifier.gridKickLags(lagRequest, frozen)
                     val lagRefused = if (!relaxed || looping) {
                         signedLags.maxOfOrNull { abs(it) }?.let { it > limit } == true
                     } else {

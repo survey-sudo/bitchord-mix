@@ -175,6 +175,23 @@ class MarriedBlendTest {
             strict, shortWinner(), mapOf("bothAudibleBars" to 0.41)))
     }
 
+    /** M6, the same pair: in A's break the grid was filled with beats sliding off the line and back; the song never slowed. */
+    @Test fun aBreakTheDetectorLostDoesNotCostTheStandIn() {
+        val a = track("a", 93.0)
+        val from = a.beatsMs.size * 3 / 4
+        val slide = listOf(8, 15, 22, 28, 27, 40, 53, 45, 23)
+        val lost = a.copy(beatsMs = a.beatsMs.mapIndexed { i, ms -> ms - (slide.getOrNull(i - from) ?: 0) })
+        val line = SongPulse(lost.beatsMs, 93.0).throughBreaks()
+        assertEquals(a.beatsMs.size, line.size)
+        assertTrue(line.zip(a.beatsMs).all { (x, y) -> kotlin.math.abs(x - y) <= 5 })
+        // Coming back off the line is a real change and stays as found.
+        val moved = a.beatsMs.mapIndexed { i, ms -> if (i >= a.beatsMs.size - 20) ms + 200 else ms }
+        assertEquals(moved, SongPulse(moved, 93.0).throughBreaks())
+        val request = PlannerRequest(1, lost, track("b", 107.0), djLevel = DjLevel.CLUB, positionMs = 20_000)
+        assertTrue(ClubEnginePlanner.generateCandidates(request, BuiltInRecipeCatalog.entries, relaxedMarried = true)
+            .candidates.any { it.choreography?.craft?.move == CraftMove.MARRIED })
+    }
+
     private fun shortWinner(): TransitionPlanV1 = TransitionPlanV1(
         planId = "short-swap", generation = 1, outTrackId = "a", inTrackId = "b",
         djLevel = DjLevel.FESTIVAL, geometry = TransitionGeometry.STRAIGHT,

@@ -4,6 +4,7 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * The beat a song keeps, for blends that hold two songs together for many bars.
@@ -48,6 +49,33 @@ internal class SongPulse(private val beatsMs: List<Long>, private val bpm: Doubl
                 .let { it !in found || it + 1 !in found }
         }
     } ?: beatsMs
+
+    /**
+     * The beats with a break played through: where the drums stop, detection wanders or fills in guesses that slide off
+     * the beat, and then lands back on the very line it left. A song that does that never changed its speed, so between
+     * two long stretches on the line the line itself is the beat. A song that comes back anywhere else is left as found.
+     */
+    fun throughBreaks(): List<Long> {
+        val line = song ?: return beatsMs
+        val stretches = mutableListOf<IntRange>()
+        var from = 0
+        for (i in 0..single.size) {
+            if (i < single.size && line.stray(single[i]) <= ON_LINE_MS) continue
+            if (i - from >= STRETCH_BEATS) stretches += from until i
+            from = i + 1
+        }
+        if (stretches.isEmpty()) return beatsMs
+        val beats = single.subList(0, stretches.first().last + 1).toMutableList()
+        for ((before, after) in stretches.zipWithNext()) {
+            val leaves = line.nearest(single[before.last])
+            val missing = ((line.nearest(single[after.first]) - leaves) / line.beatMs).roundToInt() - 1
+            if (missing in 1..MAX_BREAK_BEATS) for (n in 1..missing) beats += (leaves + n * line.beatMs).roundToLong()
+            else beats += single.subList(before.last + 1, after.first)
+            beats += single.subList(after.first, after.last + 1)
+        }
+        beats += single.subList(stretches.last().last + 1, single.size)
+        return beats
+    }
 
     fun at(atMs: Long, fromMs: Long, toMs: Long): At {
         val near = single.filter { it in fromMs..toMs }
@@ -146,6 +174,10 @@ internal class SongPulse(private val beatsMs: List<Long>, private val bpm: Doubl
         const val MAX_STRAY_MS = 30.0
         /** Share of a beat within which a detection is still that beat, early or late. */
         const val MAX_FOUND_STRAY = .15
+        /** On the line for [throughBreaks], for at least [STRETCH_BEATS] in a row on both sides of the break. */
+        const val ON_LINE_MS = 10.0
+        const val STRETCH_BEATS = 8
+        const val MAX_BREAK_BEATS = 32
         const val HELD_SHARE = .8
         const val SONG_SHARE = .8
         const val MIN_BEATS = 8
