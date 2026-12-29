@@ -67,9 +67,9 @@ object PairPlanner {
         val pool = ClubEnginePlanner.candidatePool(request, catalog, trace)
         val ranked = MaestroJointRanker.rankWithEvidence(pool.request, pool.candidates, limit, trace,
             pool.counterfactual, pool.readinessLabel)?.withEvidence().orEmpty()
-        // Second pass, only for the abrupt wide-tempo swap: strict beat evidence runs first
+        // Second pass, only for the abrupt swap at a tempo gap a married blend can bridge: strict beat evidence runs first
         // and is unchanged for every other pair. When it yields no MARRIED candidate at all
-        // and the winner is an unearned sub-two-bar swap at a wide tempo gap, one relaxed
+        // and the winner is an unearned sub-two-bar swap, one relaxed
         // married search may stand in for that swap alone. Ordinary pairs pay only the
         // trigger checks (one gap computation and a parts lookup); the extra generation
         // runs only on trigger pairs, so planning time there is unchanged elsewhere.
@@ -92,7 +92,7 @@ object PairPlanner {
 
     /**
      * Relaxed-evidence MARRIED candidates to stand in for an unearned short swap, or null
-     * when no stand-in applies. All of: wide tempo tier (folded log gap in (0.16, 0.287]);
+     * when no stand-in applies. All of: tempos one straight line can bridge (folded log gap up to 0.287);
      * the strict-evidence pool contains no MARRIED candidate at all; the current winner is
      * heard together with the other song for under two bars and has no earned reason
      * (verified drop, natural fade, hook build, prepared stems). A stand-in therefore can
@@ -106,8 +106,7 @@ object PairPlanner {
         winner: TransitionPlanV1,
         winnerParts: Map<String, Double>,
     ): List<TransitionPlanV1>? {
-        val gap = MarriedTiming.gap(request.outTrack.bpm, request.inTrack.bpm) ?: return null
-        if (gap <= MarriedTiming.STANDARD_GAP) return null
+        MarriedTiming.gap(request.outTrack.bpm, request.inTrack.bpm) ?: return null
         if ((winnerParts["bothAudibleBars"] ?: 0.0) >= 2.0) return null
         if (MaestroJointRanker.earnedShortSwap(winner, winnerParts)) return null
         if (strictCandidates.any { it.choreography?.craft?.move == CraftMove.MARRIED }) return null

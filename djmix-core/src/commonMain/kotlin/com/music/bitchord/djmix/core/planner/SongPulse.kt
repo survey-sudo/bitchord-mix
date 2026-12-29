@@ -35,8 +35,22 @@ internal class SongPulse(private val beatsMs: List<Long>, private val bpm: Doubl
     private val nominal = 60_000 / bpm
     private val song: Line? = wholeSong()
 
+    /**
+     * Beats without the doubled ones: a detection between two beats of the line, where both of those were found too.
+     * In a break the detector often hears the off-beats as well. The song keeps its beat all the same, and nothing
+     * plays by the extra ones.
+     */
+    private val single: List<Long> = song?.let { line ->
+        fun number(at: Long) = ((at - line.originMs) / line.beatMs).roundToInt()
+        val found = beatsMs.filter { line.stray(it) <= MAX_FOUND_STRAY * line.beatMs }.mapTo(HashSet(), ::number)
+        beatsMs.filter { at ->
+            line.stray(at) <= MAX_FOUND_STRAY * line.beatMs || floor((at - line.originMs) / line.beatMs).toInt()
+                .let { it !in found || it + 1 !in found }
+        }
+    } ?: beatsMs
+
     fun at(atMs: Long, fromMs: Long, toMs: Long): At {
-        val near = beatsMs.filter { it in fromMs..toMs }
+        val near = single.filter { it in fromMs..toMs }
         if (song != null) {
             val held = near.count { song.stray(it) <= MAX_STRAY_MS }
             val evidence = when {
@@ -130,6 +144,8 @@ internal class SongPulse(private val beatsMs: List<Long>, private val bpm: Doubl
     private companion object {
         /** Two attacks further apart than this are heard as two. */
         const val MAX_STRAY_MS = 30.0
+        /** Share of a beat within which a detection is still that beat, early or late. */
+        const val MAX_FOUND_STRAY = .15
         const val HELD_SHARE = .8
         const val SONG_SHARE = .8
         const val MIN_BEATS = 8

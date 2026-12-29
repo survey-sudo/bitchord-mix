@@ -143,6 +143,20 @@ class MarriedBlendTest {
             request, BuiltInRecipeCatalog.entries, withMarried, winner, mapOf("bothAudibleBars" to 0.41)))
     }
 
+    /** M6, love nwantiti > Mamma Mia (93 > 107 BPM): off-beats heard as extra beats in A's break cost the pair its blend. */
+    @Test fun doubledBeatsDoNotCostAMarriedBlend() {
+        val out = track("a", 93.0)
+        val from = out.beatsMs.size * 3 / 4
+        val doubled = out.copy(beatsMs = out.beatsMs.flatMapIndexed { i, ms ->
+            if (i in from..from + 10 && i < out.beatsMs.lastIndex) listOf(ms, (ms + out.beatsMs[i + 1]) / 2) else listOf(ms)
+        })
+        fun married(a: TrackAnalysisV3) = ClubEnginePlanner.generateCandidates(PlannerRequest(1, a, track("b", 107.0),
+            djLevel = DjLevel.CLUB, positionMs = 20_000), BuiltInRecipeCatalog.entries).candidates
+            .filter { it.choreography?.craft?.move == CraftMove.MARRIED }.map { it.frozenExitMs to it.frozenEntryMs }
+        assertTrue(married(out).isNotEmpty())
+        assertEquals(married(out), married(doubled))
+    }
+
     /**
      * Same steady line, but strays in runs of five beats (about a bar) every 32 beats:
      * percentile evidence alone passes, yet the relaxed evidence must still refuse —
