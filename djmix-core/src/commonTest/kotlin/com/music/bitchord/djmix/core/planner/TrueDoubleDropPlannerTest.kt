@@ -282,5 +282,10 @@ class TrueDoubleDropPlannerTest {
             assertEquals(festival.frozenExitMs to festival.frozenEntryMs, club.frozenExitMs to club.frozenEntryMs)
         }
         assertEquals(null, at(DjLevel.SUBTLE, 20), "a calm set keeps the ordinary opening window")
+        // Both drops land, but A's beats then sit half a tenth of a second off: not a mix AUTO should reach for.
+        val late = track("a", 120.0, payoffBar = 90).let { a ->
+            a.copy(beatsMs = a.beatsMs.map { if (it > a.downbeatsMs[90] + 1_000) it + 50 else it }) }
+        assertEquals(null, doubleDrop(request(out = late, incoming = track("b", 126.0, payoffBar = 33))
+            .copy(djLevel = DjLevel.CLUB, mixEnergy = 60)), "beats 50 ms apart")
     }
 }

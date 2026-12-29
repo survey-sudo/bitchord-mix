@@ -2508,6 +2508,13 @@ internal object ClubEnginePlanner {
             val placed = harmonicAndBass(request, safePlan, localMove, swap, planRelease)
                 ?.let { arrangeMuffle(it, context) }
                 ?.let { stampAudibleExposure(it, request, baseInFloor, incomingBar) } ?: continue
+            // The deeper reach below Festival takes the slot from a blend that holds its beat, so it has to hold it as
+            // well: s04 > tiwycf lands both drops and then runs 40-60 ms apart to the end. Festival keeps its choice.
+            if (trueDD && cue > entryCueCeiling && request.djLevel != DjLevel.FESTIVAL) {
+                val lags = AcousticMixVerifier.gridKickLags(request, placed).map { abs(it) }.sorted()
+                val most = lags.getOrNull(((lags.size - 1) * .8).toInt())
+                if (most == null || most > MARRIED_MAX_JITTER_MS) continue
+            }
             // A long native hold may span a real outgoing breakdown or fade.
             // Try the next shorter phrase here, rather than spending every
             // placement attempt on eight bars that cannot carry their energy.
