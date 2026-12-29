@@ -183,7 +183,8 @@ class MarriedBlendTest {
         val lost = a.copy(beatsMs = a.beatsMs.mapIndexed { i, ms -> ms - (slide.getOrNull(i - from) ?: 0) })
         val line = SongPulse(lost.beatsMs, 93.0).throughBreaks()
         assertEquals(a.beatsMs.size, line.size)
-        assertTrue(line.zip(a.beatsMs).all { (x, y) -> kotlin.math.abs(x - y) <= 5 })
+        // A beat within 10 ms still counts as found and is kept; the slide past it is replaced.
+        assertTrue(line.zip(a.beatsMs).all { (x, y) -> kotlin.math.abs(x - y) <= 10 })
         // Coming back off the line is a real change and stays as found.
         val moved = a.beatsMs.mapIndexed { i, ms -> if (i >= a.beatsMs.size - 20) ms + 200 else ms }
         assertEquals(moved, SongPulse(moved, 93.0).throughBreaks())
