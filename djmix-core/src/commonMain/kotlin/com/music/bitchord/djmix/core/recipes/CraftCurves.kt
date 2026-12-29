@@ -24,6 +24,8 @@ internal data class CraftTiming(
     val bar: Double,
     val clock: BlendTempoClock? = null,
     val loopStart: Double = 0.0,
+    /** The prepared vocal stems already keep the two voices apart: B's waits for A's to finish. */
+    val voicesApart: Boolean = false,
 )
 
 /**
@@ -240,7 +242,8 @@ internal object CraftCurves {
             value = if (time <= t.strike) value
                 else .85 * (1.0 - ease(((time - t.strike) / (carry * CARRY_OPEN_FRACTION)).coerceIn(0.0, 1.0)))
         }
-        if (craft.mask.vocalClash && kind == Vc109LaneKind.LR4_HIGH_MID_GAIN && time >= t.strike) {
+        // With the voices apart, thinning A here would only silence the song that is meant to carry on under B.
+        if (craft.mask.vocalClash && !t.voicesApart && kind == Vc109LaneKind.LR4_HIGH_MID_GAIN && time >= t.strike) {
             val weight = ease(((time - t.strike) / t.beat.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0)) * fg.both(time)
             if (weight > 0.0) value *= 10.0.pow(VOCAL_DIP_DB * weight / 20.0)
         }
@@ -416,7 +419,8 @@ internal object CraftCurves {
                 // Deck A's carry low-pass concentrates energy near 150-400 Hz, so retire its low-mid
                 // with its bass at landing. Deck B keeps its low-mid body during tease; LR4Isolator's
                 // low-cut sub-kill removes the <150 Hz crossover skirt without hollowing 350-650 Hz.
-                val share = if (deck == DeckTarget.OUT && kind == Vc109LaneKind.LR4_LOW_MID_GAIN)
+                // With the voices apart A keeps it: it is the body of the voice that finishes over B.
+                val share = if (deck == DeckTarget.OUT && kind == Vc109LaneKind.LR4_LOW_MID_GAIN && !t.voicesApart)
                     bassShare(deck, time, t, craft) else 1.0
                 time to (value * share).toFloat()
             }, t.release)
@@ -578,7 +582,7 @@ internal object CraftCurves {
                 clean(pts, t.release)
             } else clean(times.map { time ->
                 var hz = aLowPassBase(time, t, craft)
-                if (craft.mask.vocalClash && time >= t.strike) {
+                if (craft.mask.vocalClash && !t.voicesApart && time >= t.strike) {
                     val weight = ease(((time - t.strike) / t.beat.coerceAtLeast(1e-9)).coerceIn(0.0, 1.0)) *
                         fg.both(time)
                     if (weight > 0.0) {

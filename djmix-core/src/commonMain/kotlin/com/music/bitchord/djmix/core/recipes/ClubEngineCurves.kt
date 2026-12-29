@@ -1,5 +1,6 @@
 package com.music.bitchord.djmix.core.recipes
 
+import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.BlendTempoClock
 import com.music.bitchord.djmix.core.contracts.CraftBlend
 import com.music.bitchord.djmix.core.contracts.CraftMove
@@ -56,7 +57,10 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         ?: (approach + (release - approach) * .75)
     val beat = plan.barDurationMs / 4000.0
     private val craftTiming = CraftTiming(strike, release, beat, plan.barDurationMs / 1000.0, BlendTempoClock.from(plan),
-        loopStart = move.outgoingLoopStartMixSec ?: 0.0)
+        loopStart = move.outgoingLoopStartMixSec ?: 0.0,
+        voicesApart = move.craft?.move == CraftMove.MARRIED && plan.recipeParams["craftVocalDuck"] == 1.0 &&
+            move.vocalFinishOffsetMs != null && move.incomingVocalDelayMs >= move.vocalFinishOffsetMs &&
+            DeckTarget.entries.all { deck -> plan.requiredStems.any { it.deck == deck && it.stem == StemKind.VOCALS } })
     val craftOutgoingFilter: EnvelopeKind? get() = craft?.let {
         CraftCurves.filter(DeckTarget.OUT, craftTiming, it, move.vocalForeground)?.kind
     }

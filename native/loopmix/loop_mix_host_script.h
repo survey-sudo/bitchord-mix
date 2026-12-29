@@ -853,6 +853,11 @@ bool parseVc108Rack(const JsonVal& root, bitchord::loopmix::Vc108RackSettings& c
       !frame(*node,"handoverFrame",config.handoverFrame) ||
       !frame(*node,"dryReleaseFrame",config.dryReleaseFrame) ||
       !frame(*node,"vocalReleaseEndFrame",config.vocalReleaseEndFrame)) return false;
+  // A frozen script names its decks "outgoing" and "incoming". Reading it as is would drop every filter and band
+  // lane without a word, and render a mix the phone never plays.
+  if (!node->get("decks") && (node->get("outgoing") || node->get("incoming"))) {
+    err = "vc108Rack has outgoing/incoming but no decks: convert it with hostRack first"; return false;
+  }
   if (const auto* decks = node->get("decks")) {
     if (decks->kind != JsonVal::J_ARR || decks->arr.size() != 2) {
       err = "vc108Rack.decks must contain [OUT, IN]"; return false;

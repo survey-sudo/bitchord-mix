@@ -242,6 +242,10 @@ object AuditionPlanDriver {
         val compiled = requireOk(RecipeInterpreter.compileFrozen(frozenRecipe, plan, geometry, outRegion, inRegion, stems, noStem), "compileFrozen")
         val guarded = requireOk(ScriptExecutionGuard.validateFrozen(compiled, plan), "canonical execution guard")
         val script = Json.parseToJsonElement(auditionJson.encodeToString(TransitionScriptV1.serializer(), guarded)).jsonObject.toMutableMap()
+        // The host renderer reads the rack by deck; without this it cannot play the filters and band lanes.
+        guarded.vc108Rack?.let { rack ->
+            script["vc108Rack"] = JsonObject(script.getValue("vc108Rack").jsonObject + ("decks" to Vc108AuditionCli.hostRack(rack).getValue("decks")))
+        }
         script["engine"] = JsonPrimitive(ENGINE_VERSION); script["recipeId"] = JsonPrimitive(plan.recipeId)
         script["djLevel"] = JsonPrimitive(style.name); script["stemMode"] = JsonPrimitive(if (noStem) "no-stem" else "scnet")
         script["provenance"] = JsonPrimitive(if (playback != null) "playback-frozen-geometry/core-compileFrozen; host PCM identity verified"

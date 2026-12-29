@@ -2,6 +2,7 @@ package com.music.bitchord.djmix.core.recipes
 
 import com.music.bitchord.djmix.core.contracts.CraftBlend
 import com.music.bitchord.djmix.core.contracts.CraftMove
+import com.music.bitchord.djmix.core.contracts.DeckStemRequirement
 import com.music.bitchord.djmix.core.contracts.DeckTarget
 import com.music.bitchord.djmix.core.contracts.DjLevel
 import com.music.bitchord.djmix.core.contracts.DjTechnique
@@ -10,6 +11,7 @@ import com.music.bitchord.djmix.core.contracts.EnvelopeLane
 import com.music.bitchord.djmix.core.contracts.AnalysisLevel
 import com.music.bitchord.djmix.core.contracts.CraftFeaturesV1
 import com.music.bitchord.djmix.core.contracts.MixOutcome
+import com.music.bitchord.djmix.core.contracts.StemKind
 import com.music.bitchord.djmix.core.contracts.TeaseMask
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
@@ -57,6 +59,23 @@ class CraftCurvesTest {
             recipeParams = mapOf("clubEngine" to 1.0) + params,
             choreography = Vc108Choreography(DjTechnique.PHRASE_BLEND, bassSwap = true, beatMatched = true, craft = craft),
         )
+    }
+
+    /** M6, BHYT > Break It: A was thinned away at the landing though B's voice waited for A's to finish. */
+    @Test fun aCarriesOnWhereTheStemsKeepTheVoicesApart() {
+        val dry = plan(8, 4, 149.0, CraftBlend(CraftMove.MARRIED, 8, 4, TeaseMask(vocalClash = true)))
+        val finish = dry.swapDownbeatMs + 2_900
+        val apart = dry.copy(recipeParams = dry.recipeParams + ("craftVocalDuck" to 1.0),
+            requiredStems = DeckTarget.entries.map { DeckStemRequirement(it, StemKind.VOCALS) }.toSet(),
+            choreography = dry.choreography!!.copy(vocalFinishOffsetMs = finish, incomingVocalDelayMs = finish))
+        val clash = apart.copy(choreography = apart.choreography!!.copy(incomingVocalDelayMs = 0))
+        val t = dry.swapDownbeatMs / 1000.0 + 1.0
+        fun heard(p: TransitionPlanV1) = bands(ClubEngineCurves(p, p.choreography!!), DeckTarget.OUT).let { lanes ->
+            at(lanes.getValue(Vc109LaneKind.LR4_LOW_MID_GAIN), t) to at(lanes.getValue(Vc109LaneKind.LR4_HIGH_MID_GAIN), t)
+        }
+        assertTrue(heard(apart).first > .7 && heard(apart).second > .7, "${heard(apart)}")
+        assertEquals(heard(dry), heard(clash))
+        assertTrue(heard(dry).first < .01 && heard(dry).second < .4, "${heard(dry)}")
     }
 
     private fun at(lane: Vc109AutomationLane, t: Double): Double {
