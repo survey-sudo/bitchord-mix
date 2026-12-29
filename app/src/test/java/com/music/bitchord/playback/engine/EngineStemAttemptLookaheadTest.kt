@@ -4,11 +4,13 @@ import android.app.Application
 import com.music.bitchord.playback.smart.StemPrepOutcome
 import com.music.bitchord.playback.smart.TrackAnalysis
 import io.mockk.unmockkAll
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -153,9 +155,8 @@ class EngineStemAttemptLookaheadTest {
     /** Coverage landing behind a fresh-work memory wait must release the live target immediately. */
     @Test(timeout = 120_000)
     fun targetRechecksCoverageThatArrivesDuringMemoryWait() {
-        val pssKb = AtomicLong(500_000L)
-        val pssReads = AtomicInteger()
-        val r = StemAttemptRig(appPssKb = { pssReads.incrementAndGet(); pssKb.get() }).also { rig = it }
+        val memoryGate = CompletableDeferred<Unit>()
+        val r = StemAttemptRig(appPssKb = { memoryGate.complete(Unit); 500_000L }).also { rig = it }
         try {
             val a = StemRigTapes.songs.getValue("song1")
             val b = StemRigTapes.songs.getValue("song2")
@@ -163,30 +164,30 @@ class EngineStemAttemptLookaheadTest {
             val incoming = 0.0 to 10.0
             r.showPlaying(a.id)
             val token = r.lane.onStemTargetIssued(a.id, b.id, 100L)
-            val outcome = runBlocking {
-                val target = async(Dispatchers.Default) {
+            val outcome = runBlocking(Dispatchers.Default) {
+                val target = async {
                     r.lane.prepareEngineStems(
-                        a, b, out, incoming, { true }, cutoffMs = 2_000L,
-                        transitionStartMs = 4_000L, token = token,
+                        a, b, out, incoming, { true }, cutoffMs = 46_000L,
+                        transitionStartMs = 50_000L, token = token,
                     )
                 }
-                val readsBeforeTarget = pssReads.get()
-                r.await("the target to reach the memory gate") { pssReads.get() > readsBeforeTarget }
-
-                // Another owner completes the exact target windows while its fresh-work gate is closed.
-                listOf(a to out, b to incoming).map { (tape, window) ->
-                    async(Dispatchers.Default) {
-                        val frames = ((window.second - window.first) * 48_000).toInt()
-                        r.lane.stemSeparator.separateFor(
-                            "${tape.id}|test-asset-${tape.id}", FloatArray(frames), FloatArray(frames),
-                            48_000, window.first,
-                        )
+                try {
+                    // Wait off the player clock: the rig's idle player would overwrite showPlaying().
+                    withTimeout(10_000L) { memoryGate.await() }
+                    for ((tape, window) in listOf(a to out, b to incoming)) {
+                        val pcm = requireNotNull(tape.region(window))
+                        assertTrue(r.lane.stemSeparator.prefetch(
+                            "${tape.id}|${tape.asset}", pcm.left, pcm.right, 48_000, pcm.start,
+                        ))
+                        assertTrue(r.lane.lookaheadWindowCovered(tape, window))
                     }
-                }.forEach { assertTrue("the other owner did not populate the cache", it.await() != null) }
-                assertTrue(r.lane.stemSeparator.hasCachedCoverage("${a.id}|test-asset-${a.id}", 48_000, out.first, out.second))
-                target.await()
+                    withTimeoutOrNull(5_000L) { target.await() }
+                } finally {
+                    target.cancelAndJoin()
+                }
             }
-            assertEquals(StemPrepOutcome.READY, outcome)
+            assertEquals("only the cache producer should separate", 2, r.separator.calls.get())
+            assertEquals("both windows covered while memory is still full", StemPrepOutcome.READY, outcome)
         } finally {
             r.releaseAll()
             r.close()
