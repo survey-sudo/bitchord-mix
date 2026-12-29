@@ -56,11 +56,13 @@ internal class ClubEngineCurves(private val plan: TransitionPlanV1, private val 
         .takeIf { it > approach && (it < release || (craft != null && it <= release)) }
         ?: (approach + (release - approach) * .75)
     val beat = plan.barDurationMs / 4000.0
+    /** Both voices are separate stems and B's waits for A's: past A's last word, what is left of A does not sing. */
+    val voicesApart: Boolean = move.craft?.move == CraftMove.MARRIED && plan.recipeParams["craftVocalDuck"] == 1.0 &&
+        move.vocalFinishOffsetMs != null && move.incomingVocalDelayMs >= move.vocalFinishOffsetMs &&
+        DeckTarget.entries.all { deck -> plan.requiredStems.any { it.deck == deck && it.stem == StemKind.VOCALS } }
     private val craftTiming = CraftTiming(strike, release, beat, plan.barDurationMs / 1000.0, BlendTempoClock.from(plan),
         loopStart = move.outgoingLoopStartMixSec ?: 0.0,
-        voicesApart = move.craft?.move == CraftMove.MARRIED && plan.recipeParams["craftVocalDuck"] == 1.0 &&
-            move.vocalFinishOffsetMs != null && move.incomingVocalDelayMs >= move.vocalFinishOffsetMs &&
-            DeckTarget.entries.all { deck -> plan.requiredStems.any { it.deck == deck && it.stem == StemKind.VOCALS } })
+        voicesApart = voicesApart)
     val craftOutgoingFilter: EnvelopeKind? get() = craft?.let {
         CraftCurves.filter(DeckTarget.OUT, craftTiming, it, move.vocalForeground)?.kind
     }

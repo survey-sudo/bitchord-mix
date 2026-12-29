@@ -321,6 +321,7 @@ object EnvelopeAcousticProbeProvider : AcousticProbeProvider {
             val inVocalBand = lanes?.inHighMidGain(tSec) ?: 1.0
             val aVocal = vocal(request.outTrack, aAt) * when {
                 move?.outgoingVocalMuteMs?.let { t >= it } == true -> 0.0
+                keptVocal != null && curves?.voicesApart == true && t >= (move?.vocalFinishOffsetMs ?: 0) -> keptVocal
                 keptVocal != null -> maxOf(outGain * outVocalBand, keptVocal)
                 else -> outGain * outVocalBand
             }

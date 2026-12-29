@@ -150,6 +150,7 @@ internal object MaestroJointRanker {
                 val keptVocal = move?.vocalFinishOffsetMs?.let { (1.0 - (t - it) / 450.0).coerceIn(0.0, 1.0) }
                 val outMid = when {
                     move?.outgoingVocalMuteMs?.let { t >= it } == true -> 0.0
+                    keptVocal != null && curves?.voicesApart == true && t >= (move?.vocalFinishOffsetMs ?: 0) -> keptVocal
                     keptVocal != null -> maxOf(outDry * (lanes?.outHighMidGain(tSec) ?: 1.0), keptVocal)
                     else -> outDry * (lanes?.outHighMidGain(tSec) ?: 1.0)
                 }
