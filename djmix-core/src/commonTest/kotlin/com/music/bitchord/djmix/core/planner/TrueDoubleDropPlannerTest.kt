@@ -270,4 +270,17 @@ class TrueDoubleDropPlannerTest {
             "cue in the admitted band: ${plan.frozenEntryMs}")
         assertEquals(1.0, plan.recipeParams[ForbiddenFxGuard.TRUE_DOUBLE_DROP_PARAM])
     }
+
+    /** Owner, 29 Dec: AUTO never offered a double drop that slider 100 played. The slider weighs it, it does not hide it. */
+    @Test fun theSameVerifiedLateDropIsFoundAtAnyClubEnergy() {
+        val at = { level: DjLevel, energy: Int ->
+            doubleDrop(request(incoming = track("b", 126.0, payoffBar = 33)).copy(djLevel = level, mixEnergy = energy))
+        }
+        val festival = assertNotNull(at(DjLevel.FESTIVAL, 100))
+        for (energy in listOf(45, 57, 66)) {
+            val club = assertNotNull(at(DjLevel.CLUB, energy), "energy $energy: the verified drop is not even considered")
+            assertEquals(festival.frozenExitMs to festival.frozenEntryMs, club.frozenExitMs to club.frozenEntryMs)
+        }
+        assertEquals(null, at(DjLevel.SUBTLE, 20), "a calm set keeps the ordinary opening window")
+    }
 }

@@ -2127,10 +2127,13 @@ internal object ClubEnginePlanner {
                     val quietPreroll = !relaxedAdmission && effectiveGroove != null && cue < effectiveGroove &&
                         (TrackSignalOps.meanEnergyInWindow(incoming, cue, cue + 4 * incomingBar) ?: 1.0) < .58
                     // Soft admission relaxes the vocal/structural tests only. B's opening window (and its
-                    // Festival paired-arrival and verified-ambient-intro exceptions) holds in both passes.
-                    val festivalDropBudget = openingFloor + (MIX_MAX_ENTRY_SKIP_SECONDS * 1000).roundToLong()
+                    // paired-arrival and verified-ambient-intro exceptions) holds in both passes.
+                    // A drop verified in both songs may be reached deeper into B. The energy setting decides how
+                    // much such a peak is worth in the ranking, never whether it is found: AUTO almost never
+                    // resolves to Festival, so a Festival-only reach hid these mixes from it. Calm sets keep out.
+                    val pairedDropBudget = openingFloor + (MIX_MAX_ENTRY_SKIP_SECONDS * 1000).roundToLong()
                     val cueCeiling = when {
-                        pairedArrival && request.djLevel == DjLevel.FESTIVAL -> minOf(inEnd, maxOf(entryCueCeiling, festivalDropBudget))
+                        pairedArrival && request.djLevel != DjLevel.SUBTLE -> minOf(inEnd, maxOf(entryCueCeiling, pairedDropBudget))
                         else -> entryCueCeiling
                     }
                     if (cue in baseInFloor..cueCeiling && !quietPreroll && cue + incomingAdvance < inEnd &&
