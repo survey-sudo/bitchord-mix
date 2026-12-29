@@ -210,7 +210,8 @@ class EngineStemAttemptLookaheadTest {
                 r.dryWantsStems = false
                 r.setQuality("song1", TrackAnalysis.QUALITY_FULL)
                 r.setQuality("song2", TrackAnalysis.QUALITY_FULL)
-                r.seedStemTiming()
+                // Fast enough that both 20 s windows fit: only then is the first one started at all.
+                r.schedule.timings.record(10.0, 1_000L)
                 // The next exit leaves time for the second window after a first one held up to the commit.
                 r.enableLookaheadStems(r.lookaheadPlan(exitMs = 55_000L))
                 r.separator.gate.hold()
