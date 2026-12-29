@@ -513,6 +513,16 @@ class StemScheduleGateTest {
         assertTrue(tracker.estimateMs(-1.0) == null)
     }
 
+    /** M6, cold29: 84 s of lookahead work was judged as 212 s after a restart and dropped with 107 s left. */
+    @Test
+    fun theRateOutlivesTheAppForLookaheadOnly() {
+        var saved: Double? = null
+        StemTimingTracker(remember = { saved = it }).record(audioSeconds = 20.0, elapsedMs = 42_720L)
+        val restarted = StemTimingTracker(remembered = { saved })
+        assertEquals(42_720L, restarted.rememberedEstimateMs(20.0))
+        assertNull(restarted.estimateMs(20.0))
+    }
+
     @Test
     fun chunkCountsAndChunkBoundariesMatchScnetGeometry() {
         assertEquals(1, StemChunks.count(11.0))

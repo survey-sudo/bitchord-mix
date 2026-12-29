@@ -68,8 +68,15 @@ internal data class StemToken(
  * A sample records its total elapsed time and chunk count, so its steady per-chunk cost is
  * elapsed / (chunks + extra ratio) for a first window and elapsed / chunks for a warm later window.
  * Null until measured; callers never refuse on an unmeasured rate.
+ *
+ * [remembered] is this phone's rate from an earlier run of the app and [remember] stores each new one. It serves only
+ * [rememberedEstimateMs], for lookahead work: a target is never refused on it, so a rate saved on a hot day cannot
+ * keep itself alive.
  */
-internal class StemTimingTracker {
+internal class StemTimingTracker(
+    private val remembered: () -> Double? = { null },
+    private val remember: (Double) -> Unit = {},
+) {
     private var msPerChunk: Double? = null
 
     @Synchronized
@@ -80,7 +87,18 @@ internal class StemTimingTracker {
         val effectiveChunks = chunks + if (firstChunk) FIRST_CHUNK_EXTRA_RATIO else 0.0
         val sample = elapsedMs / effectiveChunks
         val previous = msPerChunk
-        msPerChunk = if (previous == null) sample else previous * 0.5 + sample * 0.5
+        val next = if (previous == null) sample else previous * 0.5 + sample * 0.5
+        msPerChunk = next
+        remember(next)
+    }
+
+    /** [estimateMs], or before anything was measured in this run the estimate from the last one. */
+    fun rememberedEstimateMs(audioSeconds: Double): Long? {
+        estimateMs(audioSeconds)?.let { return it }
+        val rate = remembered()?.takeIf { it.isFinite() && it > 0.0 } ?: return null
+        if (!audioSeconds.isFinite() || audioSeconds <= 0.0) return null
+        val chunks = StemChunks.count(audioSeconds)
+        return if (chunks <= 0) null else (rate * (chunks + FIRST_CHUNK_EXTRA_RATIO)).toLong()
     }
 
     @Synchronized
@@ -198,8 +216,7 @@ internal fun boundaryLeadMs(
  * all decisions are pure functions of the supplied clocks so unit tests can
  * simulate elapsed/remaining time without sleeping.
  */
-internal class StemSchedule {
-    val timings = StemTimingTracker()
+internal class StemSchedule(val timings: StemTimingTracker = StemTimingTracker()) {
     val replan = StemReplanTracker()
 
     private var seqCounter = 0L

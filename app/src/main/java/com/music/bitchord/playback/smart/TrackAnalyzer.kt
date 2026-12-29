@@ -794,7 +794,14 @@ class TrackAnalyzer(
      * refuses a target whose measured remaining work (remaining windows +
      * measured replan) cannot beat its cutoff.
      */
-    private val stemSchedule = StemSchedule()
+    private val stemSchedule = StemSchedule(StemTimingTracker(
+        // Without it every start of the app assumes twice this phone's time and gives up on lookahead work that fits.
+        remembered = { stemTimingPrefs()?.getFloat(STEM_MS_PER_CHUNK, 0f)?.toDouble() },
+        remember = { rate -> stemTimingPrefs()?.edit()?.putFloat(STEM_MS_PER_CHUNK, rate.toFloat())?.apply() },
+    ))
+
+    private fun stemTimingPrefs() =
+        runCatching { context.getSharedPreferences("stem_timing", Context.MODE_PRIVATE) }.getOrNull()
 
     /** EnginePlayer issued the exact target windows for this attempt (stem_target). */
     internal fun onStemTargetIssued(outId: String, inId: String, generation: Long): StemToken =
@@ -874,7 +881,7 @@ class TrackAnalyzer(
     /** Measured per-chunk rate for a lookahead window, or the conservative cold assumption. */
     internal fun estimateStemWindowMs(spanSeconds: Double): Long? {
         if (!spanSeconds.isFinite() || spanSeconds <= 0.0) return null
-        stemSchedule.timings.estimateMs(spanSeconds)?.let { return it }
+        stemSchedule.timings.rememberedEstimateMs(spanSeconds)?.let { return it }
         val chunks = StemChunks.count(spanSeconds)
         if (chunks <= 0) return null
         return (42_000.0 * (chunks + FIRST_CHUNK_EXTRA_RATIO)).toLong()
@@ -3278,6 +3285,7 @@ class TrackAnalyzer(
         /** Legacy stem request: OrtStemEngine raises 2 to its device ceiling (2..4) on background work. */
         const val STEM_INFERENCE_THREADS = 2
         const val APP_PSS_MAX_AGE_MS = 2_000L
+        const val STEM_MS_PER_CHUNK = "ms_per_chunk"
 
         /** Stage A (`vocals_umxhq_int8`) piece length: the longest its fixed-frame model accepts. */
         const val STAGE_A_WINDOW_SECONDS = 21.5
