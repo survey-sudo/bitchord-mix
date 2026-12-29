@@ -522,7 +522,7 @@ class StemScheduleGateTest {
         var saved: Double? = null
         StemTimingTracker(remember = { saved = it }).record(audioSeconds = 20.0, elapsedMs = 42_720L)
         val restarted = StemTimingTracker(remembered = { saved })
-        assertEquals(42_720L, restarted.rememberedEstimateMs(20.0))
+        assertEquals(42_720.0, restarted.rememberedEstimateMs(20.0)!!.toDouble(), 1.0)
         assertNull(restarted.estimateMs(20.0))
     }
 

@@ -41,6 +41,7 @@ import com.music.bitchord.playback.djmix.PrepRequest
 import com.music.bitchord.playback.djmix.PrepState
 import com.music.bitchord.playback.djmix.StemWindowPlanner
 import com.music.bitchord.playback.djmix.automixExecutionProvider
+import com.music.bitchord.playback.djmix.changesFor
 import com.music.bitchord.playback.djmix.diagnostics.TelemetryV3Writer
 import com.music.bitchord.playback.smart.automixDspAssistFor
 import com.music.bitchord.playback.smart.StemPrepOutcome
@@ -1906,8 +1907,9 @@ internal class EnginePlayer(
                 }
                 val live = controller.engineRequest(this@EnginePlayer)?.copy(machineGeneration = gen, sampleRate = 48000)
                     ?: run { missed("no_live_request"); return@launch }
-                if (live.copy(positionSec = request.positionSec) != request) {
-                    missed("request_changed", "livePos=${live.positionSec} reqPos=${request.positionSec}")
+                val changes = request.changesFor(live)
+                if (changes.isNotEmpty()) {
+                    missed("request_changed", "changed=$changes livePos=${live.positionSec} reqPos=${request.positionSec}")
                     return@launch
                 }
                 // Wave 6: measure stems-ready → pair-built (the replan/build the
@@ -1952,14 +1954,15 @@ internal class EnginePlayer(
                         }
                         val deadline = hint.deadlineMs(plan)
                         withContext(Dispatchers.Main.immediate) publish@{
-                            if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled() ||
-                                controller.engineRequest(this@EnginePlayer)?.copy(machineGeneration = gen,
-                                    sampleRate = 48000, positionSec = request.positionSec) != request) {
+                            val changed = controller.engineRequest(this@EnginePlayer)
+                                ?.copy(machineGeneration = gen, sampleRate = 48000)
+                                ?.let { request.changesFor(it) } ?: "no_request"
+                            if (expired() || !armed || anchor !== dry || !analyzer.stemsEnabled() || changed.isNotEmpty()) {
                                 missed(expiryReason() ?: when {
                                     !armed -> "not_armed"
                                     anchor !== dry -> "anchor_changed"
                                     !analyzer.stemsEnabled() -> "stems_disabled"
-                                    else -> "request_changed"
+                                    else -> "request_changed:$changed"
                                 }, "posMs=${out.source / 48} cutoffMs=$cutoff deadlineMs=$deadline")
                                 return@publish
                             }

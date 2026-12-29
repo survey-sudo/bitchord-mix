@@ -261,6 +261,22 @@ data class PrepRequest(
     val stemRecoveryFrom: TransitionPlanV1? = null,
 )
 
+/**
+ * What makes [live] another mix than this one, or empty. The position moves by itself, and the songs after the pair
+ * gain an analysis at any moment: neither takes a finished mix away from the pair that is about to play it.
+ */
+internal fun PrepRequest.changesFor(live: PrepRequest): String {
+    val same = live.copy(positionSec = positionSec, lookaheadTrack = lookaheadTrack, upcomingTracks = upcomingTracks)
+    if (same == this) return ""
+    return listOfNotNull(
+        "tracks".takeIf { same.outTrack != outTrack || same.inTrack != inTrack },
+        "energy".takeIf { same.mixEnergy != mixEnergy || same.djLevel != djLevel || same.energyMode != energyMode },
+        "lyrics".takeIf { same.lyricsOut != lyricsOut || same.lyricsIn != lyricsIn },
+        "exclusions".takeIf { same.excludedRecipes != excludedRecipes || same.excludedRecipeIds != excludedRecipeIds },
+        "generation".takeIf { same.machineGeneration != machineGeneration },
+    ).joinToString("+").ifEmpty { "other" }
+}
+
 private fun executionDescriptor(pair: PreparedPair, plan: TransitionPlanV1?) = describeCommitted(
     CommittedExecutionFacts(
         phase = when (pair.state) {
