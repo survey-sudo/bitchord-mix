@@ -280,6 +280,9 @@ class StemScheduleGateTest {
         // B2: the second deck is already cached — it must leave the estimate.
         val uncovered = uncoveredRemainingSecs(listOf(137.7 to 165.7, 0.0 to 28.0), fromIndex = 0) { idx -> idx == 1 }
         assertEquals(listOf(28.0), uncovered)
+        // An interrupted window costs only the chunks it still lacks.
+        val resumed = uncoveredRemainingSecs(listOf(137.7 to 165.7), 0, chunksDone = { 2 }) { false }
+        assertEquals(1, StemChunks.count(resumed.single()))
         assertEquals(
             StemGateDecision.RUN,
             s.admission(StemPurpose.TARGET, token, uncovered, remainingMs = 70_000L, frozenPlan = false),

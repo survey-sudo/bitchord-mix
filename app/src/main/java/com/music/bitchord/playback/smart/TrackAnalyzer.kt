@@ -901,8 +901,9 @@ class TrackAnalyzer(
      * Speculative exact windows for the next pair (B -> C) on the background stem lane.
      * Same tape asset keys as [prepareEngineStems]; live=false, purpose PREFETCH and a
      * pair-scoped prefetch token. Never issues a target, arms, replans or touches selection.
-     * OUT (B) runs first, then IN (C); a window whose estimate cannot fit before
-     * [remainingMs] is skipped, never started.
+     * OUT (B) runs first, then IN (C). [remainingMs] is all the time the pair still has, on both sides of the
+     * current mix: work the commit stops keeps its finished chunks and goes on after the handover. Windows
+     * that cannot all fit are not started, a mix that names both songs takes nothing less.
      */
     internal suspend fun prepareLookaheadStems(
         b: Tape,
@@ -926,8 +927,13 @@ class TrackAnalyzer(
             stillWanted, live = false, purpose = StemPurpose.PREFETCH, token = token,
             windowGate = { w ->
                 val left = remainingMs()
-                val estimate = estimateStemWindowMs(w.end - w.start)
-                if (left != null && estimate != null && estimate > left) "no_time_before_commit" else null
+                val needed = uncoveredRemainingSecs(pending.map { it.start to it.end }, pending.indexOf(w),
+                    chunksDone = { chunksDone(pending[it]) }) { idx ->
+                    val other = pending[idx]
+                    other.version()?.let { stemSeparator.hasCachedCoverage(stemAssetKey(other.trackId, it), 48_000,
+                        other.start, other.end, fourStemWanted(background = true)) } == true
+                }.sumOf { estimateStemWindowMs(it) ?: 0L }
+                if (left != null && needed > left) "no_time_before_deadline" else null
             },
             onWindowOutcome = onWindowOutcome,
             unwantedReason = unwantedReason,
@@ -1041,9 +1047,20 @@ class TrackAnalyzer(
         return (android.os.Debug.getPss() * 1024L).also { appPssReading = now to it }
     }
 
-    private fun appMemoryWait(windowSec: Double): String? =
+    /** [heldBytes]: tracks of this same window the app already holds from an interrupted run. */
+    private fun appMemoryWait(windowSec: Double, heldBytes: Long): String? =
         if (com.music.bitchord.playback.djmix.DevOverrides.qaScnetGuardOff()) null
-        else StemBudgetGate.appMemoryWait(appPssBytes(), windowSec)
+        else StemBudgetGate.appMemoryWait((appPssBytes() - heldBytes).coerceAtLeast(1L), windowSec)
+
+    /** The window whose interrupted separation the engine holds. */
+    @Volatile private var interruptedStems: Pair<Triple<String, Double, Double>, ParkedJob>? = null
+
+    private fun interruptedJob(window: PendingStemWindow): ParkedJob? {
+        val (key, job) = interruptedStems ?: return null
+        return job.takeIf { key == Triple(window.trackId, window.start, window.end) && stemEngines.resumable() === job }
+    }
+
+    private fun chunksDone(window: PendingStemWindow): Int = interruptedJob(window)?.chunks ?: 0
 
     /**
      * The plan for this pair is known to want no stems: stop its speculative prefetch and keep it
@@ -1295,8 +1312,8 @@ class TrackAnalyzer(
             // (yield) and then runs — the request is never lost.
             // A target is judged whole: a mix that names both songs takes nothing less, so one song's
             // stems alone would be work for nobody.
-            val remainingUncoveredSecs = uncoveredRemainingSecs(
-                pending.map { it.start to it.end }, windowIndex,
+            fun uncoveredSecs() = uncoveredRemainingSecs(
+                pending.map { it.start to it.end }, windowIndex, chunksDone = { chunksDone(pending[it]) },
             ) { idx ->
                 val w = pending[idx]
                 val v = w.version()
@@ -1305,6 +1322,7 @@ class TrackAnalyzer(
                     requireFourStems && stemSeparator.fourStemAllowed(),
                 )
             }
+            var remainingUncoveredSecs = uncoveredSecs()
             val firstChunkExtraAtAdmission = !separatedAny
             val gate = stemSchedule.admission(
                 purpose, gateToken, remainingUncoveredSecs, remainingMs(), frozenPlan, firstChunkExtraAtAdmission,
@@ -1361,7 +1379,7 @@ class TrackAnalyzer(
                             } else (if (live) liveStemYieldReason(outId, inId)
                             else currentStemYieldReason() ?: if (yieldToLive()) "live_stems" else null)
                                 // Last: it reads the process's memory. Bounded like the others, by [wanted].
-                                ?: appMemoryWait(end - start)
+                                ?: appMemoryWait(end - start, interruptedJob(pendingWindow)?.bytes ?: 0L)
                         },
                         giveUp = {
                             released || stopped || !stemsEnabled() || !wanted() ||
@@ -1397,6 +1415,10 @@ class TrackAnalyzer(
                     reportWindow("aborted", retryGateReason)
                     return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
                 }
+                val heldBefore = stemEngines.resumable()
+                val passSecs = secondsAfterChunks(end - start, chunksDone(pendingWindow))
+                remainingUncoveredSecs = uncoveredSecs()
+                val analysisSince = AtomicLong()
                 // One process-wide stem lane + shared analysis memory permit. No 18 s live wrapper.
                 suspendCancellableCoroutine<Unit> { continuation ->
                     val abortCause = AtomicReference<String?>(null)
@@ -1415,7 +1437,11 @@ class TrackAnalyzer(
                             // permit this job holds, a floor preparation (analysis restore through PREPARED)
                             // needs every core, and a decode that lingers is waiting for bytes or cores.
                             // Render/mix only gate admission of the next window.
-                            val analysisPending = if (live) (outId in running || inId in running) else running.isNotEmpty()
+                            // An analysis restored from the store is over in a tenth of a second and needs no cores.
+                            val analysisPending = if (if (live) (outId in running || inId in running) else running.isNotEmpty()) {
+                                analysisSince.compareAndSet(0L, elapsedNow())
+                                elapsedNow() - analysisSince.get() >= STEM_ANALYSIS_GRACE_MS
+                            } else { analysisSince.set(0L); false }
                             val floorPending = !live && PrepPriority.floorPending()
                             val decodeStalled = !live && PrepPriority.decodeStalled(STEM_DECODE_GRACE_MS)
                             val planningStalled = !live && PrepPriority.planningStalled(STEM_DECODE_GRACE_MS)
@@ -1512,7 +1538,7 @@ class TrackAnalyzer(
                                     if (shouldRecordTimingSample(status, completeWindow,
                                             stemSchedule.isCurrentAttempt(purpose, gateToken))) {
                                         stemSchedule.timings.record(
-                                            end - start, elapsedNow() - began, firstChunk = firstChunkOfAttempt,
+                                            passSecs, elapsedNow() - began, firstChunk = firstChunkOfAttempt,
                                         )
                                     }
                                     stemTelemetry(outId, inId, id, start, "window", elapsedNow() - began, status,
@@ -1526,6 +1552,10 @@ class TrackAnalyzer(
                             if (continuation.isActive) continuation.resumeWithException(error)
                         } finally {
                             passAbort.remove()
+                            // On this thread: a cancelled caller is no longer there to note it.
+                            stemEngines.resumable()?.takeIf { it !== heldBefore && it.chunks > 0 }?.let {
+                                interruptedStems = Triple(id, start, end) to it
+                            }
                             Thread.currentThread().priority = oldJavaPriority
                             runCatching { Process.setThreadPriority(oldPriority) }
                         }
@@ -3286,6 +3316,7 @@ class TrackAnalyzer(
         const val STEM_INFERENCE_THREADS = 2
         const val APP_PSS_MAX_AGE_MS = 2_000L
         const val STEM_MS_PER_CHUNK = "ms_per_chunk"
+        const val STEM_ANALYSIS_GRACE_MS = 300L
 
         /** Stage A (`vocals_umxhq_int8`) piece length: the longest its fixed-frame model accepts. */
         const val STAGE_A_WINDOW_SECONDS = 21.5

@@ -65,9 +65,16 @@ private const val COVERAGE_EPSILON_SEC = 1e-6
 internal fun uncoveredRemainingSecs(
     windows: List<Pair<Double, Double>>,
     fromIndex: Int,
+    chunksDone: (index: Int) -> Int = { 0 },
     covered: (index: Int) -> Boolean,
 ): List<Double> = windows.drop(fromIndex).mapIndexedNotNull { offset, (start, end) ->
-    if (covered(fromIndex + offset)) null else (end - start)
+    if (covered(fromIndex + offset)) null else secondsAfterChunks(end - start, chunksDone(fromIndex + offset))
+}
+
+/** The length whose cost is what is left of a [seconds] window once [done] of its chunks are finished. */
+internal fun secondsAfterChunks(seconds: Double, done: Int): Double {
+    if (done <= 0) return seconds
+    return StemChunks.maxSeconds((StemChunks.count(seconds) - done).coerceAtLeast(1))
 }
 
 /**

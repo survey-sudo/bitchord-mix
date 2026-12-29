@@ -1299,6 +1299,8 @@ internal class EnginePlayer(
             else -> if (stillWanted()) null else "pair_changed"
         }
         val remaining = { (commitAtMs - (out.source / 48L)).coerceAtLeast(0L) }
+        // B's own time between this mix's handover and the last moment its stems are of use.
+        var afterHandover = 0L
         lookaheadAnchorKey = gen to plan.planId
         lookaheadStop = stop
         lookaheadStems = scope.launch {
@@ -1333,6 +1335,8 @@ internal class EnginePlayer(
                     emitLookaheadSkip(bId, cId, "no_windows")
                     return@launch
                 }
+                afterHandover = (hint.deadlineMs() - plan.frozenEntryMs - plan.overlapDurationMs - LOOKAHEAD_REPLAN_MS)
+                    .coerceAtLeast(0L)
                 lookaheadPrediction = LookaheadPrediction(
                     bId, cId, bAsset, cAsset, hint.recipeId, windows.first, windows.second,
                 )
@@ -1348,12 +1352,13 @@ internal class EnginePlayer(
                     "inStartSec" to windows.second?.first, "inEndSec" to windows.second?.second,
                     "estimateMs" to estimateMs,
                     "secondsToCommit" to remaining() / 1000.0,
+                    "secondsAfterHandover" to afterHandover / 1000.0,
                 ))
                 val outcome = withContext(Dispatchers.Default) {
                     analyzer.prepareLookaheadStems(
                         bRef, cRef, windows,
                         stillWanted = { stillWanted() },
-                        remainingMs = { remaining() },
+                        remainingMs = { remaining() + afterHandover },
                         unwantedReason = { unwanted() },
                         onWindowOutcome = onWindow,
                     )
@@ -2651,6 +2656,8 @@ internal class EnginePlayer(
         val sharedDecodeLane = Dispatchers.IO.limitedParallelism(1)
         const val LATENCY = 144L // 3 ms at the fixed engine rate
         const val HOLD_MS = 120L
+        /** Planning after a handover, before the exact stem target may use the cores (5-9 s on the M6). */
+        const val LOOKAHEAD_REPLAN_MS = 10_000L
         /** The writer looks at the device every block or so; an older reading means it stalled. */
         const val HEARD_READING_MAX_AGE_NS = 60_000_000L
         /** Frames written past a seek target before it plays: TapeStore's publish threshold (kPrebufferFrames). */

@@ -109,6 +109,22 @@ class OrtStemEngine(
     private var inFlight = 0
     @Volatile private var releasePending = false
     private var idleClose: ScheduledFuture<*>? = null
+    private var parked: ParkedJob? = null
+
+    /** The separation a stop interrupted, or null. Resumed when the same audio is asked for again. */
+    val resumable: ParkedJob? get() = synchronized(lock) { parked }
+
+    /** Keeps [stopped] for a later call in place of an older one, for [PARK_MS] at most. */
+    private fun park(stopped: ParkedJob) {
+        val old = synchronized(lock) { parked.also { parked = stopped } }
+        old?.let { dsp.destroyJob(it.job) }
+        idleScheduler.schedule({ takeParked { it === stopped }?.let { dsp.destroyJob(it.job) } }, PARK_MS, TimeUnit.MILLISECONDS)
+    }
+
+    /** Whoever takes it owns the native job. */
+    private fun takeParked(wanted: (ParkedJob) -> Boolean): ParkedJob? = synchronized(lock) {
+        parked?.takeIf(wanted)?.also { parked = null }
+    }
 
     /**
      * Stem inference must never compete with the audio callback (Wave 5 cbMax):
@@ -169,7 +185,9 @@ class OrtStemEngine(
         try {
             if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
             qaNativeBeforeCreateKb = qaNativeHeapKb()
-            job = dsp.createJob(
+            val audio = if (staged != null) fingerprint(left, right) else 0L
+            val resumed = if (staged != null) takeParked { it.audio == audio && it.frames == left.size } else null
+            job = resumed?.job ?: dsp.createJob(
                 left, right, spec.layout.native, spec.frames, spec.segmentSamples,
                 AutomixV2Stems.minChunkOverlap, post, spec.normalize,
             )
@@ -183,12 +201,23 @@ class OrtStemEngine(
             if (staged != null) {
                 val workers = stemWorkerThreads(inferenceThreads())
                 val stop = { shouldStop() || releasePending || Thread.currentThread().isInterrupted }
-                for (index in 0 until chunks) {
+                if (resumed != null) AnalysisLog.warn("stem job resumed after ${resumed.chunks}/$chunks chunks (${spec.id})")
+                for (index in (resumed?.chunks ?: 0) until chunks) {
                     val chunkStarted = System.currentTimeMillis()
+                    var begunOutput = false
                     val done = staged.run(workers, dsp, stop, { dsp.prepareChunk(job, index, it) }) { from, to, output ->
+                        begunOutput = true
                         dsp.consumeFrames(job, index, from, to, output)
                     }
-                    if (!done) return null
+                    if (!done) {
+                        // The finished chunks are 20 s of work each: keep them for the next call. Not once this
+                        // chunk's own output has begun to be added, which cannot be taken back.
+                        if (index > 0 && !begunOutput && !releasePending && stop()) {
+                            park(ParkedJob(job, index, left.size, audio))
+                            job = 0L
+                        }
+                        return null
+                    }
                     AnalysisLog.warn("stem chunk ${index + 1}/$chunks (${spec.id}, staged) in ${System.currentTimeMillis() - chunkStarted}ms")
                 }
             } else if (chunks > 0) {
@@ -230,7 +259,8 @@ class OrtStemEngine(
             val outLeft = arrayOfNulls<FloatArray>(4)
             val outRight = arrayOfNulls<FloatArray>(4)
             for (stem in 0 until 4) {
-                if (shouldStop() || releasePending || Thread.currentThread().isInterrupted) return null
+                // Copying takes milliseconds; a staged job is not thrown away for a stop this late.
+                if (staged == null && (shouldStop() || Thread.currentThread().isInterrupted) || releasePending) return null
                 val l = FloatArray(n)
                 val r = FloatArray(n)
                 if (!dsp.copyStem(job, stem, 0, l) || !dsp.copyStem(job, stem, 1, r)) return null
@@ -410,6 +440,7 @@ class OrtStemEngine(
     }
 
     override fun release() {
+        takeParked { true }?.let { dsp.destroyJob(it.job) }
         val toClose: List<OrtSession>? = synchronized(lock) {
             cancelIdleCloseLocked()
             if (inFlight > 0) {
@@ -429,6 +460,15 @@ class OrtStemEngine(
 
     companion object {
         const val MODEL_RATE = 44_100
+
+        /** Longer than a mix takes from commit to handover plus the planning after it. */
+        private const val PARK_MS = 180_000L
+
+        private fun fingerprint(left: FloatArray, right: FloatArray): Long {
+            var h = 1L
+            for (i in left.indices) h = (h * 31 + left[i].toRawBits()) * 31 + right[i].toRawBits()
+            return h
+        }
 
         private val idleScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "BitChord-stem-idle").apply { isDaemon = true }
@@ -505,6 +545,14 @@ class OrtStemEngine(
     }
 }
 
+/** A native separation job with its first [chunks] chunks done, for the audio with this fingerprint. */
+class ParkedJob internal constructor(
+    internal val job: Long, val chunks: Int, internal val frames: Int, internal val audio: Long,
+) {
+    /** Its tracks: the mix and three stems, stereo floats. */
+    val bytes: Long get() = frames * 4L * 8L
+}
+
 /**
  * Resolves the best installed 4-stem model into one long-lived [OrtStemEngine] (sessions open
  * lazily inside it). Pass [current] as StemSeparator's `engine`. A model installed, removed or
@@ -534,6 +582,9 @@ class StemEngines(
         val (spec, files) = store.firstReady() ?: return false
         spec.layout == StemLayout.SCNET_CAC && files.size == 1 && stagedPath(files.single()) != null
     }.getOrDefault(false)
+
+    /** The interrupted separation the engine still holds, or null. Never opens anything. */
+    fun resumable(): ParkedJob? = synchronized(lock) { engine }?.resumable
 
     fun current(): StemEngine? {
         if (!AutomixV2Stems.fourStemEnabled) return null
