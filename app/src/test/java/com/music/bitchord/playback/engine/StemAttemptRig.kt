@@ -190,6 +190,8 @@ internal class StemAttemptRig(
     val controller: CrossfadeController = mockk(relaxed = true)
     val player: EnginePlayer
 
+    /** What became of each lookahead window, in order. */
+    val lookaheadWindows = CopyOnWriteArrayList<String>()
     /** Every engine log line, once. */
     val lines = mutableListOf<String>()
     private val seen: MutableSet<String> = Collections.newSetFromMap(IdentityHashMap<String, Boolean>())
@@ -515,7 +517,7 @@ internal class StemAttemptRig(
             .filter { it.key.name.contains("AutoMix") || it.key.name.contains("stem", true) }
             .joinToString("\n") { (t, frames) -> "  thread ${t.name}: " + frames.take(14)
                 .filter { it.className.contains("bitchord") }.joinToString(" <- ") { "${it.className.substringAfterLast('.')}:${it.lineNumber}" } } + "\n" +
-        lines.takeLast(30).joinToString("\n") { "  " + it.take(220) }
+        "  lookahead windows: $lookaheadWindows\n" + lines.takeLast(30).joinToString("\n") { "  " + it.take(220) }
     private fun laneState() = "work=${(field(lane, "stemWorkActive") as AtomicInteger).get()} " +
         "live=${field(lane, "liveStemRequests")} held=${DjmixHeavyJobLock.held} separating=${separator.running.get()}"
 
@@ -687,7 +689,11 @@ internal class StemAttemptRig(
             lane.stopStemPrefetchForPair(firstArg(), secondArg())
         }
         coEvery { analyzer.prepareLookaheadStems(any(), any(), any(), any(), any(), any(), any()) } coAnswers {
-            lane.prepareLookaheadStems(firstArg(), secondArg(), thirdArg(), arg(3), arg(4), arg(5), arg(6))
+            val report = arg<((TrackAnalyzer.PendingStemWindow, String, String?, Long) -> Unit)?>(6)
+            lane.prepareLookaheadStems(firstArg(), secondArg(), thirdArg(), arg(3), arg(4), arg(5)) { window, result, reason, ms ->
+                lookaheadWindows += "${window.trackId}@${window.start}-${window.end} $result ${reason.orEmpty()} ${ms}ms"
+                report?.invoke(window, result, reason, ms)
+            }
         }
     }
 
