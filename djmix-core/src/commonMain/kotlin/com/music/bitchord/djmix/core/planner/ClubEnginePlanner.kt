@@ -234,10 +234,16 @@ internal object ClubEnginePlanner {
         }
         val assumption = request.copy(stemsExpected = true, preferNoStemVariant = false, stemReadiness = checked)
         val enabled = generateCandidates(assumption, catalog)
-        val stemCandidates = enabled.candidates.filter { it.requiredStems.isNotEmpty() && checked.ready(it) }
-        val candidates = if (stemCandidates.isEmpty()) dry.candidates else dry.candidates.filterNot { it.isFloor } + stemCandidates
+        val stemMoves = enabled.candidates.filter { it.requiredStems.isNotEmpty() }
+        // The one pool both answers use: the dry search plus the stem moves counted as in hand. The stem-enabled
+        // search spends its placement budget differently and can miss the very blend that wins once stems arrive;
+        // ranked alone it sent the phone off to separate stems for a mix that then lost to that blend.
+        fun pool(stems: List<TransitionPlanV1>) =
+            if (stems.isEmpty()) dry.candidates else dry.candidates.filterNot { it.isFloor } + stems
+        val stemCandidates = stemMoves.filter { checked.ready(it) }
+        val candidates = pool(stemCandidates)
         return CandidatePool(if (stemCandidates.isEmpty()) dryRequest else assumption, dry, candidates,
-            MaestroJointRanker.Counterfactual(assumption, enabled.candidates), "exact")
+            MaestroJointRanker.Counterfactual(assumption, pool(stemMoves)), "exact")
     }
 
     /**

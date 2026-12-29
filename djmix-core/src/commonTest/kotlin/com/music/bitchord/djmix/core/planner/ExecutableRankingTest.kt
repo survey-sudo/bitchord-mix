@@ -129,6 +129,17 @@ class ExecutableRankingTest {
         assertEquals(a.choreography?.technique?.name, evidence.executable.first().technique)
     }
 
+    /** M6, cold29: stems were separated for a ride that lost to a dry blend the hint had never been compared with. */
+    @Test fun theMoveStemsAreWantedForIsTheOneThatPlaysOnceTheyAreReady() {
+        for (energy in listOf(25, 50, 66, 100)) {
+            val hint = assertNotNull(PairPlanner.planPortfolio(vocalRequest(nothingReady).copy(mixEnergy = energy)).winner)
+            val played = assertNotNull(PairPlanner.planPortfolio(vocalRequest(everythingReady).copy(mixEnergy = energy)).winner)
+            val wanted = assertNotNull(hint.candidateEvidence).assumed.first()
+            assertEquals(listOf<Any>(played.recipeId, played.frozenExitMs, played.frozenEntryMs, played.overlapDurationMs),
+                listOf<Any>(wanted.recipeId, wanted.exitMs, wanted.entryMs, wanted.overlapMs), "energy $energy")
+        }
+    }
+
     @Test fun exactExclusionDoesNotKillOtherPlacementsOrTheDryArrangement() {
         val (bed, dry) = candidates()
         val alternative = bed.copy(planId = "other-placement", overlapDurationMs = bed.overlapDurationMs + 1000)
