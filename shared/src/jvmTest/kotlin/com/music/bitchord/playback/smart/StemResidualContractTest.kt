@@ -336,10 +336,11 @@ class StemResidualContractTest {
         )
         assertFalse(clean.shouldFallbackToErbUnmasker())
         val noisy = assertNotNull(
-            separator(FixedEngine(rate, rawResidual = 0.3, otherGain = 0.1f))
+            // The network's OTHER is off by sqrt(0.3) of the song: 0.3 of its energy is wrong in the audio itself.
+            separator(FixedEngine(rate, rawResidual = 0.0, otherGain = 0.6477226f))
                 .forTrack("noisy").separate(l, r, rate, 0.0),
         )
-        assertEquals(0.3, noisy.residualRatio, 1e-9)
+        assertEquals(0.3, noisy.residualRatio, 1e-3)
         assertTrue(noisy.shouldFallbackToErbUnmasker())
     }
 
