@@ -11,6 +11,7 @@ import com.music.bitchord.djmix.core.contracts.MixOutcome
 import com.music.bitchord.djmix.core.contracts.DeckTarget as CoreDeckTarget
 import com.music.bitchord.djmix.core.recipes.RecipeInterpreter
 import com.music.bitchord.djmix.core.recipes.ScriptExecutionGuard
+import com.music.bitchord.djmix.core.recipes.VocalTakeoff
 import com.music.bitchord.playback.AudioOutputStatus
 import com.music.bitchord.playback.djmix.PreparedPair
 import com.music.bitchord.playback.djmix.ChoreoScriptBuilder
@@ -29,6 +30,7 @@ import com.music.bitchord.playback.smart.qualifyMusicalHandoff
 // AUTOMIX-V2(E): choreographer + stems/structure inputs.
 import com.music.bitchord.playback.smart.SongMap
 import com.music.bitchord.playback.djmix.StemWindowPlanner
+import com.music.bitchord.playback.smart.StemKind
 import com.music.bitchord.playback.smart.StemMath
 import com.music.bitchord.playback.smart.StemSet
 import com.music.bitchord.playback.smart.StemTier
@@ -825,6 +827,17 @@ class LoopMixSession private constructor(
                     is com.music.bitchord.djmix.core.contracts.MixOutcome.Failed -> canonicalNoStemBackupRefusal = noStem.message
                 }
             }
+            // A is mid-line as B lands: its voice leaves on a chop instead of a fade. Only this session's audio changes.
+            val takeoffCue = if (canonical != null && canonicalPlan != null)
+                VocalTakeoff.cue(canonicalPlan, canonical.script, canonical.geometry) else null
+            val takeoff = if (takeoffCue == null) null else
+                withVocalTakeoff(takeoffCue, sampleRate, outRegion, preparedOutStems)
+            if (canonical != null && takeoffCue != null && takeoff != null) {
+                outRegion = takeoff.first
+                canonical = canonical.copy(script = VocalTakeoff.retimed(canonical.script, takeoffCue))
+                Log.i(TAG, "vocal takeoff planId=$planId startSec=${takeoffCue.startSec} releaseSec=${takeoffCue.releaseSec}")
+            }
+            val outStemsToAttach = takeoff?.second ?: preparedOutStems
             val renderer = LoopMixRenderer(sampleRate)
             var rendererOwnershipTransferred = false
             var canonicalNoStemFallback = false
@@ -898,7 +911,7 @@ class LoopMixSession private constructor(
             if (canonical != null) {
                 val needsOut = canonical.script.stems.any { it.deck == CoreDeckTarget.OUT }
                 val needsIn = canonical.script.stems.any { it.deck == CoreDeckTarget.IN }
-                if (needsOut) v2OutStems = ChoreoRendererBridge.attachStems(renderer, LoopMixRenderer.OUT, preparedOutStems)
+                if (needsOut) v2OutStems = ChoreoRendererBridge.attachStems(renderer, LoopMixRenderer.OUT, outStemsToAttach)
                 if (needsIn) v2InStems = ChoreoRendererBridge.attachStems(renderer, LoopMixRenderer.IN, preparedInStems)
                 if ((needsOut && !v2OutStems) || (needsIn && !v2InStems)) {
                     if (canonicalPlan?.recipeParams?.get("clubEngine") == 1.0 && canonicalPlan.requiredStems.isNotEmpty()) {
@@ -1560,6 +1573,20 @@ class LoopMixSession private constructor(
         fun aligned(errorSeconds: Double) = abs(errorSeconds) <= ALIGNED_SECONDS
 
     }
+}
+
+/** [region] and [stems] with A's voice re-cut from the cue on; the prepared originals stay untouched for other sessions. */
+private fun withVocalTakeoff(
+    cue: VocalTakeoff.Cue, sampleRate: Int, region: LoopRegion, stems: StemSet?,
+): Pair<LoopRegion, StemSet>? {
+    val vocalLeft = stems?.left?.get(StemKind.VOCALS) ?: return null
+    val vocalRight = stems.right[StemKind.VOCALS] ?: return null
+    val audio = VocalTakeoff.apply(cue, sampleRate, region.left, region.right, vocalLeft, vocalRight) ?: return null
+    return LoopRegion(audio.left, audio.right, region.start, region.assetVersion) to StemSet(
+        stems.sampleRate, stems.frames, stems.regionStartSec,
+        stems.left + (StemKind.VOCALS to audio.vocalLeft), stems.right + (StemKind.VOCALS to audio.vocalRight),
+        stems.stemCount, stems.confidence, stems.residualRatio,
+    )
 }
 
 private fun padVerifiedEofShortfall(region: LoopRegion, requiredEnd: Double?, sampleRate: Int): LoopRegion {

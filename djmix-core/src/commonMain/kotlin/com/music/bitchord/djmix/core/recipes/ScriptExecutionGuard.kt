@@ -225,7 +225,7 @@ object ScriptExecutionGuard {
     }
 
     /** Exact interpolation over retained knots, with the native renderer's post-knot continuation. */
-    private fun positionAt(d: DeckRenderSetupV1, frame: Double): Double {
+    internal fun positionAt(d: DeckRenderSetupV1, frame: Double): Double {
         val fs = d.knotFrames
         val ps = d.knotPositions
         if (frame >= fs.last()) {
