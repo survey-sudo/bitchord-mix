@@ -151,16 +151,20 @@ internal const val STEM_ADMISSION_POLL_MS = 250L
  * Suspends until [yieldReason] reports that nothing pair-critical is pending, then returns true.
  * Returns false when [giveUp] fires first. The wait holds no heavy-job permit and no lane, so the
  * work being yielded to is never queued behind it. [onWaiting] is told each distinct reason once.
+ * When [coverageReady] is true the wait ends successfully so the caller can take the cache path
+ * without fresh separation.
  */
 internal suspend fun awaitStemAdmission(
     yieldReason: () -> String?,
     giveUp: () -> Boolean,
     pollMs: Long = STEM_ADMISSION_POLL_MS,
     onWaiting: (String) -> Unit = {},
+    coverageReady: () -> Boolean = { false },
 ): Boolean {
     var announced: String? = null
     while (true) {
         if (giveUp()) return false
+        if (coverageReady()) return true
         val reason = yieldReason() ?: return true
         if (reason != announced) {
             announced = reason

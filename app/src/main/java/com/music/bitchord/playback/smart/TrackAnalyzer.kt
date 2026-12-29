@@ -1255,6 +1255,12 @@ class TrackAnalyzer(
             try {
             val wantFourForWindow = requireFourStems && stemSeparator.fourStemAllowed()
             val wanted = { stillWanted?.invoke() ?: (id !in cancelled) }
+            fun exactWindowCached(): Boolean {
+                val v = assetVersion()
+                return v != null && stemSeparator.hasCachedCoverage(
+                    stemAssetKey(id, v), sampleRate, start, end, wantFourForWindow,
+                )
+            }
             // Already separated and cached: nothing to queue, no permit to take, no decode to pay.
             val version = assetVersion()
             if (version != null && stemSeparator.hasCachedCoverage(stemAssetKey(id, version), sampleRate, start, end, wantFourForWindow)) {
@@ -1354,6 +1360,7 @@ class TrackAnalyzer(
                             released || stopped || !stemsEnabled() || !wanted() ||
                                 memoryGeneration != stemMemoryGeneration.get()
                         },
+                        coverageReady = ::exactWindowCached,
                         onWaiting = { reason ->
                             Log.i(TAG, "stem window held: reason=$reason track=$id start=${"%.1f".format(Locale.ROOT, start)}s")
                             stemTelemetry(outId, inId, id, start, "yield", 0, reason,
@@ -1366,6 +1373,13 @@ class TrackAnalyzer(
                 if (!admitted) {
                     reportWindow("aborted", unwantedReason?.invoke() ?: lastAbortReason.get() ?: "not_admitted")
                     return StemRunOutcome(ready = false, scheduleRefused = scheduleStopped.get())
+                }
+                if (exactWindowCached()) {
+                    stemTelemetry(outId, inId, id, start, "window", 0, "covered")
+                    reportWindow("covered", null)
+                    windowReady.set(true)
+                    lastResultStatus.set("covered")
+                    break
                 }
                 if (!stemMemorySufficient(128L * 1024 * 1024)) {
                     reportWindow("aborted", "low_memory")
