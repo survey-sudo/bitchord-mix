@@ -76,6 +76,8 @@ class CraftCurvesTest {
         assertTrue(heard(apart).first > .7 && heard(apart).second > .7, "${heard(apart)}")
         assertEquals(heard(dry), heard(clash))
         assertTrue(heard(dry).first < .01 && heard(dry).second < .4, "${heard(dry)}")
+        val fitted = clash.copy(recipeParams = clash.recipeParams + (VocalTakeoff.FITTED_PARAM to 1.0))
+        assertTrue(heard(fitted).first > .7 && heard(fitted).second > .7, "${heard(fitted)}")
     }
 
     private fun at(lane: Vc109AutomationLane, t: Double): Double {

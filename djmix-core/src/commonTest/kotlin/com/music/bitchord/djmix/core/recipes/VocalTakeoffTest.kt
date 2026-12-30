@@ -30,4 +30,17 @@ class VocalTakeoffTest {
     @Test fun withoutAVoiceThereIsNothingToCut() {
         assertNull(VocalTakeoff.apply(cue, rate, mix, mix, FloatArray(size), FloatArray(size)))
     }
+
+    @Test fun fittedFourBeatChopLeavesBackingAndTrailingVoiceClean() {
+        val fittedCue = VocalTakeoff.Cue(3.0, 6.4, 2 * rate, rate / 2.0, beats = VocalTakeoff.FITTED_BEATS)
+        val before = mix.copyOf()
+        val cut = assertNotNull(VocalTakeoff.apply(fittedCue, rate, mix, mix, vocal, vocal))
+        assertTrue(before.contentEquals(mix))
+        for (i in 0 until fittedCue.startFrame - 32) assertEquals(mix[i], cut.left[i])
+        for (i in 0 until size) assertTrue(abs(cut.left[i] - cut.vocalLeft[i] - backing[i]) < 1e-5)
+        assertTrue((fittedCue.startFrame until fittedCue.startFrame + 2 * rate).any { abs(cut.vocalLeft[it] - vocal[it]) > .1f })
+        // After the 4-repeat dotted-eighth echo (ends ~6.75 beats = 3.375 s past start), A's voice is silent.
+        val quietFrom = fittedCue.startFrame + (4 * rate)
+        assertTrue((quietFrom until size).all { abs(cut.vocalLeft[it]) < .001f })
+    }
 }
