@@ -47,8 +47,8 @@ function pasang(res,foto){
  const p={n:c,hari:m.d||0,hm:m.hm||{},bulan:m.bln||Array(12).fill(0),jam:m.jam||Array(24).fill(0),streak:m.streak||[0,''],hilang:m.gap||[0,'',''],
   pertama:m.first?[m.first[1],m.first[0],null]:null,kembar:m.twin||Array(12).fill(0),m0:m.m0||0,join:[m.join||'2025'],
   beri:Object.entries(m.giv||{}).sort((a,b)=>b[1]-a[1]),berit:m.givt||0,terima:Object.entries(m.rcv||{}).sort((a,b)=>b[1]-a[1]),terimat:m.rcvt||0,
-  graf:{balas:fr},orang:[m.nfr||0],minute:m.min||null,peak:m.peak||null,huruf:m.hrf||0,gelar:G,title:G[0]?.n||'warga df',top:tp,q:m.q||[],bd:m.bd||[]};
- W=[{uid:0,nama:q2(rawName),foto:foto||0,warna,pr,wp:'var(--profile)',kartu:'var(--profile)'}];D.P={0:p};
+  graf:{balas:fr},wajah:A,orang:[m.nfr||0],minute:m.min||null,peak:m.peak||null,huruf:m.hrf||0,gelar:G,title:G[0]?.n||'warga df',top:tp,q:m.q||[],bd:m.bd||[]};
+ W=[{uid:0,nama:q2(rawName),foto:A[m.af??-1]||foto||0,warna,pr,wp:'var(--profile)',kartu:'var(--profile)'}];D.P={0:p};
  selected=0;
 }
 
@@ -83,7 +83,9 @@ function kuisku(p){
  const Q=[],s=p.n+p.hari;
  if(p.peak){const [k,n]=p.peak,L=Object.entries(p.hm).filter(([a,v])=>a!==k&&v<n).sort((a,b)=>b[1]-a[1]).slice(0,6);
   if(n>=5&&L.length>=2)Q.push(['tanggal berapa kamu paling banyak ngirim pesan?',tglp(k),acak([k,L[0][0],L[L.length-1][0]],s).map(tglp),id(n)+' pesan dalam sehari.','hari teramai'])}
- const T=p.top;if(T.length>=2&&T[0][2]>T[1][2]){const o=[T[0],T[1],T[2]].filter(Boolean).map(x=>cut(x[0].replace(/\s+/g,' '),46));
+ const J=p.jam,jx=Math.max(...J),j=J.indexOf(jx),K=J.map((v,i)=>[v,i]).filter(([v])=>v>0&&v<jx).sort((a,c)=>c[0]-a[0]);
+ if(jx>=8&&J.filter(v=>v===jx).length===1&&K.length>=2)Q.push(['jam berapa kamu paling rame?','jam '+J2(j),acak([j,K[0][1],K[K.length-1][1]],s+3).map(i=>'jam '+J2(i)),id(jx)+' pesan di jam itu.','jam teramai']);
+ const T=p.top;if(Q.length<2&&T.length>=2&&T[0][2]>T[1][2]){const o=[T[0],T[1],T[2]].filter(Boolean).map(x=>cut(x[0].replace(/\s+/g,' '),46));
   if(new Set(o).size===o.length)Q.push(['chat mana yang paling banyak dapat reaksi?',o[0],acak(o,s+3),id(T[0][2])+' reaksi, tanggal '+tglp(T[0][1].slice(0,5))+'.','chat paling ramai'])}
  const mx=Math.max(...p.bulan),b=p.bulan.indexOf(mx),O=p.bulan.map((v,i)=>[v,i]).filter(([v,i])=>v>0&&v<mx).sort((a,c)=>c[0]-a[0]);
  if(mx>=8&&p.bulan.filter(v=>v===mx).length===1&&O.length>=2)Q.push(['bulan apa kamu paling rame?',NB[b],acak([b,O[0][1],O[O.length-1][1]],s+5).map(i=>NB[i]),id(mx)+' pesan di bulan itu.','bulan teramai']);
@@ -140,10 +142,10 @@ function posisi(a,p){
 }
 function papan(a,p){
  const [k,r,,,T,N]=p.bd[0],row=(x,me)=>k==='gercep'?secLabel(x):id(x);
- const near=N.filter(x=>x[0]>3);
+ const near=N.filter(x=>x[0]>3),muka=i=>p.wajah[i]||0;
  return {c:'gc',h:`${LT(`Kamu nomor <span class="hl">${id(r)}</span> di papan “${emo(PAPAN[k][0])}”.`)}
- <div class="pd k" style="--d:140">${[1,0,2].map(i=>T[i]&&[i,T[i]]).filter(Boolean).map(([i,x])=>`<div class="p${i+1}">${r===i+1?av(0,a.nama,a.foto):av(i*3+1,x[0],0)}<em>${i+1}</em><b>${es(x[0])}</b><small>${row(x[1])}</small></div>`).join('')}</div>
- ${near.length?`<div class="ls lb">${near.map(([n,nm,v,me],i)=>`<div class="rw k ${me?'aku':''}" style="--d:${300+i*60}"><em>${id(n)}</em>${me?av(0,a.nama,a.foto):av(n,nm,0)}<span>${es(nm)}</span><b>${row(v)}</b></div>`).join('')}</div>`:''}`}
+ <div class="pd k" style="--d:140">${[1,0,2].map(i=>T[i]&&[i,T[i]]).filter(Boolean).map(([i,x])=>`<div class="p${i+1}">${r===i+1?av(0,a.nama,a.foto):av(i*3+1,x[0],muka(x[2]))}<em>${i+1}</em><b>${es(x[0])}</b><small>${row(x[1])}</small></div>`).join('')}</div>
+ ${near.length?`<div class="ls lb">${near.map(([n,nm,v,me,f],i)=>`<div class="rw k ${me?'aku':''}" style="--d:${300+i*60}"><em>${id(n)}</em>${me?av(0,a.nama,a.foto):av(n,nm,muka(f))}<span>${es(nm)}</span><b>${row(v)}</b></div>`).join('')}</div>`:''}`}
 }
 
 /* 4 · gercep */
@@ -213,7 +215,8 @@ function wheelGame(){
  }}
 }
 function isian(){
- const src=[...(R0.top||[]).map(x=>[x[0],x[1]]),...(R0.q||[])],seen=new Set(),W1=[],bag=new Set();
+ const top=R0.top||[],tampil=new Set([...top.slice(0,3).map(x=>x[0]),top[R0.an||0]?.[0],R0.first?.[0],R0.st?.[0],R0.ev?.[0]?.[1],...(R0.ph||[]).map(x=>x[3])]);
+ const src=[...top.map(x=>[x[0],x[1]]),...(R0.q||[]).slice(1).reverse(),...(R0.ev||[]).slice(1).filter(x=>x[1]).map(x=>[x[1],x[2]])].filter(x=>!tampil.has(x[0])),seen=new Set(),W1=[],bag=new Set();
  const words=t=>t.match(/[a-zA-Z]{4,12}/g)||[];src.forEach(([t])=>words(t).forEach(w=>bag.add(w.toLowerCase())));
  const umum=/^(yang|udah|sudah|juga|buat|kalo|kalau|gais|banget|bisa|dari|sama|tapi|kayak|kayanya|pake|lagi|terus|akhirnya|belum|harus|masih|mana|semua|cuma|allah|alloh|yesus|tuhan|nabi|rasul|quran|babi|anjing|anjir|anjay|bangsat|goblok|tolol|bego|mati|http.*|wkwk.*|haha.*)$/i;
  for(const [t,d] of src){if(t.length>90||/\n/.test(t)||seen.has(t))continue;seen.add(t);const c=words(t).filter(w=>!umum.test(w)&&t.split(w).length===2);if(t.split(/\s+/).length<4||!c.length)continue;
@@ -283,10 +286,10 @@ function rekapku(a,p){
  const add=(L,ok,k,v)=>ok&&L.push([k,v]);
  add(A,/^\d{4}-\d\d-\d\d/.test(p.join[0]),'Kamu masuk DF',+p.join[0].slice(8,10)+' '+BL[p.join[0].slice(5,7)-1]+' '+p.join[0].slice(0,4));
  add(A,p.n,'Kamu ngirim',id(p.n)+' pesan');add(A,p.hari,'Kamu nongol',id(p.hari)+' hari');add(A,p.streak[0]>1,'Kamu nongol tanpa putus',id(p.streak[0])+' hari');add(A,p.hilang[0]>2,'Kamu paling lama hilang',id(p.hilang[0])+' hari');
- add(B,p.n>=5,'Kamu paling rame',NB[b]);add(B,p.n>=5,'Kamu paling sering nongol jam',J2(t)+'.00');add(B,p.orang[0],'Kamu ngobrol sama',id(p.orang[0])+' orang');add(B,d,'Kamu paling sering sama',d&&es(d[1]));add(B,p.berit,'Kamu ngasih',id(p.berit)+' reaksi');add(B,p.terimat,'Kamu dapat',id(p.terimat)+' reaksi');add(B,p.huruf>50,'Kamu ngetik',id(p.huruf)+' huruf');
+ add(B,p.n>=5,'Kamu paling rame',NB[b]);add(B,p.n>=5,'Jam paling rame kamu',J2(t)+'.00–'+J2((t+1)%24)+'.00');add(B,p.orang[0],'Kamu ngobrol sama',id(p.orang[0])+' orang');add(B,d,'Kamu paling sering sama',d&&es(d[1]));add(B,p.berit,'Kamu ngasih',id(p.berit)+' reaksi');add(B,p.terimat,'Kamu dapat',id(p.terimat)+' reaksi');add(B,p.huruf>50,'Kamu ngetik',id(p.huruf)+' huruf');
  return {c:'pgt',h:`${LT('Ini semua yang kamu lakuin di 2026.')}${A.length?`<div class="k" style="--d:100">${baris(A)}</div>`:''}${B.length?`<div class="k" style="--d:180">${baris(B)}</div>`:''}<div class="gx"></div>`}
 }
-const resiChat=()=>savePick?R0.q[savePick-1]:R0.st?[R0.st[0],R0.st[1]]:R0.first?[R0.first[0],R0.first[1]]:null;
+const resiChat=()=>savePick?R0.q[savePick-1]:R0.st?[R0.st[0],R0.st[1]]:R0.q?.[0]?R0.q[0]:R0.first?[R0.first[0],R0.first[1]]:null;
 function stub(a,p){
  return {c:'dk newPage stubPage',jump:'resi kenangan',ms:Infinity,h:`<div class="miniCap">${gift('gift')}paket diterima</div>
  <div class="paperEnd"><header><b>df</b><strong>wrapped 2026</strong></header><h1>${a.nama}</h1><p>${emo(p.title)}</p>
@@ -337,7 +340,7 @@ function ensureDeck(i){
  [m.lat?'gercep':'reaksimu',m.lat?'kilat':'nangisb',[...ok(m.lat,()=>gercep()),...(p.berit>=8&&p.terimat>=8&&p.beri.some(x=>D.E[x[0]])&&p.terima.some(x=>D.E[x[0]])?[U.reaksi(a,p)]:ok(p.berit||p.terimat,()=>reaksiSatu()))]],
  ['satu frekuensi','bales',[...ok(fr.length>=4&&fr[0][2]>fr[1][2]&&fr[0][2]>=5,()=>tebakTeman(p)),...ok(fr.length>=3,()=>U.graf(a,p,`Kamu ngobrol sama ${id(p.orang[0])} orang.`))]],
  ['kamu ada di sini','kalender',(m.ev||[]).length?[adaDiSini()]:[]],
- [m.st||p.top.length||!p.n?'ceritamu':'chatmu','ketik',[...(m.st?[cerita()]:p.top.length&&p.top[0][2]?[andalan()]:ok(!p.n&&(m.rp||[]).length,()=>kamuReact())),...ok((m.q||[]).length>=6,()=>wheelGame()),...ok(kode.length>=2,()=>U.kode(a,kode)),...ok(m.st&&p.top.length>=3,()=>U.top(a,p,p.top.map(x=>({t:cut(x[0],150),d:tglp(x[1].slice(0,5)),r:x[2],e:D.E[x[4]]?x[4]:'❤'}))))]],
+ [m.st||p.top.length||!p.n?'ceritamu':'chatmu','ketik',[...(m.st?[cerita()]:p.top.length&&p.top[0][2]?[andalan()]:ok(!p.n&&(m.rp||[]).length,()=>kamuReact())),...ok((m.q||[]).length>=6,()=>wheelGame()),...ok(kode.length>=2,()=>U.kode(a,kode)),...ok(m.st&&p.top.length>=5,()=>U.top(a,p,p.top.slice(3).map(x=>({t:cut(x[0],150),d:tglp(x[1].slice(0,5)),r:x[2],e:D.E[x[4]]?x[4]:'❤'}))))]],
  ['fotomu','pesta',(m.ph||[]).length?[fotoku()]:[]],
  ['gelarmu','mahkota',[U.gosok(a,emo(p.title),emo(p.gelar[0]?.k||''),'mahkota'),...ok(p.gelar.length>=2,()=>U.koleksi(a,p)),keychain(a,p),...ok(p.n>=5,()=>rekapku(a,p)),stub(a,p)]]
  ];

@@ -45,7 +45,7 @@ async function me(req, env) {
   if (!id) return json(401, { ok: false });
   const r = await env.DB.prepare('SELECT j,f FROM warga WHERE id=?1').bind(id).first();
   if (!r) return json(404, { ok: false });
-  const f = r.f ? r.f.split(',').map(Number).filter(Number.isSafeInteger).slice(0, 5) : [];
+  const f = r.f ? r.f.split(',').map(Number).filter(Number.isSafeInteger).slice(0, 24) : [];
   let a = [];
   if (f.length) try {
     const { results } = await env.DB.prepare(`SELECT id,b FROM foto WHERE id IN (${f.map((_, i) => '?' + (i + 1)).join(',')})`).bind(...f).all();

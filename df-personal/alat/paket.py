@@ -58,11 +58,11 @@ for m in M:
     if rp: m['rp']=[[a[0],nama(a[1]) if bersih(nama(a[1])) else '',*a[2:]] for a in rp[:1]]
     tr=x.get('tr') or [];o=orig.get(m['id'],[])
     if m.get('top'):  # chat andalan: utamakan yang ada balasannya, ada isinya, dan belum tampil di label paket
-        L=[]
+        L=[];lain={a.get('cap') for a in PH.get(m['id'],[])}|{e[1] for e in ev}
         for j,t in enumerate(m['top']):
             i=o.index(t[0]) if t[0] in o else -1;b=tr[i] if 0<=i<len(tr) else None
             if not(b and bersih(b[0]) and bersih(nama(b[1]))): b=None
-            L.append((2*bool(b)+2*(len(t[0])>=25)+(j>=3),-j,b))
+            L.append((2*bool(b)+2*(len(t[0])>=25)+3*(j>=3)-4*(t[0] in lain),-j,b))
         _,j,b=max(L,key=lambda x:x[:2])
         if j: m['an']=-j
         if b: m['tr']=[[b[0],nama(b[1])]]
@@ -71,13 +71,13 @@ minv={'pesan':5,'hadir':3,'streak':3,'malam':5,'subuh':3,'beri':10,'dapat':10,'n
 B=collections.defaultdict(list)
 for k,f in met.items():
     L=[(f(m),m) for m in M if (m.get('lat') if k=='gercep' else f(m)>0)];L.sort(key=lambda x:(-x[0],x[1]['id']))
-    V=[-v for v,_ in L];T=len(L);t3=[[m['_n'],abs(v)] for v,m in L[:3]]
+    V=[-v for v,_ in L];T=len(L);t3=[[m['_n'],abs(v),m['id']] for v,m in L[:3]]
     for i,(v,m) in enumerate(L):
         r=bisect.bisect_left(V,-v)+1
         if k=='gercep': m['lr']=[r,T]
         if k!='gercep' and v<minv[k]: continue
         if r>max(300,T*.4): continue
-        lo=max(0,min(i-2,T-5));N=[[bisect.bisect_left(V,-a)+1,(x['n'] if x is m else x['_n']),abs(a),int(x is m)] for a,x in L[lo:lo+5]]
+        lo=max(0,min(i-2,T-5));N=[[bisect.bisect_left(V,-a)+1,(x['n'] if x is m else x['_n']),abs(a),int(x is m),x['id']] for a,x in L[lo:lo+5]]
         B[m['id']].append((r/T,r,[k,r,T,abs(v),t3,N]))
 keep='id n join c d hm jam bln streak gap min m0 twin hrf first firstx top q peak plog nfr giv givt rcv rcvt lat lr gl st night dawn rs ev evn rp tr an'.split()
 sql=open(out+'/d1.sql','w');sql.write('DROP TABLE IF EXISTS warga;\nDROP TABLE IF EXISTS foto;\nCREATE TABLE warga(id INTEGER PRIMARY KEY,j TEXT NOT NULL,f TEXT NOT NULL) WITHOUT ROWID;\nCREATE TABLE foto(id INTEGER PRIMARY KEY,b TEXT NOT NULL) WITHOUT ROWID;\n')
@@ -99,7 +99,14 @@ for m in M:
         c=a.get('cap') or '';ph.append([a['d'],a['r'],a.get('e') or '',c[:120] if bersih(c) else '']);stat['foto_warga']+=1
         if m['id'] in want: PF[m['id']].append('data:image/webp;base64,'+base64.b64encode(b).decode())
     if ph: p['ph']=ph
-    fr=(m.get('fr') or [])[:8];p['fr']=[[nama(f[1]),f[2],f[3]] for f in fr];ids=[f[0] for f in fr][:5];need|=set(ids)&av
+    fr=(m.get('fr') or [])[:8];p['fr']=[[nama(f[1]),f[2],f[3]] for f in fr];ids=[f[0] for f in fr]+[m['id']]
+    if p.get('bd'):  # foto di papan pertama saja; angka terakhir = urutan foto
+        def ke(i):
+            if i not in av: return -1
+            if i not in ids: ids.append(i)
+            return ids.index(i)
+        k,r,T,v,t3,N=p['bd'][0];p['bd']=[[k,r,T,v,[[*x[:2],ke(x[2])] for x in t3],[[*x[:4],ke(x[4])] for x in N]]]+[[*b[:4],[],[]] for b in p['bd'][1:]]
+    p['af']=len(fr);need|=set(ids)&av
     j=json.dumps(p,ensure_ascii=False,separators=(',',':'));sz.append(len(j.encode()));pj[m['id']]=(p,ids)
     sql.write(f"INSERT INTO warga VALUES({m['id']},{esc(j)},{esc(','.join(map(str,ids)))});\n")
     stat['warga']+=1

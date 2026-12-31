@@ -96,7 +96,7 @@ function wakeGame(i){
  function wake(){
    if(done)return false;
    done=true;press=false;charge=1;light();pulse([12,50,18]);box.classList.add('acting','prizeOut');hen.classList.add('woke');
-   out.hidden=false;out.innerHTML=`<small>pukul ${p.minute[0].replace(':','.')} wib</small><strong>${id(p.minute[1])} pesan</strong><p>kalau semua hari ditumpuk, menit ini yang paling ramai buat kamu.</p>`;
+   out.hidden=false;out.innerHTML=`<small>pukul ${p.minute[0].replace(':','.')} wib</small><strong>${id(p.minute[1])} pesan</strong><p>kalau semua hari ditumpuk, menit ini yang paling ramai buat kamu.${jamBeda(p)}</p>`;
    resumeAfter(e,5500);return true
  }
  $$('[data-fire]',e).forEach(b=>{
@@ -112,3 +112,6 @@ function wakeGame(i){
  }}
 }
 
+
+/* menit dan jam teramai bisa beda: sebut dua-duanya biar nggak kelihatan bertabrakan */
+function jamBeda(p){const m=Math.max(...p.jam),j=p.jam.indexOf(m);return m&&j!==+p.minute[0].slice(0,2)?` kalau dihitung per jam, kamu paling rame ${J2(j)}.00–${J2((j+1)%24)}.00.`:''}
