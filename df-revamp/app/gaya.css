@@ -68,3 +68,15 @@ button{font:inherit;color:inherit;border:0;background:none;padding:0}
 /* oops */
 .ops{position:absolute;inset:0;background:#f2f2f2;text-align:center;color:#666;font-size:1.5rem;line-height:1.45;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1.6rem;padding:3rem}.ops img{height:14rem}.ops .btn{width:18rem}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01s!important;transition-duration:.01s!important}}
+[hidden]{display:none!important}
+.oke{background:url(a/bukit.webp) 50%/cover}.oke .atas{margin:9.6rem 1.2rem 0;padding:2.6rem 2rem 2rem;border-radius:1rem 1rem 0 0}.oke h1,.oke .brs{margin:0 1.2rem}.oke .brs{border-radius:0 0 1rem 1rem;overflow:hidden;box-shadow:0 .5rem 1.6rem #0b2d6a40}
+.jdl .kot{overflow:hidden}.jdl .kot img.av{width:100%;height:100%;object-fit:cover}
+.cok{position:absolute;left:50%;bottom:calc(16rem + env(safe-area-inset-bottom));height:18rem;transform:translateX(-50%);transform-origin:50% 100%;filter:drop-shadow(0 .8rem .5rem #0c2f0066);animation:npz 2.6s infinite}.cok.bgn{height:21rem;animation:bgn .3s cubic-bezier(.2,1.8,.4,1),gtr .12s .3s 5}
+@keyframes npz{50%{transform:translateX(-50%) scale(1.02,.97)}}@keyframes bgn{from{transform:translateX(-50%) scale(.7,.5)}}@keyframes gtr{25%{transform:translateX(-51.5%)}75%{transform:translateX(-48.5%)}}
+.btg .g{height:8rem}
+.oke .cek{position:absolute;inset:0;background:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1.4rem;font-size:2rem;transition:opacity .25s,transform .25s;z-index:2}.oke .cek svg{height:8rem}.oke.z .cek{opacity:0;transform:scale(1.1);pointer-events:none}
+.glr{position:absolute;inset:0;visibility:hidden}.oke.z .glr{visibility:visible}.glr .snr{top:38%}
+.knc{position:absolute;left:50%;top:9rem;width:34rem;margin-left:-17rem;transform-origin:42% 6%;filter:drop-shadow(0 1.2rem 1rem #0a2f7855)}.oke.z .knc{animation:ayn 1.6s cubic-bezier(.3,0,.3,1)}@keyframes ayn{0%{transform:translateY(-40rem) rotate(-24deg)}30%{transform:rotate(16deg)}55%{transform:rotate(-9deg)}78%{transform:rotate(4deg)}}
+.knc img{width:100%;display:block}.knc b{position:absolute;left:18.6%;top:77.8%;width:33%;text-align:center;font:700 1.5rem/1.2 system-ui;color:#1b1c20;transform:rotate(5.5deg);white-space:nowrap;overflow:hidden}
+.oke .glr h1{position:absolute;left:1.6rem;right:1.6rem;top:46rem;margin:0;padding:0;background:none;color:#ffe14d;font:5.4rem/1 Lil;-webkit-text-stroke:1.2rem #8a3b00;paint-order:stroke fill;filter:drop-shadow(0 .4rem 0 #6b2c00);overflow-wrap:anywhere}
+.pil.t{padding:.8rem 1.3rem;font:600 1.35rem/1 system-ui;color:#333}.pils{padding:0 1.4rem}

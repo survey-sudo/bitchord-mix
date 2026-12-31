@@ -7,10 +7,10 @@ const PAPAN={pesan:'pesan terbanyak',hadir:'paling sering nongol',streak:'nongol
 function jamWar(){
  const J=R.jam,mx=Math.max(...J),[t,n]=R.min,[hh,mm]=t.split(':').map(Number);
  return {bg:'langit',ms:8500,h:`<div class="jam"><span style="left:2.2rem;top:1.6rem">26ms</span><span style="right:2.2rem;top:1.6rem">WIB</span><b></b><span class="hz" style="left:2.2rem;bottom:1.4rem">60Hz</span><div class="rel" hidden><u></u></div></div>
- <div class="abs c" style="top:33.6rem"><div class="num">${id(n)}</div><div class="lab" style="margin-top:1.4rem">pesan di menit ini</div></div>
- <div class="btg" style="bottom:calc(3rem + env(safe-area-inset-bottom))"><div class="g">${J.map((v,i)=>`<i class="${v===mx?'m':''}" style="height:${Math.max(3,100*v/mx)}%;animation-delay:${i*18}ms"></i>`).join('')}</div><p><span>00</span><span>06</span><span>12</span><span>18</span><span>23</span></p></div>`,
+ <div class="abs c" style="top:31rem"><div class="num" style="font-size:9.6rem">${id(n)}</div><div class="lab" style="margin-top:1.4rem">pesan di menit ini</div></div>
+ <img class="cok" src="a/asleep.webp"><div class="btg" style="bottom:calc(2.2rem + env(safe-area-inset-bottom))"><div class="g">${J.map((v,i)=>`<i class="${v===mx?'m':''}" style="height:${Math.max(3,100*v/mx)}%;animation-delay:${i*18}ms"></i>`).join('')}</div><p><span>00</span><span>06</span><span>12</span><span>18</span><span>23</span></p></div>`,
  on(e){const O=$('.jam',e),b=$('b',O),r=$('.rel',O);let ms=-3000;const awal=(hh*3600+mm*60)*1e3;
-  const gmb=()=>{let x=awal+ms;if(x<0)x+=864e5;b.innerHTML=`${J2(x/36e5%24|0)}:${J2(x/6e4%60|0)}:${J2(x/1e3%60|0)}.<i>${x/100%10|0}</i>`;const m=ms>=0;if(O.classList.contains('m')!==m){O.classList.toggle('m',m);if(m)getar(16)}r.hidden=m;$('.hz',O).hidden=!m;$('u',r).style.transform=`scaleX(${cl(1+ms/3000)})`};
+  const gmb=()=>{let x=awal+ms;if(x<0)x+=864e5;b.innerHTML=`${J2(x/36e5%24|0)}:${J2(x/6e4%60|0)}:${J2(x/1e3%60|0)}.<i>${x/100%10|0}</i>`;const m=ms>=0;if(O.classList.contains('m')!==m){O.classList.toggle('m',m);const C=$('.cok',e);C.src=`a/${m?'awake':'asleep'}.webp`;C.classList.toggle('bgn',m);if(m)getar(16)}r.hidden=m;$('.hz',O).hidden=!m;$('u',r).style.transform=`scaleX(${cl(1+ms/3000)})`};
   gmb();e.detak=d=>{ms+=d;gmb()}}}
 }
 function kado(){
@@ -54,12 +54,12 @@ function kuis(){
 }
 function geser(){
  const g=gelarku();
- return {bg:'bukit',ms:1e9,h:`<div class="rd" style="top:22rem"><div class="jdl"><div class="kot"><img src="a/selamat.webp" style="width:9rem;height:auto"></div><b>Gelar ${es(nama)}</b></div></div>
+ return {bg:'bukit',ms:1e9,h:`<div class="rd" style="top:22rem"><div class="jdl"><div class="kot">${A[R.af??-1]?`<img class="av" src="${A[R.af]}">`:`<img src="a/df.webp">`}</div><b>Gelar ${es(nama)}</b></div></div>
  <div class="rd" style="top:35.4rem;padding:1.4rem"><p style="font-size:1.6rem;margin-bottom:1.4rem">Gelar 2026</p><div class="gsr"><div class="isi">Geser Untuk Pakai</div><div class="knp"></div></div></div>
  <div class="glp"></div><div class="pop">Pakai gelar ini?<div class="dua"><button class="btn g">Batal</button><button class="btn ya">Konfirmasi</button></div></div>
- <div class="oke"><div class="atas">${centang()}<p>Berhasil Dipakai!</p></div><h1>${es(g[0].n)}</h1><div class="brs"><div><span>Nama</span><span>${es(nama)}</span></div>${g[0].k?`<div><span>Dipakai</span><span>${es(g[0].k)}</span></div>`:''}${g.slice(1,4).length?`<div><span>Gelar lain</span><span>${g.slice(1,4).map(x=>es(x.n)).join('<br>')}</span></div>`:''}</div></div>`,
+ <div class="oke"><div class="cek">${centang()}<b>Berhasil Dipakai!</b></div><div class="glr"><div class="snr"></div><div class="knc"><img src="a/kunci.webp"><b>${es(potong(nama,14))}</b></div><h1>${es(g[0].n)}</h1><div class="pils">${g[0].k?`<span class="pil t">${es(g[0].k)}</span>`:''}${g.slice(1,4).map(x=>`<span class="pil t">${es(potong(x.n,30))}</span>`).join('')}</div></div></div>`,
  on(e){const G=$('.gsr',e),k=$('.knp',e),i=$('.isi',e),O=$('.pop',e),gl=$('.glp',e);let x0=null,x=0,ttp=0;const W=()=>G.clientWidth-k.offsetWidth,set=(v,a)=>{x=v;k.style.transition=i.style.transition=a?'.2s':'none';k.style.transform=`translateX(${v}px)`;i.style.left=v+'px'};
-  const tanya=()=>{set(W(),1);getar(14);O.classList.add('y');gl.classList.add('y')},ya=()=>{O.classList.remove('y');gl.classList.remove('y');$('.oke',e).classList.add('y');getar(20);ttp=2;ulangi(e,8000)};
+  const tanya=()=>{set(W(),1);getar(14);O.classList.add('y');gl.classList.add('y')},ya=()=>{O.classList.remove('y');gl.classList.remove('y');const o=$('.oke',e);o.classList.add('y');getar(20);ttp=2;ulangi(e,9000);setTimeout(()=>{o.classList.add('z');getar(12)},950)};
   G.onpointerdown=v=>{G.setPointerCapture(v.pointerId);x0=v.clientX-x};G.onpointermove=v=>{if(x0!==null)set(cl(v.clientX-x0,0,W()))};G.onpointerup=G.onpointercancel=()=>{if(x0===null)return;x0=null;x>W()*.72?tanya():set(0,1)};
   $('.ya',O).onclick=ya;$('.g',O).onclick=()=>{O.classList.remove('y');gl.classList.remove('y');set(0,1)};
   e.lanjut=()=>{if(ttp===2)return false;if(O.classList.contains('y'))ya();else tanya();return true}}}
