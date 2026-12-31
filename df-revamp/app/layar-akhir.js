@@ -34,7 +34,7 @@ function teman(){
 const kantong={};const ambil=i=>kantong[i]||(kantong[i]=Promise.resolve().then(()=>ambilFoto&&ambilFoto(i)).then(u=>{if(!u)throw 0;return u}).catch(()=>{delete kantong[i];return null}));
 function foto(){
  const L=R.ph.slice(0,3),N=L.length;return {bg:'langit',ms:5200,h:`<div class="abs c" style="top:10rem"><div class="lab" style="font-size:3.2rem">fotomu</div></div>${L.map((x,i)=>`<div class="pol" style="--r:${[-3,3.5,-6][i]}deg"><i></i><small><span>${tgl(x[0])}</span>${x[1]?`<span>${x[2]?rx(x[2],0)+' ':''}${id(x[1])}</span>`:''}</small></div>`).join('')}<div class="chl cp" style="top:60.6rem"></div>`,
- on(e){let j=0;const Pp=$$('.pol',e),st=()=>{Pp.forEach((x,i)=>{const z=(i-j+N)%N;x.style.zIndex=9-z;x.style.setProperty('--z',z)});$('.cp',e).innerHTML=L[j][3]?gbl(potong(L[j][3],64),{me:1}):'';ulangi(e,5200)};
+ on(e){let j=0;const Pp=$$('.pol',e),st=()=>{Pp.forEach((x,i)=>{const z=(i-j+N)%N;x.style.zIndex=9-z;x.style.setProperty('--z',z)});$('.cp',e).innerHTML=L[j][3]?gbl(potong(L[j][3],60).replace(/\s+\S{0,3}…$/,'…'),{me:1,s:'font-size:1.8rem'}):'';ulangi(e,5200)};
   Pp.forEach((x,i)=>ambil(i).then(u=>{if(!x.isConnected)return;const w=$('i',x);if(!u){w.textContent='fotonya belum kebuka';return}const g=new Image;g.alt='foto kirimanmu';g.draggable=false;g.onload=()=>{const r=g.width/g.height;if(r<.5||r>1.5)g.className='muat'};g.src=u;w.append(g)}));
   e.lanjut=()=>{if(j>=N-1)return false;j++;getar(8);st();return true};st()}}
 }
