@@ -10,5 +10,6 @@
   "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*", "/bot"] },
   "routes": [{ "pattern": "my.2026.dfwrapped.id", "custom_domain": true }],
   "vars": { "SITUS": "https://my.2026.dfwrapped.id/", "KOMUNITAS": "https://2026.dfwrapped.id" },
-  "d1_databases": [{ "binding": "DB", "database_name": "dfwrapped-personal", "database_id": "ISI_DARI_WRANGLER_D1_CREATE" }]
+  "d1_databases": [{ "binding": "DB", "database_name": "dfwrapped-personal", "database_id": "ISI_DARI_WRANGLER_D1_CREATE" },
+    { "binding": "FOTO", "database_name": "dfwrapped-foto", "database_id": "ISI_DARI_WRANGLER_D1_CREATE_FOTO" }]
 }

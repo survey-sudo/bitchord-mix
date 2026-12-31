@@ -8,7 +8,8 @@
  const kom='<a class="gBtn sec" href="'+KOMUNITAS+'">buka wrapped komunitas</a>';
  const bot=document.querySelector('meta[name=df-bot]')?.content||'';
  const lewatBot=()=>kartu('paketmu dikirim lewat Telegram.','buka botnya, ketuk tombolnya, dan Telegram yang bilang ke kami ini memang kamu. kamu nggak perlu ngetik password atau nomor HP.',(bot?'<a class="gBtn" href="https://t.me/'+encodeURIComponent(bot)+'?startapp">buka di Telegram</a>':'')+kom);
- function mulai(res,foto){pasang(res,foto);G.hidden=true;G.innerHTML='';document.body.classList.add('siap');showcase()}
+ const satuFoto=async i=>{const r=await fetch('/api/foto',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({initData:init,i}),cache:'no-store',credentials:'omit'});return r.ok?URL.createObjectURL(await r.blob()):null};
+ function mulai(res,foto){if(res.p)res.foto=i=>res.p[i];else if(init)res.foto=satuFoto;pasang(res,foto);G.hidden=true;G.innerHTML='';document.body.classList.add('siap');showcase()}
  async function masuk(){
   if(!init)return lewatBot();
   kartu('sebentar, paketmu lagi dicari.','');

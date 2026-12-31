@@ -40,7 +40,7 @@ function gelarku(m){
 
 /* payload server -> bentuk yang dipakai kartu */
 function pasang(res,foto){
- const m=res.m,A=res.a||[];R0=m;savePick=0;rawName=(m.n||'kamu').trim();
+ const m=res.m,A=res.a||[];R0=m;for(const k in kantong)delete kantong[k];DFfoto=res.foto||null;savePick=0;rawName=(m.n||'kamu').trim();
  const warna=['#0a7cff','#e0521c','#12a37a'][m.id?m.id%3:rawName.length%3],pr=['#164fce','#ae3119','#007258'][m.id?m.id%3:rawName.length%3];
  const c=m.c||0,G=gelarku(m),tp=(m.top||[]);
  const fr=(m.fr||[]).map((f,i)=>[i*3+1,f[0],f[1]+f[2],A[i]||0,f[2],f[1]]).sort((a,b)=>b[2]-a[2]);
@@ -222,7 +222,50 @@ function isian(){
  return W1;
 }
 
-/* 7 · gelarmu */
+/* 6 · kamu ada di sini: nama acara sama dengan halaman komunitas */
+const ACARA=[['01-11','voc famima 5 ribu'],['01-18','voc scroll shopee'],['01-26','MOCHIDUBAI'],['01-29','matahari salah harga'],['02-02','2.2'],['02-11','getok beduk shopee'],['02-11','nego neko'],['03-03','3.3'],['03-09','bug kopken'],['03-09','ketupat toped'],['04-03','tangga mr diy'],['04-04','4.4'],['04-16','bug hokben'],['05-05','voc toped 1 juta'],['05-08','hotel 5.5 traveloka'],['05-12','klikidm 50%'],['05-15','sour sally 18 ribu'],['06-01','HIPDUTMENDUNIA'],['06-06','CIEDAPETMOTORBARU'],['06-06','emas 10 gram'],['06-18','voc idm di gojek'],['06-24','tv tcl dateng'],['06-25','pc rp1'],['07-07','kunci toped 7.7'],['07-20','fesbol'],['07-24','xxi goceng'],['07-24','CHEESEPLATTER'],['08-08','getok telur'],['08-11','pilok 81%'],['08-15','teriak merdeka'],['08-17','grab 81%'],['08-25','goceng isi 25 ribu'],['09-01','saff & co'],['09-08','voc naik level'],['09-09','live 999 ribu'],['09-29','fold8 3 juta'],['10-05','bug uno'],['10-22','hari caps lock'],['10-23','bangor rp5'],['10-24','bug paragon'],['11-02','dandils'],['11-03','pizza box tts'],['11-11','voc pesawat 10 juta'],['11-25','tumbler 10 ribu'],['11-28','kuis nona'],['12-02','cfc sama pc rp12'],['12-09','tts wrapped'],['12-12','voc mudik 12.12'],['12-30','tukpo tsel']];
+function adaDiSini(){
+ const L=R0.ev.slice(0,6).sort((a,b)=>a[2]<b[2]?-1:1),T=R0.evn||L.length;
+ return {c:'dk newPage adaP',jump:'kamu ada di sini',ms:Infinity,h:`<div class="miniCap">${pic('small/kalender')}kamu ada di sini</div>
+ <h1>${L.length>1?'kamu ikut rame di '+id(T)+' momen DF.':'kamu ikut rame pas '+emo(ACARA[L[0][0]][1])+'.'}</h1>
+ ${L.length>1?`<div class="cap6">${L.map(x=>`<button data-x><b>${tglp(ACARA[x[0]][0])}</b><span>${es(ACARA[x[0]][1])}</span></button>`).join('')}</div>`:''}
+ <div class="adaB" aria-live="polite"></div>`,
+ on(e){let j=-1;const B=$$('.cap6 button',e),O=$('.adaB',e),lihat=new Set;
+  const buka=k=>{j=k;lihat.add(k);const [,t,d,c,em1]=L[k];B.forEach((b,i)=>b.classList.toggle('pilih',i===k));
+   O.innerHTML=t?`<div class="tgd">${tglp(d.slice(0,5))}</div>${bb(cut(t,200),jamT(d.slice(-5)),{me:1})}${c>1?`<p>kamu ngirim ${id(c)} pesan soal ini.</p>`:''}`:`<p>kamu nggak ngetik, tapi react${em1?' '+emo(em1):''} di chat soal ini.</p>`;resumeAfter(e,t?4200+t.length*25:3400)};
+  B.forEach((b,i)=>b.onclick=()=>buka(i));e.advance=()=>{const k=L.findIndex((_,i)=>!lihat.has(i));if(k<0)return false;buka(k);return true};
+  e.roundProgress=()=>lihat.size/(L.length+1);e.how=()=>'ketuk tanggal buat lihat chatmu';buka(0)}}
+}
+
+/* 7 · ceritamu, kalau nggak ada cerita: chat yang paling banyak dapat reaksi */
+const teksAndalan=([t,d,r,b])=>{const h=+d.slice(6,8);return b>=5?`dibales ${id(b)} kali, dapet ${id(r)} reaksi.`:h<4?`jam ${h?h+' pagi':'12 malam'}, dapet ${id(r)} reaksi.`:r>=10?`chatmu yang paling rame, ${id(r)} reaksi.`:`dapet ${id(r)} reaksi.`};
+function andalan(){
+ const x=R0.top[0],[t,d,r]=x,B=(R0.tr||[])[0];
+ return {c:'tgc crt',jump:'chat andalanmu',ms:Math.min(15000,7500+t.length*30),h:`${LT(teksAndalan(x))}<div class="obr"><div class="tgd">${tglp(d.slice(0,5))}</div>${bb(cut(t,280),jamT(d.slice(-5)),{d:260,me:1,r:id(r),re:D.E[x[4]]?x[4]:'❤'})}${B?bb(cut(B[0],140),'',{d:900,n:es(B[1])}):''}</div>`}
+}
+function kamuReact(){
+ const [t,n,d,e1,r]=R0.rp[0];
+ return {c:'tgc crt',jump:'yang kamu react',ms:Math.min(15000,7500+t.length*30),h:`${LT(`Kamu react ${emo(e1)} di chat ini.`,r>1?'total reaksinya '+id(r)+'.':'')}<div class="obr"><div class="tgd">${tglp(d.slice(0,5))}</div>${bb(cut(t,280),jamT(d.slice(-5)),{d:260,n:es(n||'warga df')})}</div>`}
+}
+
+/* 8 · foto andalanmu: gambarnya diambil lewat server, cuma buat pemiliknya */
+const kantong={};
+const ambil=i=>kantong[i]||(kantong[i]=(async()=>{if(DFfoto)return DFfoto(i)})().then(u=>{if(!u)throw 0;return u}).catch(()=>{delete kantong[i];return null}));
+let DFfoto=null;
+function fotoku(){
+ const L=R0.ph.slice(0,3),N=L.length,ada=L[0][1]>0;
+ return {c:'dk newPage fotoP',jump:'foto andalanmu',ms:Infinity,h:`<div class="miniCap">${pic('small/pesta')}foto andalanmu</div>
+ <h1>${ada?(N>1?'fotomu yang paling rame.':'foto ini dapet '+id(L[0][1])+' reaksi.'):'foto yang kamu kirim di df.'}</h1>
+ <button data-x class="tumpuk" aria-label="foto berikutnya">${L.map((x,i)=>`<span class="pol" style="--r:${[-3,3.5,-6][i]}deg"><i></i><small>${tglp(x[0].slice(0,5))}${x[1]?' · '+id(x[1])+' reaksi':''}</small></span>`).join('')}</button>
+ <p class="say" role="status"></p>`,
+ on(e){let j=0;const P=$$('.pol',e),say=$('.say',e),lihat=new Set([0]);
+  const susun=()=>{P.forEach((x,i)=>{const z=(i-j+N)%N;x.style.zIndex=9-z;x.style.setProperty('--z',z)});say.innerHTML=L[j][3]?'“'+emo(cut(L[j][3],90))+'”':N>1?'ketuk fotonya buat lihat yang lain.':'';resumeAfter(e,6200)};
+  P.forEach((x,i)=>ambil(i).then(u=>{if(!x.isConnected)return;if(u){const g=new Image;g.alt='foto kirimanmu';g.draggable=false;g.src=u;$('i',x).append(g)}else $('i',x).textContent='fotonya belum kebuka. sinyalnya putus.'}));
+  const lagi=()=>{if(N<2)return;j=(j+1)%N;lihat.add(j);pulse(8);susun()};
+  $('.tumpuk',e).onclick=lagi;e.advance=()=>{if(lihat.size>=N)return false;lagi();return true};e.roundProgress=()=>lihat.size/(N+1);e.how=()=>'ketuk foto buat ganti';susun()}}
+}
+
+/* 9 · gelarmu */
 function keychain(a,p){
  return {c:'tag26',jump:'gantungan kunci',ms:9000,h:`
  <div class="inscription">gelar ${a.nama} tahun ini</div><h1 class="lt">${emo(p.title)}</h1>
@@ -293,7 +336,9 @@ function ensureDeck(i){
  ['posisimu','piala',p.bd.length?[myChest(p),posisi(a,p),papan(a,p)]:[]],
  [m.lat?'gercep':'reaksimu',m.lat?'kilat':'nangisb',[...ok(m.lat,()=>gercep()),...(p.berit>=8&&p.terimat>=8&&p.beri.some(x=>D.E[x[0]])&&p.terima.some(x=>D.E[x[0]])?[U.reaksi(a,p)]:ok(p.berit||p.terimat,()=>reaksiSatu()))]],
  ['satu frekuensi','bales',[...ok(fr.length>=4&&fr[0][2]>fr[1][2]&&fr[0][2]>=5,()=>tebakTeman(p)),...ok(fr.length>=3,()=>U.graf(a,p,`Kamu ngobrol sama ${id(p.orang[0])} orang.`))]],
- ['ceritamu','ketik',[...ok(m.st,()=>cerita()),...ok((m.q||[]).length>=6,()=>wheelGame()),...ok(kode.length>=2,()=>U.kode(a,kode)),...ok(p.top.length>=3,()=>U.top(a,p,p.top.map(x=>({t:cut(x[0],150),d:tglp(x[1].slice(0,5)),r:x[2],e:D.E[x[4]]?x[4]:'❤'}))))]],
+ ['kamu ada di sini','kalender',(m.ev||[]).length?[adaDiSini()]:[]],
+ [m.st||p.top.length||!p.n?'ceritamu':'chatmu','ketik',[...(m.st?[cerita()]:p.top.length&&p.top[0][2]?[andalan()]:ok(!p.n&&(m.rp||[]).length,()=>kamuReact())),...ok((m.q||[]).length>=6,()=>wheelGame()),...ok(kode.length>=2,()=>U.kode(a,kode)),...ok(m.st&&p.top.length>=3,()=>U.top(a,p,p.top.map(x=>({t:cut(x[0],150),d:tglp(x[1].slice(0,5)),r:x[2],e:D.E[x[4]]?x[4]:'❤'}))))]],
+ ['fotomu','pesta',(m.ph||[]).length?[fotoku()]:[]],
  ['gelarmu','mahkota',[U.gosok(a,emo(p.title),emo(p.gelar[0]?.k||''),'mahkota'),...ok(p.gelar.length>=2,()=>U.koleksi(a,p)),keychain(a,p),...ok(p.n>=5,()=>rekapku(a,p)),stub(a,p)]]
  ];
  a.s=[];a.bab=[];for(const [t,k,d] of B)if(d.length){a.bab.push([t,a.s.length,k]);a.s.push(...d)}

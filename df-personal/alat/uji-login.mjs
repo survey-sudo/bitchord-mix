@@ -2,7 +2,7 @@ import w,{siapa} from '../src/worker.js';import {createHmac} from 'node:crypto';
 const tok='123:TEST',sign=(o,t=tok)=>{const s=Object.entries(o).map(([k,v])=>k+'='+v).sort().join('\n');return new URLSearchParams({...o,hash:createHmac('sha256',createHmac('sha256','WebAppData').update(t).digest()).update(s).digest('hex')}).toString()};
 const now=Math.floor(Date.now()/1000),U=(id,x={})=>({auth_date:String(now),query_id:'AA',user:JSON.stringify({id,first_name:'A&=b 😭'}),signature:'x',...x});
 const rows={1:{j:'{"n":"satu"}',f:'2'},2:{j:'{"n":"dua"}',f:''}};let ids=[];
-const env={BOT_TOKEN:tok,WEBHOOK_SECRET:'s3',SITUS:'https://x/',KOMUNITAS:'https://y',ASSETS:{fetch:()=>new Response('asset')},DB:{prepare:q=>({bind:(...b)=>({first:async()=>{ids.push(b[0]);return rows[b[0]]||null},all:async()=>({results:b.map(i=>({id:i,b:'QUJD'}))})})})}};
+const env={BOT_TOKEN:tok,WEBHOOK_SECRET:'s3',SITUS:'https://x/',KOMUNITAS:'https://y',ASSETS:{fetch:()=>new Response('asset')},FOTO:{prepare:()=>({bind:(...b)=>({first:async()=>{ids.push(b);return b[0]===1&&b[1]===0?{b:[82,73]}:null}})})},DB:{prepare:q=>({bind:(...b)=>({first:async()=>{ids.push(b[0]);return rows[b[0]]||null},all:async()=>({results:b.map(i=>({id:i,b:'QUJD'}))})})})}};
 const post=(b,p='/api/me',h={})=>w.fetch(new Request('https://t'+p,{method:'POST',body:typeof b==='string'?b:JSON.stringify(b),headers:h}),env);
 let r=await post({initData:sign(U(1))});assert.equal(r.status,200);assert.match(r.headers.get('cache-control'),/no-store/);assert.deepEqual(await r.json(),{m:{n:'satu'},a:['data:image/webp;base64,QUJD']});
 assert.equal((await post({initData:sign(U(3))})).status,404);
@@ -14,4 +14,6 @@ assert.equal((await post({id:2})).status,401);assert.equal((await post('x')).sta
 ids=[];r=await post({initData:sign(U(1)),id:2,user:2},'/api/me?id=2');assert.deepEqual(ids,[1]);
 assert.equal((await post({message:{chat:{id:5,type:'private'}}},'/bot')).status,404);
 r=await (await post({message:{chat:{id:5,type:'private'},text:'/start'}},'/bot',{'X-Telegram-Bot-Api-Secret-Token':'s3'})).json();assert.equal(r.chat_id,5);
+ids=[];r=await post({initData:sign(U(1)),i:0,id:2},'/api/foto?id=2');assert.equal(r.status,200);assert.equal(r.headers.get('content-type'),'image/webp');assert.match(r.headers.get('cache-control'),/no-store/);assert.deepEqual([...new Uint8Array(await r.arrayBuffer())],[82,73]);assert.deepEqual(ids,[[1,0]]);
+assert.equal((await post({initData:sign(U(2)),i:0},'/api/foto')).status,404);assert.equal((await post({i:0,id:1},'/api/foto')).status,401);assert.equal((await post({initData:sign(U(1)),i:'0 OR 1'},'/api/foto')).status,400);assert.equal((await w.fetch(new Request('https://t/api/foto'),env)).status,405);
 assert.equal(await siapa(sign(U(1)),''),null);console.log('login: semua lolos');

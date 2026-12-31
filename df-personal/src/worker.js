@@ -1,5 +1,6 @@
 /* my.2026.dfwrapped.id
    POST /api/me   badan: {initData}. Tanda tangan Telegram dicek, lalu ID di dalamnya jadi satu-satunya kunci.
+   POST /api/foto badan: {initData, i}. Foto ke-i milik ID yang sama.
    POST /bot      webhook bot: balas /start dengan tombol Mini App.
    Selain itu: berkas publik (public/), tanpa data warga. */
 const enc = new TextEncoder();
@@ -21,6 +22,19 @@ export async function siapa(initData, token, now = Date.now(), umur = 86400) {
   const t = Number(q.get('auth_date')), s = now / 1000;
   if (!Number.isSafeInteger(t) || t > s + 300 || s - t > umur) return null;
   try { const u = JSON.parse(q.get('user')); return Number.isSafeInteger(u.id) && u.id > 0 && !u.is_bot ? u.id : null } catch { return null }
+}
+
+/* foto milik ID yang terverifikasi saja; permintaan cuma boleh memilih urutan 0-2 */
+async function fotoku(req, env) {
+  if (req.method !== 'POST') return json(405, { ok: false });
+  if (Number(req.headers.get('content-length') || 0) > 10000) return json(413, { ok: false });
+  let b; try { b = JSON.parse((await req.text()).slice(0, 10000)) } catch { return json(400, { ok: false }) }
+  const id = await siapa(b?.initData, env.BOT_TOKEN);
+  if (!id) return json(401, { ok: false });
+  if (![0, 1, 2].includes(b.i)) return json(400, { ok: false });
+  const r = await env.FOTO.prepare('SELECT b FROM fotoku WHERE id=?1 AND k=?2').bind(id, b.i).first();
+  if (!r) return json(404, { ok: false });
+  return new Response(new Uint8Array(r.b), { headers: { ...PRIVAT, 'Content-Type': 'image/webp' } });
 }
 
 async function me(req, env) {
@@ -57,6 +71,7 @@ export default {
     const p = new URL(req.url).pathname;
     try {
       if (p === '/api/me') return await me(req, env);
+      if (p === '/api/foto') return await fotoku(req, env);
       if (p === '/bot') return await bot(req, env);
       if (p.startsWith('/api/')) return json(404, { ok: false });
       return env.ASSETS.fetch(req);
