@@ -155,3 +155,6 @@ html{font-size:min(100vw/39,100vh/74);font-size:min(100vw/39,100dvh/74)}
 .cok{height:min(18rem,calc(100vh - 60rem))}.cok.bgn{height:min(21rem,calc(100vh - 60rem))}
 .rsi .knc{width:20rem;margin-left:-9.6rem;top:-5rem}.rsi{padding-top:14.8rem}.rsi dt:first-letter{text-transform:uppercase}
 .jam{top:9.4rem;height:17rem}
+/* pesan awal & cerita */
+.spk{align-self:flex-end;margin:-1.6rem 3.4rem 0 0;filter:drop-shadow(0 .8rem .5rem #0c2f0066);transform-origin:50% 100%;animation:spk .6s .35s both cubic-bezier(.2,1.6,.4,1),npz2 2.4s 1s infinite}@keyframes spk{from{transform:scale(0)}}@keyframes npz2{50%{transform:rotate(-3deg)}}
+.tpk{position:absolute;left:1rem;right:1rem;bottom:calc(8.4rem + env(safe-area-inset-bottom));height:22rem;z-index:0!important}.tpk span{position:absolute;width:var(--w);margin-left:calc(var(--w)/-2);transform:rotate(var(--r));font-size:calc(var(--w)*.8);line-height:1;animation:jth .6s both cubic-bezier(.3,1.3,.5,1);filter:drop-shadow(0 .8rem .6rem #0c2f0077)}.tpk img{width:100%;display:block}@keyframes jth{from{transform:translateY(-60rem) rotate(40deg)}}
