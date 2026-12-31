@@ -161,3 +161,4 @@ html{font-size:min(100vw/39,100vh/74);font-size:min(100vw/39,100dvh/74)}
 /* emoji di dalam teks */
 img.ej{display:inline-block!important;height:1.18em!important;width:auto!important;max-width:1.5em;margin:0 .06em!important;vertical-align:-.24em!important;filter:none!important;object-fit:contain;border-radius:0!important}.pil small img.ej{height:1.25em!important}
 .tpk img,.em img{object-fit:contain;aspect-ratio:1}
+.ikn img[src^="e/"]{max-height:6.6rem;max-width:7.4rem}
