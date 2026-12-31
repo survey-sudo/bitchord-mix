@@ -10,9 +10,9 @@ const acak=(L,s)=>L.map((x,i)=>[Math.sin((i+1)*(s%9973+7)*1.37)*1e4%1,x]).sort((
 
 const PAPAN={
  pesan:['paling banyak ngirim','pesan','ketik'],hadir:['paling sering nongol','hari','kalender'],streak:['paling lama nggak bolong','hari berturut-turut','piala'],
- malam:['paling rame lewat tengah malam','pesan jam 00–02','mahkota'],subuh:['paling rame jam 3 subuh','pesan jam 03–04','mahkota'],
+ malam:['paling rame lewat tengah malam','pesan jam 00–02','ketik'],subuh:['paling rame jam 3 subuh','pesan jam 03–04','ketik'],
  beri:['paling rajin react','reaksi','pesta'],dapat:['paling banyak dapat reaksi','reaksi','piala'],nangis:['paling sering dikasih 😭','reaksi 😭','nangisb'],
- bales:['paling rajin bales chat','balasan','bales'],dibales:['paling sering dibales','balasan','bales'],nol:['paling rame pas 00.00','pesan jam 00.00–00.04','kilat'],
+ bales:['paling rajin bales chat','balasan','bales'],dibales:['paling sering dibales','balasan','bales'],nol:['paling rame pas 00.00','pesan di 5 menit pertama','mahkota'],
  gercep:['paling cepat react','','kilat']
 };
 const nilai=(k,v)=>k==='gercep'?secLabel(v):id(v)+' '+PAPAN[k][1];
@@ -174,7 +174,7 @@ function reaksiSatu(){ /* cuma salah satu arah yang ada datanya */
 /* 5 · teman sefrekuensi */
 function tebakTeman(p){
  const L=acak(p.graf.balas.slice(0,4),p.n),be=p.graf.balas[0];
- return {c:'ims',h:`${LT('Siapa yang paling sering ngobrol sama kamu?')}<div class="pcr k" style="--d:60">${ic('search')}Cari</div><div class="kzo pin4 k" style="--d:120">${L.map((x,i)=>`<button data-x>${av(i*2+1,x[1],x[3])}<span>${es(x[1])}</span><em>${id(x[2])}</em></button>`).join('')}</div><p class="kzr">Kamu bales <b>${es(be[1])}</b> ${id(be[4])} kali, dan dibales ${id(be[5])} kali.</p>`,
+ return {c:'ims tmn',h:`${LT('Siapa yang paling sering ngobrol sama kamu?')}<div class="pcr k" style="--d:60">${ic('search')}Cari</div><div class="kzo pin4 k" style="--d:120">${L.map((x,i)=>`<button data-x>${av(i*2+1,x[1],x[3])}<span>${es(x[1])}</span><em>${id(x[2])}</em></button>`).join('')}</div><p class="kzr">Kamu bales <b>${es(be[1])}</b> ${id(be[4])} kali, dan dibales ${id(be[5])} kali.</p>`,
  on(e){const O=$('.kzo',e),B=$$('button',O),k=L.indexOf(be);
   const buka=j=>{if(O.classList.contains('buka'))return;O.classList.add('buka');B.forEach((x,i)=>x.classList.add(i===k?'hit':i===j?'slh':'lain'));$('.kzr',e).classList.add('y');resumeAfter(e,5400);if(j===k){pesta(e);pulse(14)}};
   B.forEach((b,i)=>b.onclick=()=>buka(i));e.advance=()=>{if(O.classList.contains('buka'))return false;buka(-1);return true};e.how=()=>'pilih satu orang';resumeAfter(e,10000)}}
@@ -291,10 +291,10 @@ function ensureDeck(i){
  ['paketmu','dada',[...ok(p.top.length>=2,()=>mailroom(a,p)),...ok(p.pertama,()=>U.awal(a,p,m.firstx?'Ini pesan pertamamu di 2026.':'Ini salah satu pesan pertamamu di 2026.')),...ok(m.peak&&(m.plog||[]).length>=3&&m.peak[1]>=5,()=>dayGame())]],
  ['jam war','kalender',[...ok(p.minute&&p.minute[1]>=3,()=>wakeGame(i)),...ok(nhm>=8,()=>U.kalender(a,p,`Kamu nongol ${id(p.hari)} hari.`,p.streak[0]>2?`Paling lama ${id(p.streak[0])} hari tanpa putus.`:'Geser jarimu di kalendernya.')),...ok(p.kembar.some(x=>x)&&p.n>=10,()=>U.kembar(a,p)),...ok(kuis.length>=2,()=>arcade(p))]],
  ['posisimu','piala',p.bd.length?[myChest(p),posisi(a,p),papan(a,p)]:[]],
- ['gercep','kilat',[...ok(m.lat,()=>gercep()),...(p.berit>=8&&p.terimat>=8&&p.beri.some(x=>D.E[x[0]])&&p.terima.some(x=>D.E[x[0]])?[U.reaksi(a,p)]:ok(p.berit||p.terimat,()=>reaksiSatu()))]],
+ [m.lat?'gercep':'reaksimu',m.lat?'kilat':'nangisb',[...ok(m.lat,()=>gercep()),...(p.berit>=8&&p.terimat>=8&&p.beri.some(x=>D.E[x[0]])&&p.terima.some(x=>D.E[x[0]])?[U.reaksi(a,p)]:ok(p.berit||p.terimat,()=>reaksiSatu()))]],
  ['satu frekuensi','bales',[...ok(fr.length>=4&&fr[0][2]>fr[1][2]&&fr[0][2]>=5,()=>tebakTeman(p)),...ok(fr.length>=3,()=>U.graf(a,p,`Kamu ngobrol sama ${id(p.orang[0])} orang.`))]],
  ['ceritamu','ketik',[...ok(m.st,()=>cerita()),...ok((m.q||[]).length>=6,()=>wheelGame()),...ok(kode.length>=2,()=>U.kode(a,kode)),...ok(p.top.length>=3,()=>U.top(a,p,p.top.map(x=>({t:cut(x[0],150),d:tglp(x[1].slice(0,5)),r:x[2],e:D.E[x[4]]?x[4]:'❤'}))))]],
- ['gelarmu','mahkota',[U.gosok(a,emo(p.title),emo(p.gelar[0]?.k||''),'mahkota'),...ok(p.gelar.length>=2,()=>U.koleksi(a,p)),keychain(a,p),rekapku(a,p),stub(a,p)]]
+ ['gelarmu','mahkota',[U.gosok(a,emo(p.title),emo(p.gelar[0]?.k||''),'mahkota'),...ok(p.gelar.length>=2,()=>U.koleksi(a,p)),keychain(a,p),...ok(p.n>=5,()=>rekapku(a,p)),stub(a,p)]]
  ];
  a.s=[];a.bab=[];for(const [t,k,d] of B)if(d.length){a.bab.push([t,a.s.length,k]);a.s.push(...d)}
 }

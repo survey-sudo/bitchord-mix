@@ -32,31 +32,42 @@ function refreshSwitch(){
 function showcase(){
  hidePeek();porch.hidden=true;showroom.hidden=false;refreshSwitch();
  const i=selected,p=userData(i),name=W[i].nama,best=p.bd[0];
- $('#identity').innerHTML=av(W[i].uid,name,W[i].foto)+name+(window.DF_PREVIEW?ic('chevron_down'):'');
+ $('#identity').innerHTML=av(W[i].uid,name,W[i].foto)+q2(cut(rawName,11))+(window.DF_PREVIEW?ic('chevron_down'):'');
  if(window.DF_PREVIEW)DF_PREVIEW.roster(roster);
+ ensureDeck(i);const ada=c=>W[i].s.some(s=>(s.c||'').includes(c));
+ const jam=ada('alarmGame'),pos=ada('casket');
+ /* cuma nunjukin yang memang ada di paketnya */
  const apps=[
- ['kuis','kuis-shopee/bird','kamu hafal chatmu sendiri?','ada kuis dari arsipmu sendiri.'],
- ['roda','voucher-mania/lucky','tiap nomor nyimpen satu chat.','chat yang kamu tahan nanti ikut tercetak di resi.'],
- ['posisi','small/piala','kamu nomor berapa?','kita pilihin papan yang paling tinggi buat kamu.'],
+ ada('war26')&&['kuis','kuis-shopee/bird','kamu hafal chatmu sendiri?','ada kuis dari arsipmu sendiri.'],
+ ada('wheelPage')&&['roda','voucher-mania/lucky','tiap nomor nyimpen satu chat.','chat yang kamu tahan nanti ikut tercetak di resi.'],
+ pos&&['posisi','small/piala','kamu nomor berapa?','kita pilihin papan yang paling tinggi buat kamu.'],
  ['gelar','key/front','ada namamu di gantungannya.','gelarmu baru kelihatan di akhir cerita.'],
- ['hari','small/kalender',p.hari?'kamu nongol '+id(p.hari)+' hari.':'kamu lebih banyak baca.',p.n?id(p.n)+' pesan terkumpul selama itu.':id(p.berit)+' reaksi kamu kasih tahun ini.'],
- ['jam war','teriak-merdeka/awake','alarmnya masih tidur.','nanti tahan ayamnya sampai bangun.']
- ];
+ p.pertama&&['chat','small/bales','masih ingat chat pertamamu?','kami simpan dari tanggal '+tglp(p.pertama[0].slice(0,5))+'.'],
+ p.berit&&['reaksi','small/nangisb','kamu paling sering react apa?','nanti dibuka satu-satu.'],
+ ['resi','small/pesta','ada resi buat disimpan.','resinya keluar di akhir cerita.'],
+ ['struk','small/ketik','semua angkamu jadi satu.','dihitung dari 1 januari sampai 31 desember siang.']
+ ].filter(Boolean).slice(0,4);
+ const info={
+ hari:['hari','small/kalender',p.hari?'kamu nongol '+id(p.hari)+' hari.':'kamu lebih sering react.',p.n?id(p.n)+' pesan terkumpul selama itu.':id(p.berit)+' reaksi kamu kasih tahun ini.'],
+ jam:['jam war','teriak-merdeka/awake','alarmnya masih tidur.','nanti tahan ayamnya sampai bangun.'],
+ pos:['posisi','small/piala','kamu nomor berapa?','kita pilihin papan yang paling tinggi buat kamu.'],
+ gelar:['gelar','small/mahkota','kamu dapat gelar.','digosok dulu nanti.'],
+ chat:['chat','small/bales','ada yang kamu lakuin di df.','kita buka dari awal tahun.']};
  shelf.innerHTML=`<div class="scene kaca"><div class="glassHome">
  <div class="introTitle"><small>kamis, 31 desember 2026</small><h2>hai, ${name}.</h2></div>
  <div class="tilesHome">
- <button class="frost activity" data-cue="4" aria-label="hari aktif"><svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="51"/><circle cx="60" cy="60" r="51" pathLength="100" stroke-dasharray="${p.hari/365*100} 100"/></svg><span><b>${p.hari}</b>hari aktif</span></button>
- <button class="frost photoWidget" data-cue="2" aria-label="posisimu">${pic('small/piala')}<span>posisimu</span></button>
- <button class="frost alarmWidget" data-cue="5" aria-label="jam war">${bird('bed')}${bird('asleep','sleepy')}<b>z ᶻ</b><span>jam war</span></button>
+ <button class="frost activity" data-cue="hari" aria-label="${p.n?'hari aktif':'reaksi'}"><svg viewBox="0 0 120 120"><circle cx="60" cy="60" r="51"/><circle cx="60" cy="60" r="51" pathLength="100" stroke-dasharray="${p.n?p.hari/365*100:100} 100"/></svg><span><b>${id(p.n?p.hari:p.berit||p.terimat)}</b>${p.n?'hari aktif':'reaksi'}</span></button>
+ <button class="frost photoWidget" data-cue="${pos?'pos':'gelar'}" aria-label="${pos?'posisimu':'gelarmu'}">${pic(pos?'small/piala':'small/mahkota')}<span>${pos?'posisimu':'gelarmu'}</span></button>
+ ${jam?`<button class="frost alarmWidget" data-cue="jam" aria-label="jam war">${bird('bed')}${bird('asleep','sleepy')}<b>z ᶻ</b><span>jam war</span></button>`:`<button class="frost photoWidget" data-cue="chat" aria-label="ceritamu">${pic('small/bales')}<span>ceritamu</span></button>`}
  <button class="frost presentBtn" data-fire aria-label="buka kado">${gift('gift','closedGift')}${gift('opened')}${gift('lid')}<span>buka kado</span><strong>1</strong></button>
  </div>
- <div class="appRow">${apps.slice(0,4).map(([label,path],j)=>`<button data-cue="${j}"><i class="frost">${pic(path)}</i>${label}</button>`).join('')}</div>
+ <div class="appRow">${apps.map(([label,path],j)=>`<button data-cue="${j}"><i class="frost">${pic(path)}</i>${label}</button>`).join('')}</div>
  <button class="frost letterBox" data-fire><b>df</b><span><strong>paketmu sudah sampai</strong>ketuk buat buka wrapped 2026</span>${glyph(3)}</button>
  </div></div>`;
  $$('[data-fire]',shelf).forEach(b=>b.onclick=launch);
  $$('[data-cue]',shelf).forEach(b=>b.onclick=()=>{
   if(departing)return;hidePeek();pulse(6);
-  const j=Number(b.dataset.cue),[label,path,title,copy]=apps[j];
+  const c=b.dataset.cue,[label,path,title,copy]=info[c]||apps[+c];
   peek=document.createElement('div');peek.className='peek';
   peek.innerHTML=`<div class="peekCard" role="dialog" aria-label="${label}"><button aria-label="tutup cuplikan">×</button>${pic(path)}<strong>${title}</strong><p>${copy}</p><button class="peekStart">mulai dari paket ${glyph(3)}</button></div>`;
   $('.scene',shelf).append(peek);peek.onclick=e=>{if(e.target===peek)hidePeek()};

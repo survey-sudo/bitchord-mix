@@ -8,17 +8,19 @@ H=re.compile(r"""(?ix)\b(sea\s?bank|sibeng|blu(?:\s?bca)?|bca|bri|brimo|bni|btn|
 |bikini|lingerie|bra|bh|cd|seksi|sexy|bugil|telanjang|kondom|sange\w*|ngewe|kontol|memek|bokep|vcs|open\s?bo|coli|horny|desah)\b""")
 P=re.compile(r"https?://|t\.me/|www\.|@\w{4,}|\b(?:\+?62|0)8\d[\d\s-]{6,}|\b\d{9,}\b|[\w.]+@[\w.]+\.\w+")
 bersih=lambda t:bool(t) and not H.search(t) and not P.search(t)
-F=collections.defaultdict(set)
+F=collections.defaultdict(set);N0={}
 if flags!='-':
     for l in open(flags):
-        a=json.loads(l);F[a[0]].add((a[1],a[2] if len(a)>2 else 0))
-S={x['m']:x for x in json.load(open(stories))}
+        a=json.loads(l)
+        if a[0]=='name': N0[a[1]]=a[2];continue
+        F[a[0]].add((a[1],a[2] if len(a)>2 else 0))
+S={x['m']:x for x in json.load(open(stories))} if stories!='-' else None
 M=[json.loads(l) for l in open(src) if l.strip()];stat=collections.Counter()
 seen=set();M=[m for m in M if not(m['id'] in seen or seen.add(m['id']))]
-nama=lambda s:' '.join(re.sub(r'[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]','',s or '').split())[:40]
+nama=lambda s:' '.join(re.sub(r'[\u034f\u115f\u1160\u3164\uffa0\u2800\u00ad\U0001f595\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]','',s or '').split())[:40]
 for m in M:
-    m['n']=nama(m.get('n'));m['_n']=m['n'] if m['n'] and bersih(m['n']) else 'warga df'
     fl=F.get(m['id'],set())
+    m['n']=nama(m.get('n') or N0.get(m['id']));m['_n']=m['n'] if m['n'] and bersih(m['n']) and ('n',0) not in fl else 'warga df'
     def ok(k,i,t):
         r=bersih(t) and (k,i) not in fl and (k,None) not in fl
         if not r: stat['dibuang_'+k]+=1
@@ -28,10 +30,10 @@ for m in M:
         if m.get(k): m[k]=[x for i,x in enumerate(m[k]) if ok(k,i,x[0])]
         if not m.get(k): m.pop(k,None)
     if m.get('st'):
-        s=S.get(m['st'][3])
+        s=S.get(m['st'][3]) if S is not None else {'t':'Judul contoh cerita','b':'x'}
         if s and ok('st',0,m['st'][0]) and bersih(s['t']) and bersih(s['b']): m['st']=[*m['st'][:3],0,s['t']]
         else: m.pop('st')
-    if m.get('fr'): m['fr']=[f for f in m['fr'] if bersih(nama(f[1])) and nama(f[1])]
+    if m.get('fr'): m['fr']=[f for f in m['fr'] if bersih(nama(f[1])) and nama(f[1]) and ('n',0) not in F.get(f[0],())]
     if m.get('gl'): m['gl']=[g[:3]+([g[3]] if len(g)>3 and g[3] and bersih(str(g[3])) and len(str(g[3]))<90 and False else []) for g in m['gl'] if g[1]!='v5' and bersih(g[0])]
 met={'pesan':lambda m:m.get('c',0),'hadir':lambda m:m.get('d',0),'streak':lambda m:(m.get('streak')or[0])[0],'malam':lambda m:m.get('night',0),'subuh':lambda m:m.get('dawn',0),'beri':lambda m:m.get('givt',0),'dapat':lambda m:m.get('rcvt',0),'nangis':lambda m:m.get('cry',0),'bales':lambda m:m.get('rs',0),'dibales':lambda m:m.get('rr',0),'nol':lambda m:m.get('m0',0),'gercep':lambda m:-round(m['lat'][1]) if m.get('lat') else 0}
 minv={'pesan':5,'hadir':3,'streak':3,'malam':5,'subuh':3,'beri':10,'dapat':10,'nangis':5,'bales':5,'dibales':5,'nol':3}
