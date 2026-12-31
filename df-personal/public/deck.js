@@ -215,7 +215,7 @@ function wheelGame(){
 function isian(){
  const src=[...(R0.top||[]).map(x=>[x[0],x[1]]),...(R0.q||[])],seen=new Set(),W1=[],bag=new Set();
  const words=t=>t.match(/[a-zA-Z]{4,12}/g)||[];src.forEach(([t])=>words(t).forEach(w=>bag.add(w.toLowerCase())));
- const umum=/^(yang|udah|sudah|juga|buat|kalo|kalau|gais|banget|bisa|dari|sama|tapi|kayak|kayanya|pake|lagi|terus|akhirnya|belum|harus|masih|mana|semua|cuma|http.*|wkwk.*|haha.*)$/i;
+ const umum=/^(yang|udah|sudah|juga|buat|kalo|kalau|gais|banget|bisa|dari|sama|tapi|kayak|kayanya|pake|lagi|terus|akhirnya|belum|harus|masih|mana|semua|cuma|allah|alloh|yesus|tuhan|nabi|rasul|quran|babi|anjing|anjir|anjay|bangsat|goblok|tolol|bego|mati|http.*|wkwk.*|haha.*)$/i;
  for(const [t,d] of src){if(t.length>90||/\n/.test(t)||seen.has(t))continue;seen.add(t);const c=words(t).filter(w=>!umum.test(w)&&t.split(w).length===2);if(t.split(/\s+/).length<4||!c.length)continue;
   const w=c[c.length-1],lain=acak([...bag].filter(x=>x!==w.toLowerCase()&&!umum.test(x)&&!t.toLowerCase().includes(x)&&Math.abs(x.length-w.length)<4),t.length).slice(0,2);if(lain.length<2)continue;
   W1.push([t.replace(w,'___'),w,acak([w,...lain],t.length+2),tglp(d.slice(0,5))]);if(W1.length===3)break}

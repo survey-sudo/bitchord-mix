@@ -5,6 +5,7 @@ import sys,json,re,base64,os,bisect,collections
 src,stories,flags,avd,out=sys.argv[1:6];os.makedirs(out,exist_ok=True)
 H=re.compile(r"""(?ix)\b(sea\s?bank|sibeng|blu(?:\s?bca)?|bca|bri|brimo|bni|btn|bsi|byond|bsya|btpn|jenius|mandiri|livin|allo(?:\s?bank)?|jago|krom|neo\s?bank|bank\s?neo|bnc|saqu|super\s?bank|subank|line\s?bank|cimb|octo|bank\s?permata|danamon|d-bank|maybank|ocbc|uob|tmrw|wondr|muamalat|aladin|hibank|bank|kartu\s?kredit|credit\s?card|cc|debit
 |spay\s?later|s?pay\s?later|spl|sp[ei]?later|gopay\s?later|gplater|gopaylater|paylater|kredivo|akulaku|indodana|atome|home\s?credit|hci|finmas|easycash|ada\s?kami|kredit|cicil\w*|nyicil|pinjol|pinjam\w*|pinjem\w*|ngutang|utang|hutang|spinjam|goto\s?finansial|tring|pegadaian|gadai|emas\s?digital|bunga\s\d|riba
+|dacil|(?:toped|tokped|tokopedia|shopee|traveloka|blibli|grab|gopay)\s?card|dana\s?cic\w*|bina|bina\s?digital|gpl|spl|allo\s?box|briva|gopay\s?next|juday
 |judi|judol|slot|togel|taruhan|kasino|casino|gacha\s?uang|crypto|kripto|saham|trading|forex
 |bikini|lingerie|bra|bh|cd|seksi|sexy|bugil|telanjang|kondom|sange\w*|ngewe|kontol|memek|bokep|vcs|open\s?bo|coli|horny|desah)\b""")
 P=re.compile(r"https?://|t\.me/|www\.|@\w{4,}|\b(?:\+?62|0)8\d[\d\s-]{6,}|\b\d{9,}\b|[\w.]+@[\w.]+\.\w+")
@@ -18,7 +19,7 @@ if flags!='-':
 S={x['m']:x for x in json.load(open(stories))} if stories!='-' else None
 M=[json.loads(l) for l in open(src) if l.strip()];stat=collections.Counter()
 seen=set();M=[m for m in M if not(m['id'] in seen or seen.add(m['id']))]
-nama=lambda s:' '.join(re.sub(r'[\u034f\u115f\u1160\u3164\uffa0\u2800\u00ad\U0001f595\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]','',s or '').split())[:40]
+nama=lambda s:' '.join(re.sub(r'\U0001f595[\U0001f3fb-\U0001f3ff]?|[\u034f\u115f\u1160\u3164\uffa0\u2800\u00ad\U0001f595\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]','',s or '').split())[:40]
 orig={m['id']:[t[0] for t in m.get('top',[])] for m in M}
 for m in M:
     fl=F.get(m['id'],set())
