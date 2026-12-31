@@ -1,4 +1,4 @@
-/* tiga layar contoh yang pertama, sekarang dari data orangnya */
+/* hari dan telur */
 const EMO={'😭':'et0','🔥':'et1','🤣':'et2','❤':'et3','👍':'ea1f44d'},gEmo=k=>EMO[k]?`<img src="a/${EMO[k]}.webp">`:`<span>${es(k)}</span>`,pilEmo=(k,n)=>`<span class="pil" style="padding-right:1.2rem">${EMO[k]?`<img src="a/${EMO[k]}.webp">`:`<span style="font-size:2.4rem;padding-left:.5rem">${es(k)}</span>`}${id(n)}</span>`;
 const hurufan=s=>s.length>6?10.2:11.6;
 function hari(){
@@ -16,8 +16,4 @@ function telur(){
   <div class="sh" style="top:66.8rem;width:28rem"></div><img class="abs" src="a/telur-atas.webp" style="width:25rem;top:31.4rem;left:14.6rem;transform:rotate(31deg);transform-origin:50% 18%"><i class="abs" style="left:8.2rem;top:44.6rem;width:22.4rem;height:9rem;border-radius:50%;background:#a35200"></i>
   ${[[8.4,42.6,1],[18.4,42.4,-1],[13.4,39.6,1],[10.6,45,1],[16.6,45,-1]].map(([l,t,f])=>`<img class="abs" src="a/koin.webp" style="width:12.4rem;left:${l}rem;top:${t}rem;transform:scaleX(${f})">`).join('')}
   <img class="abs" src="a/telur-bawah.webp" style="width:25rem;top:38rem;left:7rem"><div class="pils">${E.slice(0,3).map(x=>pilEmo(...x)).join('')}</div>`;ulangi(e,6500);return true};$('.tlr',e).onclick=buka;e.lanjut=buka}}
-}
-function koleksi(){
- const J=R.jam||[],b=(R.bd||[])[0],c=R.c||0,G=[c&&['awake',id(c),'pesan'],R.rcvt&&['telur',id(R.rcvt),'reaksi dapat'],R.d&&['pohon',id(R.d),'hari nongol'],R.nfr>1&&['ayam',id(R.nfr),'teman ngobrol'],b&&['peti','#'+id(b[1]),PAPAN[b[0]]],c>=5&&['rub',J2(J.indexOf(Math.max(...J)))+'.00','jam rame'],R.evn>1&&['kado',id(R.evn),'momen'],R.givt&&['merah',id(R.givt),'reaksi dikasih']].filter(Boolean),L=G.slice(0,G.length>5?6:G.length>3?4:G.length>1?2:1);
- return {bg:'langit',ms:1e9,h:`<div class="nmk">${es(nama)}</div><img class="rib" src="a/selamat.webp"><div class="pan"><div class="grid" ${L.length<2?'style="grid-template-columns:1fr"':''}>${L.map(([o,n,l],i)=>`<div class="g0" style="animation-delay:${.1+i*.06}s"><img class="o" src="a/${o}.webp"><b style="${n.length>6?'font-size:2.8rem':''}">${n}</b><small>${es(l)}</small></div>`).join('')}</div></div>`}
 }

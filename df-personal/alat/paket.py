@@ -22,6 +22,9 @@ seen=set();M=[m for m in M if not(m['id'] in seen or seen.add(m['id']))]
 nama0=lambda s:' '.join(re.sub(r'\U0001f595[\U0001f3fb-\U0001f3ff]?|[\u034f\u115f\u1160\u3164\uffa0\u2800\u00ad\U0001f595\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]','',s or '').split())[:40]
 def nama(s):  # tulisan jualan di belakang nama (wtt/wts/wtb ...) nggak ikut
     s=nama0(s);b=re.sub(r'[\s|/,;:(\[~•·–—-]*(?<![A-Za-z])(?:wts|wtt|wtb)(?![A-Za-z]).*$','',s,flags=re.I).strip();return b if re.search(r'\w',b) else s
+sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+from gelar import gelar
+print('gelar',dict(gelar(M)))
 orig={m['id']:[t[0] for t in m.get('top',[])] for m in M}
 for m in M:
     fl=F.get(m['id'],set())
@@ -39,7 +42,7 @@ for m in M:
         if s and ok('st',0,m['st'][0]) and bersih(s['t']): m['st']=[*m['st'][:3],0,s['t']]
         else: m.pop('st')
     if m.get('fr'): m['fr']=[f for f in m['fr'] if bersih(nama(f[1])) and nama(f[1]) and ('n',0) not in F.get(f[0],())]
-    if m.get('gl'): m['gl']=[g[:3]+([g[3]] if len(g)>3 and g[3] and bersih(str(g[3])) and len(str(g[3]))<90 and False else []) for g in m['gl'] if g[1]!='v5' and bersih(g[0])]
+    m['gl']=[g for g in m['gl'] if bersih(g[0])] or [['anak df','dasar',0,'']]
 X={}
 if os.environ.get('EXTRA'):
     for l in open(os.environ['EXTRA']):

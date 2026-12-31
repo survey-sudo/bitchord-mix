@@ -1,5 +1,4 @@
 /* layar yang bentuknya diambil dari rekaman layar warga: jam war, kado, peti, kuis, geser */
-let R={},A=[],nama='';
 const ACARA=[['01-11','voc famima 5 ribu'],['01-18','voc scroll shopee'],['01-26','MOCHIDUBAI'],['01-29','matahari salah harga'],['02-02','2.2'],['02-11','getok beduk shopee'],['02-11','nego neko'],['03-03','3.3'],['03-09','bug kopken'],['03-09','ketupat toped'],['04-03','tangga mr diy'],['04-04','4.4'],['04-16','bug hokben'],['05-05','voc toped 1 juta'],['05-08','hotel 5.5 traveloka'],['05-12','klikidm 50%'],['05-15','sour sally 18 ribu'],['06-01','HIPDUTMENDUNIA'],['06-06','CIEDAPETMOTORBARU'],['06-06','emas 10 gram'],['06-18','voc idm di gojek'],['06-24','tv tcl dateng'],['06-25','pc rp1'],['07-07','kunci toped 7.7'],['07-20','fesbol'],['07-24','xxi goceng'],['07-24','CHEESEPLATTER'],['08-08','getok telur'],['08-11','pilok 81%'],['08-15','teriak merdeka'],['08-17','grab 81%'],['08-25','goceng isi 25 ribu'],['09-01','saff & co'],['09-08','voc naik level'],['09-09','live 999 ribu'],['09-29','fold8 3 juta'],['10-05','bug uno'],['10-22','hari caps lock'],['10-23','bangor rp5'],['10-24','bug paragon'],['11-02','dandils'],['11-03','pizza box tts'],['11-11','voc pesawat 10 juta'],['11-25','tumbler 10 ribu'],['11-28','kuis nona'],['12-02','cfc sama pc rp12'],['12-09','tts wrapped'],['12-12','voc mudik 12.12'],['12-30','tukpo tsel']];
 const detikan=s=>s<60?s+' detik':s<3600?Math.floor(s/60)+' menit':Math.floor(s/3600)+' jam';
 const PAPAN={pesan:'pesan terbanyak',hadir:'paling sering nongol',streak:'nongol beruntun',malam:'pesan tengah malam',subuh:'pesan jam 3 subuh',beri:'paling rajin react',dapat:'reaksi terbanyak',nangis:'😭 terbanyak',bales:'paling rajin bales',dibales:'paling sering dibales',nol:'pesan pas 00.00',gercep:'react tercepat'};
@@ -14,7 +13,7 @@ function jamWar(){
   gmb();e.detak=d=>{ms+=d;gmb()}}}
 }
 function kado(){
- const L=R.ev.slice(0,6).sort((a,b)=>a[2]<b[2]?-1:1),T=R.evn||L.length;
+ const L=R.ev.slice(0,6).sort((a,b)=>ACARA[a[0]][0]<ACARA[b[0]][0]?-1:1),T=R.evn||L.length;
  return {bg:'kiri',ms:1e9,h:`<div class="glp"></div><div class="htg"></div><div class="drw kd"><div class="abs c" style="top:1.5rem;font-size:1.6rem;font-weight:600">Discountfess 2026</div><h2>${id(T)} momen</h2><div class="wk">kamu ada di sini</div><img class="kdo" src="a/kado.webp">
  <div class="rw">${L.map((x,i)=>{const [d,n]=ACARA[x[0]];return `<div class="vc" style="animation-delay:${.25+i*.07}s"><small><b>${+d.slice(3)}</b>${BLN[d.slice(0,2)-1]}</small><div><b>${es(n)}</b><p>${x[1]?es(potong(x[1].replace(/\s+/g,' '),60)):'react '+es(x[4])}</p></div><button data-i="${i}">Lihat</button></div>`}).join('')}</div></div>
  <div class="pop"><div class="isi"></div><button class="btn" style="margin-top:2rem">OK</button></div>`,
@@ -54,31 +53,15 @@ function kuis(){
 }
 function geser(){
  const g=gelarku();
- return {bg:'bukit',ms:1e9,h:`<div class="rd" style="top:22rem"><div class="jdl"><div class="kot">${A[R.af??-1]?`<img class="av" src="${A[R.af]}">`:`<img src="a/df.webp">`}</div><b>Gelar ${es(nama)}</b></div></div>
+ return {bg:'bukit',ms:1e9,h:`<div class="rd" style="top:22rem"><div class="jdl"><div class="kot"><img src="a/kunci.webp"></div><b>Gelar ${es(nama)}</b></div></div>
  <div class="rd" style="top:35.4rem;padding:1.4rem"><p style="font-size:1.6rem;margin-bottom:1.4rem">Gelar 2026</p><div class="gsr"><div class="isi">Geser Untuk Pakai</div><div class="knp"></div></div></div>
  <div class="glp"></div><div class="pop">Pakai gelar ini?<div class="dua"><button class="btn g">Batal</button><button class="btn ya">Konfirmasi</button></div></div>
- <div class="oke"><div class="cek">${centang()}<b>Berhasil Dipakai!</b></div><div class="glr"><div class="snr"></div><div class="knc"><img src="a/kunci.webp"><b>${es(potong(nama,14))}</b></div><h1>${es(g[0].n)}</h1><div class="pils">${g[0].k?`<span class="pil t">${es(g[0].k)}</span>`:''}${g.slice(1,4).map(x=>`<span class="pil t">${es(potong(x.n,30))}</span>`).join('')}</div></div></div>`,
+ <div class="oke"><div class="cek">${centang()}<b>Berhasil Dipakai!</b></div><div class="glr"></div></div>`,
  on(e){const G=$('.gsr',e),k=$('.knp',e),i=$('.isi',e),O=$('.pop',e),gl=$('.glp',e);let x0=null,x=0,ttp=0;const W=()=>G.clientWidth-k.offsetWidth,set=(v,a)=>{x=v;k.style.transition=i.style.transition=a?'.2s':'none';k.style.transform=`translateX(${v}px)`;i.style.left=v+'px'};
-  const tanya=()=>{set(W(),1);getar(14);O.classList.add('y');gl.classList.add('y')},ya=()=>{O.classList.remove('y');gl.classList.remove('y');const o=$('.oke',e);o.classList.add('y');getar(20);ttp=2;ulangi(e,9000);setTimeout(()=>{o.classList.add('z');getar(12)},950)};
+  const tanya=()=>{set(W(),1);getar(14);O.classList.add('y');gl.classList.add('y')},ya=()=>{O.classList.remove('y');gl.classList.remove('y');const o=$('.oke',e);o.classList.add('y');getar(20);ttp=2;ulangi(e,11000);setTimeout(()=>{$('.glr',o).innerHTML=rantai(g);o.classList.add('z');getar(12)},950)};
   G.onpointerdown=v=>{G.setPointerCapture(v.pointerId);x0=v.clientX-x};G.onpointermove=v=>{if(x0!==null)set(cl(v.clientX-x0,0,W()))};G.onpointerup=G.onpointercancel=()=>{if(x0===null)return;x0=null;x>W()*.72?tanya():set(0,1)};
   $('.ya',O).onclick=ya;$('.g',O).onclick=()=>{O.classList.remove('y');gl.classList.remove('y');set(0,1)};
   e.lanjut=()=>{if(ttp===2)return false;if(O.classList.contains('y'))ya();else tanya();return true}}}
 }
-/* gelar: yang dari data, atau cuma menyebut apa yang memang dilakukan orangnya */
-function gelarku(){
- const m=R,G=(m.gl||[]).filter(g=>g[1]!=='v5'),ur={unik:0,khusus:1,topik:2,bersama:2};G.sort((a,b)=>(ur[a[1]]-ur[b[1]])||((a[2]||1e9)-(b[2]||1e9)));
- if(G.length)return G.map(g=>({n:g[0],k:g[1]==='unik'||g[1]==='khusus'?'cuma kamu':id(g[2])+' warga'}));
- const c=m.c||0,L=[],J=m.jam||[0],mx=Math.max(...J),B=m.bln||[0],bm=Math.max(...B),dr=(a,b)=>id(a)+' dari '+id(b)+' pesan';
- if(!c&&m.givt)L.push({n:'nggak ngetik, tapi react',k:id(m.givt)+' reaksi'});
- if(c>=5&&(m.m0||0)/c>=.25)L.push({n:'muncul pas 00.00',k:dr(m.m0,c)});
- if(c>=8&&((m.night||0)+(m.dawn||0))/c>=.35)L.push({n:'chat lewat tengah malam',k:dr((m.night||0)+(m.dawn||0),c)});
- if(c&&m.givt>=20&&m.givt>c*4)L.push({n:'lebih sering react daripada ngetik',k:id(m.givt)+' reaksi'});
- if(c>=6&&(m.rs||0)/c>=.65)L.push({n:'seringnya bales chat orang',k:dr(m.rs,c)});
- if(m.peak&&c>=6&&m.peak[1]/c>=.4)L.push({n:'rame di '+tgl(m.peak[0]),k:dr(m.peak[1],c)});
- if(c>=6&&bm/c>=.45)L.push({n:'ramenya bulan '+BLN[B.indexOf(bm)],k:dr(bm,c)});
- if(c>=6&&mx/c>=.2)L.push({n:'nongolnya jam '+J.indexOf(mx)+'-an',k:dr(mx,c)});
- if(!L.length)L.push(m.d>1?{n:'mampir '+id(m.d)+' hari',k:id(c)+' pesan'}:{n:'mampir sehari',k:id(c)+' pesan'});
- return L.slice(0,4);
-}
 const tunggu=()=>`<div class="glp y"></div><div class="pop y">${SPIN}<b style="font-weight:600">Mohon tunggu</b></div>`;
-const oops=(t,b='Coba lagi')=>`<div class="ops"><img src="a/tower.webp"><p>${t}</p><button class="btn">${b}</button></div>`;
+
