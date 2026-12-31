@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="1680" viewBox="0 0 390 840">
+<defs>
+<linearGradient id="a" x1=".3" y1="0" x2=".85" y2="1"><stop stop-color="#4679bb"/><stop offset=".58" stop-color="#99b5d3"/><stop offset="1" stop-color="#6bb3b4"/></linearGradient>
+<radialGradient id="b" cx=".82" cy=".14" r=".8"><stop stop-color="#92b6d2"/><stop offset=".6" stop-color="#447aca"/><stop offset=".97" stop-color="#174da9"/><stop offset="1" stop-color="#5599eb"/></radialGradient>
+<radialGradient id="c" cx=".8" cy=".2" r=".8"><stop stop-color="#d7f0fb" stop-opacity=".08"/><stop offset=".68" stop-color="#5f99f7" stop-opacity=".22"/><stop offset=".95" stop-color="#0845ac" stop-opacity=".69"/><stop offset="1" stop-color="#497bc2" stop-opacity=".65"/></radialGradient>
+<filter id="blur"><feGaussianBlur stdDeviation="11"/></filter>
+<filter id="soft"><feGaussianBlur stdDeviation="3"/></filter>
+<path id="surf" d="M-95 546C96 388 329 386 367 230C383 165 358 49 243 -85H-90Z"/>
+<path id="arch" d="M-160 782Q58 527 167 482C358 402 409 622 493 644L498 920H-185Z"/>
+<path id="lens" d="M102 860C178 662 48 537 68 400C101 154 278 86 391 212C495 330 481 684 390 845Z"/>
+</defs>
+<rect width="390" height="840" fill="url(#a)"/>
+<use href="#surf" transform="translate(7,13)" fill="#002562" opacity=".32" filter="url(#blur)"/>
+<use href="#surf" fill="url(#b)" stroke="#d3f5ff" stroke-width=".65"/>
+<path d="M367 167Q391 315 186 389L12 445Q46 389 169 301Z" fill="#022c75" opacity=".42" filter="url(#blur)"/>
+<use href="#lens" fill="url(#c)" stroke="#052e6c" stroke-opacity=".58" stroke-width="1.2"/>
+<use href="#lens" fill="none" transform="translate(1 1)" stroke="#def7ff" stroke-opacity=".62" stroke-width=".85"/>
+<use href="#arch" transform="translate(-8,-5)" fill="#043580" opacity=".36" filter="url(#blur)"/>
+<use href="#arch" stroke="#1a539b" fill="url(#c)" stroke-width="1"/>
+<use href="#arch" transform="translate(1,1)" fill="none" stroke="#edfaff" stroke-width=".6"/>
+<path d="M-2 690Q251 379 320 637T575 720" fill="none" stroke="#4fbeef" stroke-width="84" filter="url(#blur)" opacity=".21"/>
+<path d="M67 425Q100 196 269 161" stroke="#fff" stroke-width="4" opacity=".43" fill="none" filter="url(#soft)"/>
+</svg>

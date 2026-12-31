@@ -1,0 +1,47 @@
+/* Keep active effects scoped to the visible story. */
+:where(button, [data-x]) {touch-action: manipulation}
+#st .s{contain:layout paint}
+#st .s.on:not(.awl), #st .s.off{animation-duration:.21s;box-shadow:none}
+#st .s.off *{animation-play-state:paused!important}
+#st .s.off{will-change:transform}
+@keyframes klr{to{transform:translate3d(-21%,0,0);opacity:.76}}
+@keyframes msk2{from{transform:translate3d(-21%,0,0);opacity:.76}}
+.on .k,.on .z{animation-duration:.36s;animation-delay:calc(var(--d,0)*.68ms + 36ms)}
+#show .scene button{transition:scale .105s}
+#show .acting .lid{animation-duration:.46s}
+#show .scene.acting button{pointer-events:none}
+#pack{animation-duration:.56s}
+#knife,.slit{will-change:transform}
+.slit{width:100%;transform-origin:0 center;transform:scaleX(0)}
+.finishing #knife,.finishing .slit{transition:transform .18s}
+.finishing #cut,.finishing .guide,.finishing #how,.finishing #options{transition:opacity .19s}
+#porch{transition-duration:.3s}
+.opened #pack{transition:transform .86s .08s cubic-bezier(.63,.02,.48,1)}
+.flap{transition:transform .59s cubic-bezier(.42,0,.29,1)}
+.opened .north,.opened .south{filter:none}
+.innerSky{transition-duration:.44s}
+.dot{animation:none}
+.dot:after{content:'';position:absolute;inset:0;border-radius:50%;background:white;animation:ping 1.65s ease-out infinite}
+@keyframes ping{from{transform:scale(.9);opacity:.9}to{transform:scale(4.2);opacity:0}}
+#pb i,.wheelTrack{will-change:transform}
+#st .spin canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none}
+#st .spin img{filter:none}
+#st .spin{will-change:transform}
+#st .wheelPage .machine{transition:none}
+#st .wheelPage.won .machine{animation:shrinkWheel .23s ease-out}
+@keyframes shrinkWheel{from{transform:scale(1.17)}}
+@media(max-width:560px),(pointer:coarse){
+ #hd .gls,#how .gls,#options .gls,.scene .frost,#show .tools>button,.s .gls,#bab,#hint,#profiles{
+  -webkit-backdrop-filter:blur(9px) saturate(1.42);backdrop-filter:blur(9px) saturate(1.42)
+ }
+ #st .s.off *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+ #st .spin{filter:none}
+ #show .peek{-webkit-backdrop-filter:blur(5px);backdrop-filter:blur(5px)}
+ .sticker.big{filter:drop-shadow(.4em .4em .18em #40230a65)}
+ @media(max-width:560px){body.buka #sky{visibility:hidden}}
+ .roll time,.photoWidget span{-webkit-backdrop-filter:none;backdrop-filter:none;background:#101f38af}
+ .s .balloons i{transition:opacity .2s,transform .2s}
+}
+@media(prefers-reduced-motion:reduce){
+ .s,.s *,#pack,.flap,#knife,.slit,.dot:after,.glassHome *{animation:none!important;transition:none!important}
+}

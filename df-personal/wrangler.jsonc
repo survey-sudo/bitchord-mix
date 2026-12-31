@@ -1,0 +1,14 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dfwrapped-personal",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-17",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true, "head_sampling_rate": 0.05 },
+  // cuma /api dan /bot yang lewat Worker. Berkas lain langsung dari CDN (gratis, tanpa batas request).
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*", "/bot"] },
+  "routes": [{ "pattern": "my.2026.dfwrapped.id", "custom_domain": true }],
+  "vars": { "SITUS": "https://my.2026.dfwrapped.id/", "KOMUNITAS": "https://2026.dfwrapped.id" },
+  "d1_databases": [{ "binding": "DB", "database_name": "dfwrapped-personal", "database_id": "ISI_DARI_WRANGLER_D1_CREATE" }]
+}

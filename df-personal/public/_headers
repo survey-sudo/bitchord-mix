@@ -1,0 +1,17 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Robots-Tag: noindex
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Content-Security-Policy: default-src 'none'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://t.me https://*.telegram.org https://*.telesco.pe; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org
+
+/e/*
+  Cache-Control: public, max-age=604800
+/f/*
+  Cache-Control: public, max-age=604800
+/key/*
+  Cache-Control: public, max-age=604800
+/small/*
+  Cache-Control: public, max-age=604800
+/*.webp
+  Cache-Control: public, max-age=604800
