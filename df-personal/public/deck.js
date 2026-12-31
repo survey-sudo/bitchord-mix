@@ -17,7 +17,7 @@ const PAPAN={
 };
 const nilai=(k,v)=>k==='gercep'?secLabel(v):id(v)+' '+PAPAN[k][1];
 
-const IKON=[[/react|jempol|like/i,'jempol'],[/ketawa|wkwk|lucu|ngakak/i,'ketawa'],[/nangis|sedih|😭|sad/i,'nangis'],[/balsis|sakit|sembuh|kena/i,'perban'],[/malam|begadang|kalong|subuh|dini/i,'kelelawar'],[/00[.:]00|tengah malam|war\b/i,'owl'],[/telat|lupa|kehabisan|habis/i,'pasir'],[/cepat|cepet|kilat|gercep|gesit/i,'kilat'],[/info|share|kabar|spill/i,'toa'],[/marah|kesel|emosi|sambat|ngeluh/i,'kesel'],[/aman|sukses|dapet|dapat|hoki|menang/i,'oke'],[/beli|belanja|keranjang|co\b|checkout|jual|voucher|voc|promo|ongkir/i,'keranjang'],[/nanya|tanya|kepo|liat|mantau|nyari/i,'mata'],[/diam|irit|jarang|sekali/i,'mingkem'],[/bales|balas|ngobrol|cerita|chat/i,'bales'],[/rumah|tiap hari|nongol|hadir/i,'rumah']];
+const IKON=[[/seleb/i,'jempol'],[/komika/i,'ketawa'],[/yapping/i,'bales'],[/kang serok|ngejar tas|\bwt[stb]\b/i,'keranjang'],[/bnr ajh/i,'mata'],[/react|jempol|like/i,'jempol'],[/ketawa|wkwk|lucu|ngakak/i,'ketawa'],[/nangis|sedih|😭|sad/i,'nangis'],[/balsis|sakit|sembuh|kena/i,'perban'],[/malam|begadang|kalong|subuh|dini/i,'kelelawar'],[/00[.:]00|tengah malam|war\b/i,'owl'],[/telat|lupa|kehabisan|habis/i,'pasir'],[/cepat|cepet|kilat|gercep|gesit/i,'kilat'],[/info|share|kabar|spill/i,'toa'],[/marah|kesel|emosi|sambat|ngeluh/i,'kesel'],[/aman|sukses|dapet|dapat|hoki|menang/i,'oke'],[/beli|belanja|keranjang|co\b|checkout|jual|voucher|voc|promo|ongkir/i,'keranjang'],[/nanya|tanya|kepo|liat|mantau|nyari/i,'mata'],[/diam|irit|jarang|sekali/i,'mingkem'],[/bales|balas|ngobrol|cerita|chat/i,'bales'],[/rumah|tiap hari|nongol|hadir/i,'rumah']];
 const ikon=n=>(IKON.find(([r])=>r.test(n))||[0,'bintang'])[1];
 
 /* gelar cadangan: cuma menyebut apa yang memang dilakukan orangnya */
@@ -238,10 +238,10 @@ function adaDiSini(){
 }
 
 /* 7 · ceritamu, kalau nggak ada cerita: chat yang paling banyak dapat reaksi */
-const teksAndalan=([t,d,r,b])=>{const h=+d.slice(6,8);return b>=5?`dibales ${id(b)} kali, dapet ${id(r)} reaksi.`:h<4?`jam ${h?h+' pagi':'12 malam'}, dapet ${id(r)} reaksi.`:r>=10?`chatmu yang paling rame, ${id(r)} reaksi.`:`dapet ${id(r)} reaksi.`};
+const teksAndalan=([t,d,r,b],an)=>{const h=+d.slice(6,8);return b>=5?`dibales ${id(b)} kali, dapet ${id(r)} reaksi.`:h<4?`jam ${h?h+' pagi':'12 malam'}, dapet ${id(r)} reaksi.`:r>=10&&!an?`chatmu yang paling rame, ${id(r)} reaksi.`:`dapet ${id(r)} reaksi.`};
 function andalan(){
- const x=R0.top[0],[t,d,r]=x,B=(R0.tr||[])[0];
- return {c:'tgc crt',jump:'chat andalanmu',ms:Math.min(15000,7500+t.length*30),h:`${LT(teksAndalan(x))}<div class="obr"><div class="tgd">${tglp(d.slice(0,5))}</div>${bb(cut(t,280),jamT(d.slice(-5)),{d:260,me:1,r:id(r),re:D.E[x[4]]?x[4]:'❤'})}${B?bb(cut(B[0],140),'',{d:900,n:es(B[1])}):''}</div>`}
+ const x=R0.top[R0.an||0],[t,d,r]=x,B=(R0.tr||[])[0];
+ return {c:'tgc crt',jump:'chat andalanmu',ms:Math.min(15000,7500+t.length*30),h:`${LT(teksAndalan(x,R0.an))}<div class="obr"><div class="tgd">${tglp(d.slice(0,5))}</div>${bb(cut(t,280),jamT(d.slice(-5)),{d:260,me:1,r:id(r),re:D.E[x[4]]?x[4]:'❤'})}${B?bb(cut(B[0],140),'',{d:900,n:es(B[1])}):''}</div>`}
 }
 function kamuReact(){
  const [t,n,d,e1,r]=R0.rp[0];
@@ -332,7 +332,7 @@ function ensureDeck(i){
  const kode=isian(),kuis=kuisku(p),nhm=p.hari,fr=p.graf.balas;
  const B=[
  ['paketmu','dada',[...ok(p.top.length>=2,()=>mailroom(a,p)),...ok(p.pertama,()=>U.awal(a,p,m.firstx?'Ini pesan pertamamu di 2026.':'Ini salah satu pesan pertamamu di 2026.')),...ok(m.peak&&(m.plog||[]).length>=3&&m.peak[1]>=5,()=>dayGame())]],
- ['jam war','kalender',[...ok(p.minute&&p.minute[1]>=3,()=>wakeGame(i)),...ok(nhm>=8,()=>U.kalender(a,p,`Kamu nongol ${id(p.hari)} hari.`,p.streak[0]>2?`Paling lama ${id(p.streak[0])} hari tanpa putus.`:'Geser jarimu di kalendernya.')),...ok(p.kembar.some(x=>x)&&p.n>=10,()=>U.kembar(a,p)),...ok(kuis.length>=2,()=>arcade(p))]],
+ ['jam war','kalender',[...ok(p.minute&&p.minute[1]>=3,()=>wakeGame(i)),...ok(nhm>=8,()=>U.kalender(a,p,`Kamu nongol ${id(p.hari)} hari.`,p.streak[0]>2?`Paling lama ${id(p.streak[0])} hari tanpa putus.${p.hari>300&&p.hari<364?' Yang merah, kamu libur.':''}`:'Geser jarimu di kalendernya.')),...ok(p.kembar.some(x=>x)&&p.n>=10,()=>U.kembar(a,p)),...ok(kuis.length>=2,()=>arcade(p))]],
  ['posisimu','piala',p.bd.length?[myChest(p),posisi(a,p),papan(a,p)]:[]],
  [m.lat?'gercep':'reaksimu',m.lat?'kilat':'nangisb',[...ok(m.lat,()=>gercep()),...(p.berit>=8&&p.terimat>=8&&p.beri.some(x=>D.E[x[0]])&&p.terima.some(x=>D.E[x[0]])?[U.reaksi(a,p)]:ok(p.berit||p.terimat,()=>reaksiSatu()))]],
  ['satu frekuensi','bales',[...ok(fr.length>=4&&fr[0][2]>fr[1][2]&&fr[0][2]>=5,()=>tebakTeman(p)),...ok(fr.length>=3,()=>U.graf(a,p,`Kamu ngobrol sama ${id(p.orang[0])} orang.`))]],

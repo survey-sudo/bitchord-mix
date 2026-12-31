@@ -6,7 +6,7 @@ src,stories,flags,avd,out=sys.argv[1:6];os.makedirs(out,exist_ok=True)
 H=re.compile(r"""(?ix)\b(sea\s?bank|sibeng|blu(?:\s?bca)?|bca|bri|brimo|bni|btn|bsi|byond|bsya|btpn|jenius|mandiri|livin|allo(?:\s?bank)?|jago|krom|neo\s?bank|bank\s?neo|bnc|saqu|super\s?bank|subank|line\s?bank|cimb|octo|bank\s?permata|danamon|d-bank|maybank|ocbc|uob|tmrw|wondr|muamalat|aladin|hibank|bank|kartu\s?kredit|credit\s?card|cc|debit
 |spay\s?later|s?pay\s?later|spl|sp[ei]?later|gopay\s?later|gplater|gopaylater|paylater|kredivo|akulaku|indodana|atome|home\s?credit|hci|finmas|easycash|ada\s?kami|kredit|cicil\w*|nyicil|pinjol|pinjam\w*|pinjem\w*|ngutang|utang|hutang|spinjam|goto\s?finansial|tring|pegadaian|gadai|emas\s?digital|bunga\s\d|riba
 |dacil|(?:toped|tokped|tokopedia|shopee|traveloka|blibli|grab|gopay)\s?card|dana\s?cic\w*|bina|bina\s?digital|gpl|spl|allo\s?box|briva|gopay\s?next|juday
-|judi|judol|slot|togel|taruhan|kasino|casino|gacha\s?uang|crypto|kripto|saham|trading|forex
+|bandar|judi|judol|slot|togel|taruhan|kasino|casino|gacha\s?uang|crypto|kripto|saham|trading|forex
 |bikini|lingerie|bra|bh|cd|seksi|sexy|bugil|telanjang|kondom|sange\w*|ngewe|kontol|memek|bokep|vcs|open\s?bo|coli|horny|desah)\b""")
 P=re.compile(r"https?://|t\.me/|www\.|@\w{4,}|\b(?:\+?62|0)8\d[\d\s-]{6,}|\b\d{9,}\b|[\w.]+@[\w.]+\.\w+")
 bersih=lambda t:bool(t) and not H.search(t) and not P.search(t)
@@ -19,7 +19,9 @@ if flags!='-':
 S={x['m']:x for x in json.load(open(stories))} if stories!='-' else None
 M=[json.loads(l) for l in open(src) if l.strip()];stat=collections.Counter()
 seen=set();M=[m for m in M if not(m['id'] in seen or seen.add(m['id']))]
-nama=lambda s:' '.join(re.sub(r'\U0001f595[\U0001f3fb-\U0001f3ff]?|[\u034f\u115f\u1160\u3164\uffa0\u2800\u00ad\U0001f595\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]','',s or '').split())[:40]
+nama0=lambda s:' '.join(re.sub(r'\U0001f595[\U0001f3fb-\U0001f3ff]?|[\u034f\u115f\u1160\u3164\uffa0\u2800\u00ad\U0001f595\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]','',s or '').split())[:40]
+def nama(s):  # tulisan jualan di belakang nama (wtt/wts/wtb ...) nggak ikut
+    s=nama0(s);b=re.sub(r'[\s|/,;:(\[~•·–—-]*(?<![A-Za-z])(?:wts|wtt|wtb)(?![A-Za-z]).*$','',s,flags=re.I).strip();return b if re.search(r'\w',b) else s
 orig={m['id']:[t[0] for t in m.get('top',[])] for m in M}
 for m in M:
     fl=F.get(m['id'],set())
@@ -55,9 +57,15 @@ for m in M:
     rp=[a for a in x.get('rp',[]) if bersih(a[0])]
     if rp: m['rp']=[[a[0],nama(a[1]) if bersih(nama(a[1])) else '',*a[2:]] for a in rp[:1]]
     tr=x.get('tr') or [];o=orig.get(m['id'],[])
-    if m.get('top') and tr:
-        i=next((i for i,t in enumerate(o) if t==m['top'][0][0]),-1);b=tr[i] if 0<=i<len(tr) else None
-        if b and bersih(b[0]) and bersih(nama(b[1])): m['tr']=[[b[0],nama(b[1])]]
+    if m.get('top'):  # chat andalan: utamakan yang ada balasannya, ada isinya, dan belum tampil di label paket
+        L=[]
+        for j,t in enumerate(m['top']):
+            i=o.index(t[0]) if t[0] in o else -1;b=tr[i] if 0<=i<len(tr) else None
+            if not(b and bersih(b[0]) and bersih(nama(b[1]))): b=None
+            L.append((2*bool(b)+2*(len(t[0])>=25)+(j>=3),-j,b))
+        _,j,b=max(L,key=lambda x:x[:2])
+        if j: m['an']=-j
+        if b: m['tr']=[[b[0],nama(b[1])]]
 met={'pesan':lambda m:m.get('c',0),'hadir':lambda m:m.get('d',0),'streak':lambda m:(m.get('streak')or[0])[0],'malam':lambda m:m.get('night',0),'subuh':lambda m:m.get('dawn',0),'beri':lambda m:m.get('givt',0),'dapat':lambda m:m.get('rcvt',0),'nangis':lambda m:m.get('cry',0),'bales':lambda m:m.get('rs',0),'dibales':lambda m:m.get('rr',0),'nol':lambda m:m.get('m0',0),'gercep':lambda m:-round(m['lat'][1]) if m.get('lat') else 0}
 minv={'pesan':5,'hadir':3,'streak':3,'malam':5,'subuh':3,'beri':10,'dapat':10,'nangis':5,'bales':5,'dibales':5,'nol':3}
 B=collections.defaultdict(list)
@@ -71,7 +79,7 @@ for k,f in met.items():
         if r>max(300,T*.4): continue
         lo=max(0,min(i-2,T-5));N=[[bisect.bisect_left(V,-a)+1,(x['n'] if x is m else x['_n']),abs(a),int(x is m)] for a,x in L[lo:lo+5]]
         B[m['id']].append((r/T,r,[k,r,T,abs(v),t3,N]))
-keep='id n join c d hm jam bln streak gap min m0 twin hrf first firstx top q peak plog nfr giv givt rcv rcvt lat lr gl st night dawn rs ev evn rp tr'.split()
+keep='id n join c d hm jam bln streak gap min m0 twin hrf first firstx top q peak plog nfr giv givt rcv rcvt lat lr gl st night dawn rs ev evn rp tr an'.split()
 sql=open(out+'/d1.sql','w');sql.write('DROP TABLE IF EXISTS warga;\nDROP TABLE IF EXISTS foto;\nCREATE TABLE warga(id INTEGER PRIMARY KEY,j TEXT NOT NULL,f TEXT NOT NULL) WITHOUT ROWID;\nCREATE TABLE foto(id INTEGER PRIMARY KEY,b TEXT NOT NULL) WITHOUT ROWID;\n')
 esc=lambda s:"'"+s.replace("'","''")+"'"
 fsql=open(out+'/foto.sql','w') if PD else None
