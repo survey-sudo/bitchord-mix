@@ -3,7 +3,6 @@
 :root{--ui:-apple-system,BlinkMacSystemFont,InterV,Roboto,sans-serif;--gls:linear-gradient(135deg,#ffffff5c,#ffffff2b 45%,#ffffff40);--tepi:inset 0 0 0 .5px #ffffff8c,inset .1rem .15rem .15rem -.1rem #fff,inset -.1rem -.15rem .15rem -.1rem #ffffffb0,0 .8rem 2.6rem #0a2f7840}
 *{box-sizing:border-box;margin:0;-webkit-tap-highlight-color:transparent}
 html{font-size:calc(100vw/39);height:100%;background:#2f73d8;overscroll-behavior:none}
-@media(min-aspect-ratio:39/68){html{font-size:calc(100vh/70)}}
 body{height:100%;overflow:hidden;font-family:var(--ui);font-variation-settings:"ROND" 100;color:#222;user-select:none;-webkit-user-select:none;touch-action:manipulation}
 button{font:inherit;color:inherit;border:0;background:none;padding:0}
 #p{position:relative;width:39rem;height:100%;margin:auto;overflow:hidden;background:#2f73d8}
@@ -144,3 +143,15 @@ button{font:inherit;color:inherit;border:0;background:none;padding:0}
 .uta{position:absolute;left:1.6rem;right:1.6rem;text-align:center;display:flex;flex-direction:column;align-items:center;gap:1.2rem}.uta h1{position:static!important}.uta div{display:flex;gap:.6rem;flex-wrap:wrap;justify-content:center}
 .kh{top:7.4rem}
 .rtn .c b{margin:-.1rem -.5rem 0}
+/* tinggi layar beda-beda: isi selalu 39 x minimal 74 satuan, wallpaper tetap penuh */
+html{font-size:min(100vw/39,100vh/74);font-size:min(100vw/39,100dvh/74)}
+#p{width:100%;--lbr:calc((39rem - 100vw)/2)}
+.s{left:50%;right:auto;width:39rem;margin-left:-19.5rem;overflow:visible;isolation:isolate;animation-name:ms2}.s.kiri{animation-name:mk}@keyframes ms2{from{transform:translateX(100vw)}}
+.s:before{left:var(--lbr);right:var(--lbr)}.s:after,.oke:after{content:'';position:absolute;top:0;bottom:0;left:var(--lbr);right:var(--lbr);background:inherit;z-index:-1}
+.s>.glp{left:var(--lbr);right:var(--lbr)}.oke{isolation:isolate}.oke:not(.y){visibility:hidden}.oke .cek{left:var(--lbr);right:var(--lbr)}
+#bar,#atas{left:50%!important;right:auto!important;width:36.6rem;margin-left:-18.3rem}
+.lcr .drw{left:50%;right:auto;width:37.6rem;margin-left:-18.8rem}
+.dsk .ikn.rapat{gap:.75rem .4rem;top:calc(9rem + env(safe-area-inset-top))}.ikn.rapat span{height:7.2rem}.ikn.rapat img{max-height:7.2rem}
+.cok{height:min(18rem,calc(100vh - 60rem))}.cok.bgn{height:min(21rem,calc(100vh - 60rem))}
+.rsi .knc{width:20rem;margin-left:-9.6rem;top:-5rem}.rsi{padding-top:14.8rem}.rsi dt:first-letter{text-transform:uppercase}
+.jam{top:9.4rem;height:17rem}

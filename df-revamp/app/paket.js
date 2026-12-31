@@ -21,7 +21,7 @@ function paket(selesai){
 function desktop(){
  const awal=ke_>=0?S[ke_].b:-1,next=BAB.findIndex((_,i)=>!lihat.has(i)),K=next<0?0:next;ke_=-1;P.classList.add('dsk');
  const d=new Date,jam=J2(d.getHours())+'.'+J2(d.getMinutes());
- pasangLayar({bg:'bukit',c:'dsk',ms:1e9,h:`<div class="hai">${ava(R.af??-1,nama)}<b>${es(nama)}</b></div><div class="ikn">${BAB.map((b,i)=>`<button data-i="${i}" class="${lihat.has(i)?'sdh':''} ${i===K?'kini':''}" style="animation-delay:${i*.035}s"><span><img src="${b.ik}" alt=""></span><em>${b.nm}</em></button>`).join('')}</div>
+ pasangLayar({bg:'bukit',c:'dsk',ms:1e9,h:`<div class="hai">${ava(R.af??-1,nama)}<b>${es(nama)}</b></div><div class="ikn ${BAB.length>12?'rapat':''}">${BAB.map((b,i)=>`<button data-i="${i}" class="${lihat.has(i)?'sdh':''} ${i===K?'kini':''}" style="animation-delay:${i*.035}s"><span><img src="${b.ik}" alt=""></span><em>${b.nm}</em></button>`).join('')}</div>
  <div class="dok gl"><button class="mli"><img src="a/tas.webp" alt="">${next<0?'ulang':lihat.size?'lanjut':'mulai'}</button>${klip.size?`<span class="rg"><img src="g/${(jepitan()[klip.size-1]||{}).i}.webp" alt="">${klip.size}</span>`:''}<time>${jam}</time></div>`,
  on(e){const m=i=>ke(S.findIndex(x=>x.b===i));$$('.ikn button',e).forEach(b=>b.onclick=()=>m(+b.dataset.i));$('.mli',e).onclick=()=>m(K);e.lanjut=()=>{m(K);return true}}},awal>=0);
 }

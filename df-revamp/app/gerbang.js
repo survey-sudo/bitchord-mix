@@ -16,8 +16,8 @@
   try{const r=await fetch('/api/me',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({initData:init}),cache:'no-store',credentials:'omit'});
    if(r.status===404)return kartu('Belum ada jejakmu','Akun ini belum pernah kirim pesan atau react di DF tahun ini.',kom);
    if(r.status===401){try{sessionStorage.removeItem('df-init')}catch{}return lewatBot()}
-   if(!r.ok)throw 0;let f=0;try{const u=JSON.parse(new URLSearchParams(init).get('user')||'{}').photo_url;if(/^https:\/\/t\.me\//.test(u||''))f=u}catch{}
-   mulai(await r.json(),f);
+   if(!r.ok)throw 0;const res=await r.json();let f=0;try{const u=JSON.parse(new URLSearchParams(init).get('user')||'{}');if(/^https:\/\/t\.me\//.test(u.photo_url||''))f=u.photo_url;if(!res.m.n)res.m.n=u.first_name||''}catch{}
+   mulai(res,f);
   }catch{const g=layar(xp('Oops!','Terlalu banyak pembeli. Coba lagi dalam 5 detik.','Coba lagi'));$('button',g).onclick=masuk}
  }
  window.DFmulai=mulai;requestAnimationFrame(detak);

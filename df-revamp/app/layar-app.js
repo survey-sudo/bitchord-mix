@@ -6,7 +6,7 @@ const PAPAN={pesan:'pesan terbanyak',hadir:'paling sering nongol',streak:'nongol
 function jamWar(){
  const J=R.jam,mx=Math.max(...J),[t,n]=R.min,[hh,mm]=t.split(':').map(Number);
  return {bg:'langit',ms:8500,h:`<div class="jam"><span style="left:2.2rem;top:1.6rem">26ms</span><span style="right:2.2rem;top:1.6rem">WIB</span><b></b><span class="hz" style="left:2.2rem;bottom:1.4rem">60Hz</span><div class="rel" hidden><u></u></div></div>
- <div class="abs c" style="top:31rem"><div class="num" style="font-size:9.6rem">${id(n)}</div><div class="lab" style="margin-top:1.4rem">pesan di menit ini</div></div>
+ <div class="abs c" style="top:28.8rem"><div class="num" style="font-size:9.6rem">${id(n)}</div><div class="lab" style="margin-top:1.4rem">pesan di menit ini</div></div>
  <img class="cok" src="a/asleep.webp"><div class="btg" style="bottom:calc(2.2rem + env(safe-area-inset-bottom))"><div class="g">${J.map((v,i)=>`<i class="${v===mx?'m':''}" style="height:${Math.max(3,100*v/mx)}%;animation-delay:${i*18}ms"></i>`).join('')}</div><p><span>00</span><span>06</span><span>12</span><span>18</span><span>23</span></p></div>`,
  on(e){const O=$('.jam',e),b=$('b',O),r=$('.rel',O);let ms=-3000;const awal=(hh*3600+mm*60)*1e3;
   const gmb=()=>{let x=awal+ms;if(x<0)x+=864e5;b.innerHTML=`${J2(x/36e5%24|0)}:${J2(x/6e4%60|0)}:${J2(x/1e3%60|0)}.<i>${x/100%10|0}</i>`;const m=ms>=0;if(O.classList.contains('m')!==m){O.classList.toggle('m',m);const C=$('.cok',e);C.src=`a/${m?'awake':'asleep'}.webp`;C.classList.toggle('bgn',m);if(m)getar(16)}r.hidden=m;$('.hz',O).hidden=!m;$('u',r).style.transform=`scaleX(${cl(1+ms/3000)})`};
