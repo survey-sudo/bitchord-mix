@@ -14,16 +14,16 @@ function rantai(g){
  <div class="utama" style="position:absolute;left:0;right:0;top:${n?22.4:11}rem"><div class="knc" style="top:0;width:27rem;margin-left:-13.2rem"><img src="a/kunci.webp" alt=""><b style="font-size:${namatag().length>10?1.02:1.2}rem">${es(namatag())}</b></div></div>
  <div class="uta" style="top:${n?49:40.6}rem"><h1 style="font-size:${pas(g[0].n)}rem!important">${es(g[0].n)}</h1><div>${[g[0].f,g[0].c].filter(Boolean).map(x=>`<span class="pil t">${es(x)}</span>`).join('')}</div></div>`;
 }
-const gbl=(t,o={})=>`<div class="gbl ${o.me?'me':'dia'}" style="${o.s||besar(t)}">${o.n?`<small>${es(o.n)}</small>`:''}${es(t)}${o.r?`<span class="rx">${o.r}</span>`:''}</div>`,rx=(k,n)=>`${EMO[k]?`<img src="a/${EMO[k]}.webp" alt="">`:es(k||'❤')}${n>1?id(n):''}`;
+const gbl=(t,o={})=>`<div class="gbl ${o.me?'me':'dia'}" style="${o.s||besar(t)}">${o.n?`<small>${es(o.n)}</small>`:''}${es(t)}${o.r?`<span class="rx">${o.r}</span>`:''}</div>`,rx=(k,n)=>{const g=gEmo(k);return n?g+(n>1||!g?id(n):'')+(g?'':' reaksi'):g};
 function pertama(){
  const [t,d]=R.first;return {bg:'bukit',ms:6500,h:`<div class="abs c" style="top:11rem"><div class="num" style="font-size:9.6rem">${tgl(d)}</div><div class="lab" style="margin-top:1.4rem">${R.firstx?'pesan pertama':'pesan awal'}</div></div><div class="chl" style="top:34rem">${gbl(potong(t,240),{me:1})}<img class="spk" src="a/ayam.webp" alt="" style="height:${t.length>140?14:23}rem"></div><div class="pils"><span class="pil t">${d.slice(-5).replace(':','.')} WIB</span></div>`}
 }
 function gercep(){
  const [,med,u10,cpt]=R.lat,rk=R.lr||[],m=Math.round(med),[x,l]=m<60?[m,'detik']:m<3600?[Math.round(m/60),'menit']:[Math.round(m/3600),'jam'];
- return {bg:'tengah',ms:7500,h:`<img class="obj" src="a/i-kilat.webp" style="top:12rem;height:22rem;left:62%"><div class="abs c" style="top:24rem"><div class="num" style="font-size:15rem">${id(x)}</div><div class="lab" style="margin-top:1.6rem">${l} buat react</div></div>
+ return {bg:'tengah',ms:7500,h:`<img class="obj" src="e/26a1.webp" style="top:12rem;height:22rem;left:62%"><div class="abs c" style="top:24rem"><div class="num" style="font-size:15rem">${id(x)}</div><div class="lab" style="margin-top:1.6rem">${l} buat react</div></div>
  <button class="gl adu" style="position:absolute;left:3rem;right:3rem;top:49rem;height:10rem;border-radius:3rem;font:800 2.2rem GSF;color:#fff;text-shadow:0 .1rem .5rem #0a2a66">adu cepat</button>
  <div class="pils"><span class="pil t">paling cepat ${detikan(cpt)}</span>${rk[0]?`<span class="pil t">#${id(rk[0])} dari ${id(rk[1])}</span>`:''}${u10?`<span class="pil t">${id(u10)} di bawah 10 detik</span>`:''}</div>`,
- on(e){const b=$('.adu',e);let st=0,tm,t0;b.onclick=()=>{ulangi(e,9000);if(st===1){clearTimeout(tm);st=0;b.textContent='kecepetan';return}if(st===2){const s=(performance.now()-t0)/1e3;st=0;b.innerHTML=s.toFixed(2).replace('.',',')+' detik';b.style.background='';getar(14);return}st=1;b.textContent='tunggu…';tm=setTimeout(()=>{if(kini!==e)return;st=2;t0=performance.now();b.innerHTML='<img src="a/et0.webp" style="height:6rem;vertical-align:middle">';b.style.background='#ee4d2dcc'},900+Math.random()*2200)};e.tutup=()=>clearTimeout(tm)}}
+ on(e){const b=$('.adu',e);let st=0,tm,t0;b.onclick=()=>{ulangi(e,9000);if(st===1){clearTimeout(tm);st=0;b.textContent='kecepetan';return}if(st===2){const s=(performance.now()-t0)/1e3;st=0;b.innerHTML=s.toFixed(2).replace('.',',')+' detik';b.style.background='';getar(14);return}st=1;b.textContent='tunggu…';tm=setTimeout(()=>{if(kini!==e)return;st=2;t0=performance.now();b.innerHTML='<img src="e/1f62d.webp" style="height:6rem;vertical-align:middle">';b.style.background='#ee4d2dcc'},900+Math.random()*2200)};e.tutup=()=>clearTimeout(tm)}}
 }
 function teman(){
  const F=R.fr.map((f,i)=>[f[0],f[1]+f[2],i]).sort((a,b)=>b[1]-a[1]).slice(0,5),[a]=F;
@@ -39,10 +39,10 @@ function foto(){
   e.lanjut=()=>{if(j>=N-1)return false;j++;getar(8);st();return true};st()}}
 }
 /* reaksi yang beneran didapat chat itu, numpuk di rumput */
-const tumpuk=(k,p)=>p>150?'':`<div class="tpk">${[[19,50,0,-6],[13,17,.5,-20],[12.4,83,0,17],[9,33,-1,12],[8.6,69,-1.4,-12]].map(([w,x,b,r],i)=>`<span style="left:${x}%;bottom:${b}rem;--w:${w}rem;--r:${r}deg;z-index:${5-i};animation-delay:${.3+i*.08}s">${gEmo(k)}</span>`).join('')}</div>`,corong=p=>p>200?'':'<div class="tpk"><span style="left:50%;bottom:0;--w:22rem;--r:-8deg;animation-delay:.3s"><img src="a/i-toa.webp" alt=""></span></div>';
+const tumpuk=(k,p)=>!adaE(k)?corong(p):p>150?'':`<div class="tpk">${[[19,50,0,-6],[13,17,.5,-20],[12.4,83,0,17],[9,33,-1,12],[8.6,69,-1.4,-12]].map(([w,x,b,r],i)=>`<span style="left:${x}%;bottom:${b}rem;--w:${w}rem;--r:${r}deg;z-index:${5-i};animation-delay:${.3+i*.08}s">${gEmo(k)}</span>`).join('')}</div>`,corong=p=>p>200?'':'<div class="tpk"><span style="left:50%;bottom:0;--w:22rem;--r:-8deg;animation-delay:.3s"><img src="e/1f4e3.webp" alt=""></span></div>';
 function cerita(){
- const s=R.st;if(s)return {bg:'bukit',ms:Math.min(14000,7000+s[0].length*30),h:`<div class="abs c" style="top:10.4rem;padding:0 2.4rem"><div class="lab" style="font-size:${s[4].length>34?2.7:3.4}rem">${es(s[4])}</div></div><div class="chl" style="top:22rem">${gbl(potong(s[0],420),{me:1,r:s[2]?rx('❤',s[2]):''})}</div>${corong(s[0].length)}<div class="pils"><span class="pil t">${tgl(s[1])}</span></div>`};
- if(R.top){const x=R.top[R.an||0],b=(R.tr||[])[0];return {bg:'bukit',ms:Math.min(13000,6500+x[0].length*30),h:`<div class="abs c" style="top:10rem"><div class="num" style="font-size:10.4rem">${id(x[2])}</div><div class="lab" style="margin-top:1.4rem">reaksi di satu chat</div></div><div class="chl" style="top:31rem">${gbl(potong(x[0],260),{me:1,r:rx(x[4]||'❤',x[2])})}${b?gbl(potong(b[0],120),{n:b[1],s:'animation-delay:.5s'}):''}</div>${tumpuk(x[4]||'❤',x[0].length+(b?150:0)*(x[0].length>60))}<div class="pils"><span class="pil t">${tgl(x[1])}</span></div>`}}
+ const s=R.st;if(s)return {bg:'bukit',ms:Math.min(14000,7000+s[0].length*30),h:`<div class="abs c" style="top:10.4rem;padding:0 2.4rem"><div class="lab" style="font-size:${s[4].length>34?2.7:3.4}rem">${es(s[4])}</div></div><div class="chl" style="top:22rem">${gbl(potong(s[0],420),{me:1,r:s[2]?rx('',s[2]):''})}</div>${corong(s[0].length)}<div class="pils"><span class="pil t">${tgl(s[1])}</span></div>`};
+ if(R.top){const x=R.top[R.an||0],b=(R.tr||[])[0];return {bg:'bukit',ms:Math.min(13000,6500+x[0].length*30),h:`<div class="abs c" style="top:10rem"><div class="num" style="font-size:10.4rem">${id(x[2])}</div><div class="lab" style="margin-top:1.4rem">reaksi di satu chat</div></div><div class="chl" style="top:31rem">${gbl(potong(x[0],260),{me:1,r:rx(x[4],x[2])})}${b?gbl(potong(b[0],120),{n:b[1],s:'animation-delay:.5s'}):''}</div>${tumpuk(x[4],x[0].length+(b?150:0)*(x[0].length>60))}<div class="pils"><span class="pil t">${tgl(x[1])}</span></div>`}}
  const [t,n,d,e1,r]=R.rp[0];return {bg:'bukit',ms:8000,h:`<div class="abs c" style="top:10.4rem"><div class="lab" style="font-size:3.4rem">react kamu</div></div><div class="chl" style="top:22rem">${gbl(potong(t,260),{n:n||'warga df',r:rx(e1,r)})}</div>${tumpuk(e1,t.length)}<div class="pils"><span class="pil t">${tgl(d)}</span></div>`};
 }
 function resi(){
@@ -53,6 +53,10 @@ function resi(){
 }
 /* gambar buat disimpan: dibuat di HP pembaca, nggak diunggah ke mana-mana */
 const gmbr=u=>new Promise((y,n)=>{const i=new Image;i.onload=()=>y(i);i.onerror=n;i.src=u});
+/* tulis teks + gambar emoji di kanvas, rata tengah */
+function pecah(t){const o=[];let i=0;for(const m of t.matchAll(POLA)){const k=adaE(m[0]);if(!k)continue;if(m.index>i)o.push(t.slice(i,m.index));o.push({k});i=m.index+m[0].length}if(i<t.length)o.push(t.slice(i));return o}
+const lebar=(x,B,s)=>B.reduce((a,b)=>a+(b.k?s*1.12:x.measureText(b).width),0);
+async function tulis(x,t,s,X,Y){const B=pecah(t),al=x.textAlign,bs=x.textBaseline;let c=X-lebar(x,B,s)/2;x.textAlign='left';for(const b of B){if(b.k){try{const i=await gmbr(`e/${b.k}.webp`),r=Math.min(s/i.width,s/i.height),w=i.width*r,h=i.height*r;x.drawImage(i,c+(s*1.12-w)/2,(bs==='middle'?Y-s/2:Y-s*.84)+(s-h)/2,w,h)}catch{}c+=s*1.12}else{x.fillText(b,c,Y);c+=x.measureText(b).width}}x.textAlign=al}
 async function simpan(){
  const g=gelarku(),C=document.createElement('canvas');C.width=1080;C.height=1920;const x=C.getContext('2d'),F=(w,s)=>x.font=`${w} ${s}px GSF, sans-serif`;try{await document.fonts.load('900 80px GSF')}catch{}
  const [bg,k,tas,...m]=await Promise.all([gmbr('a/bukit.webp'),gmbr('a/kunci.webp'),gmbr('a/tas.webp'),...g.slice(1).map(z=>gmbr(`g/${z.i}.webp`))]);
@@ -60,9 +64,9 @@ async function simpan(){
  x.shadowColor='#0a2f7888';x.shadowBlur=40;x.shadowOffsetY=20;x.textAlign='center';x.drawImage(tas,48,48,120,120*tas.height/tas.width);
  m.forEach((im,i)=>{const n=m.length,w=n>6?150:180,X=540+(i-(n-1)/2)*Math.min(w*1.02,980/n),Y=235+Math.abs(i-(n-1)/2)*-12;x.drawImage(im,X-w/2,Y,w,w*im.height/im.width)});
  const kw=820;x.drawImage(k,540-kw*.49,m.length?430:300,kw,kw*k.height/k.width);x.shadowColor='transparent';
- const kh=kw*k.height/k.width,ky=m.length?430:300;x.save();x.translate(540-kw*.49+kw*.351,ky+kh*.835);x.rotate(.096);x.fillStyle='#1b1c20';let z=50;do{F(800,z);z-=2}while(x.measureText(namatag()).width>kw*.3&&z>18);x.textBaseline='middle';x.fillText(namatag(),0,0);x.restore();
- x.fillStyle='#fff';x.shadowColor='#08358acc';x.shadowBlur=34;x.shadowOffsetY=10;let s=118;do{F(900,s);s-=4}while(x.measureText(g[0].n).width>980&&s>46);x.fillText(g[0].n,540,1400);F(800,54);x.fillText(potong(nama,26),540,1490);
- const D=[R.c&&[id(R.c),'pesan'],R.d&&[id(R.d),'hari'],R.rcvt?[id(R.rcvt),'reaksi']:R.givt&&[id(R.givt),'react'],(R.bd||[])[0]&&['#'+id(R.bd[0][1]),PAPAN[R.bd[0][0]]]].filter(Boolean).slice(0,3);D.forEach(([a,b],i)=>{const X=540+(i-(D.length-1)/2)*330;F(900,82);x.fillText(a,X,1650);F(700,34);x.fillText(b,X,1702)});F(700,34);x.fillText('Discountfess Wrapped 2026',540,1840);
+ const kh=kw*k.height/k.width,ky=m.length?430:300;x.save();x.translate(540-kw*.49+kw*.351,ky+kh*.835);x.rotate(.096);x.fillStyle='#1b1c20';let z=50;do{F(800,z);z-=2}while(lebar(x,pecah(namatag()),z)>kw*.3&&z>18);x.textBaseline='middle';await tulis(x,namatag(),z+2,0,0);x.restore();
+ x.fillStyle='#fff';x.shadowColor='#08358acc';x.shadowBlur=34;x.shadowOffsetY=10;let s=118;do{F(900,s);s-=4}while(lebar(x,pecah(g[0].n),s)>980&&s>46);await tulis(x,g[0].n,s+4,540,1400);F(800,54);await tulis(x,potong(nama,26),54,540,1490);
+ const D=[R.c&&[id(R.c),'pesan'],R.d&&[id(R.d),'hari'],R.rcvt?[id(R.rcvt),'reaksi']:R.givt&&[id(R.givt),'react'],(R.bd||[])[0]&&['#'+id(R.bd[0][1]),PAPAN[R.bd[0][0]]]].filter(Boolean).slice(0,3);for(let i=0;i<D.length;i++){const X=540+(i-(D.length-1)/2)*330;F(900,82);x.fillText(D[i][0],X,1650);F(700,34);await tulis(x,D[i][1],34,X,1702)}F(700,34);x.fillText('Discountfess Wrapped 2026',540,1840);
  C.toBlob(async b=>{const f=new File([b],'df-wrapped-2026.png',{type:'image/png'});try{if(navigator.canShare?.({files:[f]})&&!window.Telegram?.WebApp?.initData){await navigator.share({files:[f]});return}}catch(v){if(v.name==='AbortError')return}
   const u=URL.createObjectURL(b),o=document.createElement('div');o.className='simpan';o.innerHTML='<img alt="gambar buat disimpan"><p>tahan gambarnya, lalu simpan</p><button>Tutup</button>';$('img',o).src=u;$('button',o).onclick=()=>{o.remove();URL.revokeObjectURL(u)};document.body.append(o)},'image/png');
 }

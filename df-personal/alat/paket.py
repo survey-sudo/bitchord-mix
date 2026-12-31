@@ -69,6 +69,9 @@ for m in M:
         _,j,b=max(L,key=lambda x:x[:2])
         if j: m['an']=-j
         if b: m['tr']=[[b[0],nama(b[1])]]
+def polos(v):  # emoji premium cuma punya nomor, bukan gambar
+    if isinstance(v,str): return '' if re.match(r'custom:\d|ReactionCustomEmoji',v) else v
+    return [polos(x) for x in v] if isinstance(v,list) else v
 met={'pesan':lambda m:m.get('c',0),'hadir':lambda m:m.get('d',0),'streak':lambda m:(m.get('streak')or[0])[0],'malam':lambda m:m.get('night',0),'subuh':lambda m:m.get('dawn',0),'beri':lambda m:m.get('givt',0),'dapat':lambda m:m.get('rcvt',0),'nangis':lambda m:m.get('cry',0),'bales':lambda m:m.get('rs',0),'dibales':lambda m:m.get('rr',0),'nol':lambda m:m.get('m0',0),'gercep':lambda m:-round(m['lat'][1]) if m.get('lat') else 0}
 minv={'pesan':5,'hadir':3,'streak':3,'malam':5,'subuh':3,'beri':10,'dapat':10,'nangis':5,'bales':5,'dibales':5,'nol':3}
 B=collections.defaultdict(list)
@@ -110,6 +113,8 @@ for m in M:
             return ids.index(i)
         k,r,T,v,t3,N=p['bd'][0];p['bd']=[[k,r,T,v,[[*x[:2],ke(x[2])] for x in t3],[[*x[:4],ke(x[4])] for x in N]]]+[[*b[:4],[],[]] for b in p['bd'][1:]]
     p['af']=len(fr);need|=set(ids)&av
+    for k,v in p.items():
+        if isinstance(v,list): p[k]=polos(v)
     j=json.dumps(p,ensure_ascii=False,separators=(',',':'));sz.append(len(j.encode()));pj[m['id']]=(p,ids)
     sql.write(f"INSERT INTO warga VALUES({m['id']},{esc(j)},{esc(','.join(map(str,ids)))});\n")
     stat['warga']+=1

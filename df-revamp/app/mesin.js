@@ -1,6 +1,6 @@
 /* mesin: bab, layar, bar waktu, tap kiri/kanan, tahan buat jeda */
 const $=(s,e=document)=>e.querySelector(s),$$=(s,e=document)=>[...e.querySelectorAll(s)];
-const es=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/\n/g,'<br>');
+const es=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/\n/g,'<br>').replace(/^[^]*$/,emo);
 const id=n=>Number(n).toLocaleString('id-ID'),J2=n=>String(n).padStart(2,'0'),cl=(x,a=0,b=1)=>Math.min(b,Math.max(a,x));
 const potong=(t,n)=>[...t].length>n?[...t].slice(0,n-1).join('').trim()+'…':t;
 const BLN='Jan Feb Mar Apr Mei Jun Jul Agu Sep Okt Nov Des'.split(' '),tgl=k=>+k.slice(3,5)+' '+BLN[k.slice(0,2)-1];
