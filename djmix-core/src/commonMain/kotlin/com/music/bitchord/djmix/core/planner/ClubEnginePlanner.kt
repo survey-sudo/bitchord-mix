@@ -871,6 +871,8 @@ internal object ClubEnginePlanner {
                 ht?.hit(if (inFloored.isEmpty()) "landings-below-floor" else "landings-pulse")
             }
             val blocked = pulsesOut.associate { (a, _) -> a to request.outgoingPhraseAt(a.startMs + carry * context.outBar).exitBlocked }
+            val sungOut = out.sungSpans(request.lyricsOut)
+            val sungIn = incoming.sungSpans(request.lyricsIn)
             val plans = buildList {
                 val pairs = pulsesOut.flatMap { (a, pulseA) -> pulsesIn.map { (b, pulseB) -> Triple(a, b, pulseA to pulseB) } }
                     .sortedByDescending { (a, b, _) -> a.score + b.score - if (blocked[a] == true) .3 else 0.0 }
@@ -1016,7 +1018,9 @@ internal object ClubEnginePlanner {
                         if (isHook) ht?.hit("pair-beat-lag")
                         continue
                     }
-                    val mask = TeaseMaskResolver.resolve(out, incoming, frozen)
+                    // A full blend parts the voices wherever the lyrics say both sing, as the ranker counts them.
+                    val mask = if (kind == CraftMove.MARRIED) TeaseMaskResolver.resolve(out, incoming, frozen, sungOut, sungIn)
+                        else TeaseMaskResolver.resolve(out, incoming, frozen)
                     // Spec eligibility, not a blanket mask ban. Stage 4 hard gates:
                     // CROSSING_FILTERS_8 requires "no GROOVE_CLASH; bothVocalSec <= 0.8 s",
                     // PHRASE_LOOP_CARRY forbids only "B sings heavily in run-up, mid-phrase

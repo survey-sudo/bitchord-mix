@@ -2,6 +2,7 @@ package com.music.bitchord.djmix.core.planner
 
 import com.music.bitchord.djmix.core.analysis.PerBeatFeatures
 import com.music.bitchord.djmix.core.contracts.CraftFeaturesV1
+import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.TeaseMask
 import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
@@ -24,9 +25,16 @@ object TeaseMaskResolver {
     private const val VOCAL_TRADE_MIN_EACH_SEC = 2.0
     private const val VOCAL_STEP_MS = 20.0
 
-    fun resolve(out: TrackAnalysisV3, incoming: TrackAnalysisV3, plan: TransitionPlanV1): TeaseMask {
+    /** [outSung]/[inSung] are the known sung lines; the ranker charges voices over voices by them too. */
+    fun resolve(
+        out: TrackAnalysisV3,
+        incoming: TrackAnalysisV3,
+        plan: TransitionPlanV1,
+        outSung: List<LyricPhraseSpan> = emptyList(),
+        inSung: List<LyricPhraseSpan> = emptyList(),
+    ): TeaseMask {
         if (plan.overlapDurationMs <= 0L) return TeaseMask()
-        val vocal = vocalTiers(out, incoming, plan)
+        val vocal = vocalTiers(out, incoming, plan, outSung, inSung)
         return TeaseMask(
             keyClash = keyClash(out, incoming, plan),
             grooveClash = grooveClash(out.craft, incoming.craft),
@@ -111,9 +119,17 @@ object TeaseMaskResolver {
     }
 
     /** Spec three-tier vocal policy: (submerged, trading) from one pass over the overlap. */
-    private fun vocalTiers(out: TrackAnalysisV3, incoming: TrackAnalysisV3, plan: TransitionPlanV1): Pair<Boolean, Boolean> {
+    private fun vocalTiers(
+        out: TrackAnalysisV3,
+        incoming: TrackAnalysisV3,
+        plan: TransitionPlanV1,
+        outSung: List<LyricPhraseSpan>,
+        inSung: List<LyricPhraseSpan>,
+    ): Pair<Boolean, Boolean> {
         val duration = plan.overlapDurationMs.toDouble()
-        if (duration <= 0.0 || out.vocalPresence50fps.isEmpty() || incoming.vocalPresence50fps.isEmpty()) return false to false
+        if (duration <= 0.0 || out.vocalPresence50fps.isEmpty() && outSung.isEmpty() ||
+            incoming.vocalPresence50fps.isEmpty() && inSung.isEmpty()
+        ) return false to false
         var bothSec = 0.0
         var outSec = 0.0
         var inSec = 0.0
@@ -122,8 +138,8 @@ object TeaseMaskResolver {
         var inSingSec = 0.0
         var t = 0.0
         while (t < duration) {
-            val a = TrackSignalOps.vocalAtMs(out, plan.outgoingRhythmAt(t)) ?: 0f
-            val b = TrackSignalOps.vocalAtMs(incoming, plan.incomingAt(t)) ?: 0f
+            val a = voiceAt(out, outSung, plan.outgoingRhythmAt(t))
+            val b = voiceAt(incoming, inSung, plan.incomingAt(t))
             val step = VOCAL_STEP_MS / 1000.0
             if (a >= MusicalEventAlignment.VOCAL_SINGING) outSingSec += step
             if (b >= MusicalEventAlignment.VOCAL_SINGING) inSingSec += step
@@ -138,5 +154,11 @@ object TeaseMaskResolver {
         val trading = !submerged && bothSingSec > VOCAL_CLEAN_MAX_SEC &&
             outSingSec >= VOCAL_TRADE_MIN_EACH_SEC && inSingSec >= VOCAL_TRADE_MIN_EACH_SEC
         return submerged to trading
+    }
+
+    /** The detector misses much of a soft or processed voice; a known sung word counts as singing. */
+    private fun voiceAt(track: TrackAnalysisV3, sung: List<LyricPhraseSpan>, atMs: Long): Float {
+        val heard = TrackSignalOps.vocalAtMs(track, atMs) ?: 0f
+        return if (heard < MusicalEventAlignment.VOCAL_SINGING && sung.any { atMs >= it.startMs && atMs < it.endMs }) 1f else heard
     }
 }
