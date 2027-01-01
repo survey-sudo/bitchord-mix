@@ -1,5 +1,7 @@
 package com.music.bitchord.playback.smart
 
+import kotlin.math.roundToLong
+
 /**
  * Why a separation job exists, and the gate that stops it the moment it can no
  * longer serve that purpose (stem scheduling).
@@ -177,6 +179,15 @@ internal fun leadTimeForPurpose(
     admission && !rateMeasured -> leadMs
     else -> Long.MAX_VALUE
 }
+
+/**
+ * Where the analysis expects this song to be left. An analysis restored from the store has no mix-out point, and a song
+ * without an outro section has no outro either: such a song plays to its end. Null only when its length is unknown too,
+ * which the lead rule reads as "no time left".
+ */
+internal fun latestExitMs(analysis: TrackAnalysis): Long? =
+    listOf(analysis.mixOutTime, analysis.outroStartTime, analysis.contentEndTime, analysis.duration)
+        .firstOrNull { it.isFinite() && it > 0.0 }?.let { (it * 1000.0).roundToLong() }
 
 /**
  * Real target lead on the caller's timeline: transition start (the target's

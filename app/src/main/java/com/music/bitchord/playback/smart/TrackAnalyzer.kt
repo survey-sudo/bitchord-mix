@@ -960,12 +960,7 @@ class TrackAnalyzer(
      * `budget_stem_memory_budget`) before any decode or session opens. Whether the app has room for it right now is
      * asked separately, while the window waits its turn ([appMemoryWait]).
      */
-    private fun analysisExitMs(outId: String): Long? {
-        val out = results[outId] ?: return null
-        val exitSec = out.mixOutTime.takeIf { it.isFinite() && it > 0.0 }
-            ?: out.outroStartTime.takeIf { it.isFinite() && it > 0.0 }
-        return exitSec?.let { (it * 1000.0).roundToLong() }
-    }
+    private fun analysisExitMs(outId: String): Long? = results[outId]?.let(::latestExitMs)
 
     private fun freshStemDeferReason(
         outId: String,

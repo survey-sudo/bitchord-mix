@@ -956,4 +956,14 @@ class StemScheduleGateTest {
             boundaryLeadMs(StemPurpose.PREFETCH, transitionStartMs = null, positionMs = null, analysisLeadMs = 1_000L, rateMeasured = true),
         )
     }
+
+    /** A song restored from the store without an outro section must not read as having no time left. */
+    @Test
+    fun aSongWithoutAnOutroIsLeftAtItsEnd() {
+        val restored = TrackAnalysis(trackId = "out", duration = 167.0, contentEndTime = 165.0)
+        assertEquals(165_000L, latestExitMs(restored))
+        assertEquals(167_000L, latestExitMs(restored.copy(contentEndTime = 0.0)))
+        assertEquals(140_000L, latestExitMs(restored.copy(outroStartTime = 140.0)))
+        assertNull(latestExitMs(TrackAnalysis(trackId = "out")))
+    }
 }
