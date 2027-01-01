@@ -17,6 +17,7 @@ import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionGeometry
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.contracts.TransitionScriptV1
+import com.music.bitchord.djmix.core.contracts.LyricPhraseSpan
 import com.music.bitchord.djmix.core.contracts.Vc108Choreography
 import com.music.bitchord.djmix.core.contracts.VocalForegroundSpan
 import com.music.bitchord.djmix.core.contracts.Vc109AutomationLane
@@ -76,6 +77,8 @@ class CraftCurvesTest {
         assertTrue(heard(apart).first > .7 && heard(apart).second > .7, "${heard(apart)}")
         assertEquals(heard(dry), heard(clash))
         assertTrue(heard(dry).first < .01 && heard(dry).second < .4, "${heard(dry)}")
+        val fitted = clash.copy(recipeParams = clash.recipeParams + (VocalTakeoff.FITTED_PARAM to 1.0))
+        assertTrue(heard(fitted).first > .7 && heard(fitted).second > .7, "${heard(fitted)}")
     }
 
     private fun at(lane: Vc109AutomationLane, t: Double): Double {
@@ -323,6 +326,10 @@ class CraftCurvesTest {
         val short = List(frames) { if (it < 50) .5f else 0f }
         assertTrue(!TeaseMaskResolver.resolve(analysis(vocal = short), analysis(vocal = short), p).vocalClash)
         assertTrue(!TeaseMaskResolver.resolve(analysis(vocal = silent), analysis(vocal = silent), p).vocalClash)
+        // Voices the detector missed still clash when the lyrics place them.
+        val sung = listOf(LyricPhraseSpan(0, 6_000))
+        assertTrue(TeaseMaskResolver.resolve(analysis(vocal = silent), analysis(vocal = silent), p, sung, sung).vocalClash)
+        assertTrue(!TeaseMaskResolver.resolve(analysis(vocal = silent), analysis(vocal = silent), p, sung, emptyList()).vocalClash)
     }
 
     @Test

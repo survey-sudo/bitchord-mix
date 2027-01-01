@@ -39,6 +39,7 @@ import com.music.bitchord.djmix.core.planner.maestro.isVocalStemMove
 import com.music.bitchord.djmix.core.recipes.ClubEngineCurves
 import com.music.bitchord.djmix.core.recipes.ForbiddenFxGuard
 import com.music.bitchord.djmix.core.recipes.MuffleWindow
+import com.music.bitchord.djmix.core.recipes.VocalTakeoff
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.ceil
@@ -870,6 +871,8 @@ internal object ClubEnginePlanner {
                 ht?.hit(if (inFloored.isEmpty()) "landings-below-floor" else "landings-pulse")
             }
             val blocked = pulsesOut.associate { (a, _) -> a to request.outgoingPhraseAt(a.startMs + carry * context.outBar).exitBlocked }
+            val sungOut = out.sungSpans(request.lyricsOut)
+            val sungIn = incoming.sungSpans(request.lyricsIn)
             val plans = buildList {
                 val pairs = pulsesOut.flatMap { (a, pulseA) -> pulsesIn.map { (b, pulseB) -> Triple(a, b, pulseA to pulseB) } }
                     .sortedByDescending { (a, b, _) -> a.score + b.score - if (blocked[a] == true) .3 else 0.0 }
@@ -1015,7 +1018,9 @@ internal object ClubEnginePlanner {
                         if (isHook) ht?.hit("pair-beat-lag")
                         continue
                     }
-                    val mask = TeaseMaskResolver.resolve(out, incoming, frozen)
+                    // A full blend parts the voices wherever the lyrics say both sing, as the ranker counts them.
+                    val mask = if (kind == CraftMove.MARRIED) TeaseMaskResolver.resolve(out, incoming, frozen, sungOut, sungIn)
+                        else TeaseMaskResolver.resolve(out, incoming, frozen)
                     // Spec eligibility, not a blanket mask ban. Stage 4 hard gates:
                     // CROSSING_FILTERS_8 requires "no GROOVE_CLASH; bothVocalSec <= 0.8 s",
                     // PHRASE_LOOP_CARRY forbids only "B sings heavily in run-up, mid-phrase
@@ -2599,6 +2604,10 @@ internal object ClubEnginePlanner {
         // through its own vocal stem. Dry renders keep the existing craft curves untouched.
         val craftVocalDuck = !keyClashBlend && craft?.mask?.vocalClash == true &&
             request.stemsExpected && !request.preferNoStemVariant
+        val fittedChopFinish = if (!bed && finish == null && craft?.move == CraftMove.MARRIED && craftVocalDuck &&
+            (move.tempoGlide?.settleSeconds ?: 0.0) <= 0.0
+        ) request.fittedVocalChopFinishMs(plan, swap, release) else null
+        val vocalFinish = finish ?: fittedChopFinish
         val stemTargets = if (request.preferNoStemVariant) emptySet() else buildSet {
             when (move.technique) {
                 DjTechnique.PHRASE_BLEND -> when {
@@ -2704,6 +2713,7 @@ internal object ClubEnginePlanner {
                     mapOf("phraseKeyClash" to 1.0, "phraseDrumLead" to if (drumsOnlyLead) 1.0 else 0.0)
                     else emptyMap()) +
                 (if (craftVocalDuck) mapOf("craftVocalDuck" to 1.0) else emptyMap()) +
+                (if (fittedChopFinish != null) mapOf(VocalTakeoff.FITTED_PARAM to 1.0) else emptyMap()) +
                 mapOf("bassExchangeSec" to strikeSec),
             outgoingPitchSemitones = 0, choreography = move.copy(bassSwap = bassEdges.isNotEmpty(), bassEdges = bassEdges,
             melodySwap = harmony?.let { it.recommendMelodySwap || it.bestShiftSemitones != 0 } ?: run {
@@ -2711,7 +2721,7 @@ internal object ClubEnginePlanner {
                 val b = CamelotKey.parse(incoming.keyCamelot)
                 a != null && b != null && a.compatibilityScore(b) < .5
             },
-            vocalFinishOffsetMs = finish,
+            vocalFinishOffsetMs = vocalFinish,
             outgoingVocalMuteMs = vocalEntry?.minus(40) ?: move.outgoingVocalMuteMs,
             incomingVocalDelayMs = if (bed || move.technique == DjTechnique.GROOVE_TRADE) 0 else
                 maxOf(finish?.let { maxOf(it, swap) } ?: 0, release.takeIf { (move.tempoGlide?.settleSeconds ?: 0.0) > 0 } ?: 0),
@@ -2919,6 +2929,59 @@ internal object ClubEnginePlanner {
 
 private fun TrackAnalysisV3.withExternalLyrics(lyrics: List<LyricSpanMs>): TrackAnalysisV3 =
     if (lyrics.isEmpty()) this else copy(lyricSpans = lyricSpans + lyrics.map { LyricPhraseSpan(it.startMs, it.endMs) })
+
+/**
+ * When A has no line end before the blend closes, A can still leave on a fitted four-beat vocal chop
+ * if A is singing at the landing and B has a clean four-beat gap before its own voice enters.
+ * Returns A's chop end in mix ms, or null when either side does not fit.
+ */
+internal fun PlannerRequest.fittedVocalChopFinishMs(
+    plan: TransitionPlanV1,
+    swapMs: Long,
+    releaseMs: Long,
+): Long? {
+    if (outTrack.beatsPerBar != 4 || inTrack.beatsPerBar != 4) return null
+    val chopEndMs = swapMs + plan.barDurationMs
+    if (chopEndMs > releaseMs - VOCAL_RELEASE_MS) return null
+    val outAt = plan.outgoingAt(swapMs.toDouble())
+    val outSinging = (TrackSignalOps.meanVocalInWindow(outTrack, outAt - 250L, outAt + 500L) ?: 0f) >= 0.45f ||
+        outTrack.withExternalLyrics(lyricsOut).lyricSpans.any { outAt in it.startMs until it.endMs }
+    if (!outSinging) return null
+    val inAt = plan.incomingAt(swapMs.toDouble())
+    val inBeatMs = plan.recipeParams["incomingBeatSec"]?.times(1000.0)
+        ?: TrackSignalOps.beatDurationMs(inTrack).toDouble()
+    if (!inBeatMs.isFinite() || inBeatMs <= 0.0) return null
+    val gapStartMs = inAt + (inBeatMs * 0.75).roundToLong()
+    val meanStartMs = inAt + inBeatMs.roundToLong()
+    val meanEndMs = inAt + (inBeatMs * 3.25).roundToLong()
+    val guardEndMs = inAt + (inBeatMs * 3.45).roundToLong()
+    val lyricEndMs = inAt + (inBeatMs * 3.5).roundToLong()
+    val curve = inTrack.vocalPresence50fps
+    if (curve.isEmpty() || guardEndMs > inTrack.durationMs) return null
+    val meanVocal = TrackSignalOps.meanVocalInWindow(inTrack, meanStartMs, meanEndMs) ?: return null
+    if (meanVocal >= 0.15f) return null
+    if (inTrack.withExternalLyrics(lyricsIn).lyricSpans.any { it.startMs < lyricEndMs && it.endMs > meanStartMs }) return null
+    val firstFrame = (gapStartMs.coerceAtLeast(0L) / TrackSignalOps.VOCAL_FRAME_MS).toInt()
+    val lastFrame = ((guardEndMs - 1L) / TrackSignalOps.VOCAL_FRAME_MS).toInt()
+    if (firstFrame < 0 || lastFrame < firstFrame || lastFrame >= curve.size) return null
+    val maxRun = 8 // 160 ms at 50 fps
+    var run = 0
+    for (i in firstFrame..lastFrame) {
+        val frameMs = i * TrackSignalOps.VOCAL_FRAME_MS
+        if (inTrack.vocalCoverageMs.isNotEmpty() &&
+            inTrack.vocalCoverageMs.none { frameMs >= it.startMs && frameMs < it.endMs }
+        ) return null
+        val v = curve[i]
+        if (!v.isFinite()) return null
+        if (v >= 0.45f) {
+            run++
+            if (run >= maxRun) return null
+        } else {
+            run = 0
+        }
+    }
+    return chopEndMs
+}
 
 /** Absolute source bounds; both ends are analyzed downbeats, never rounded seconds. */
 data class QuantizedLoopSlice(val startMs: Long, val endMs: Long, val beats: Int)
