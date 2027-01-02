@@ -63,6 +63,7 @@ object PairPlanner {
     ): Pair<TransitionPortfolio, String> {
         val limit = maxCandidates.coerceIn(0, 3)
         if (limit == 0) return TransitionPortfolio(emptyList()) to ""
+        @Suppress("NAME_SHADOWING") val request = request.onTrueGrid()
         val trace = PlanTrace()
         val pool = ClubEnginePlanner.candidatePool(request, catalog, trace)
         val ranked = MaestroJointRanker.rankWithEvidence(pool.request, pool.candidates, limit, trace,
@@ -117,6 +118,7 @@ object PairPlanner {
 
     /** A dry Club-engine floor at the already chosen musical moment. Never reranks the refused move. */
     fun planFloor(request: PlannerRequest, anchor: TransitionPlanV1): MixOutcome<TransitionPlanV1> {
+        @Suppress("NAME_SHADOWING") val request = request.onTrueGrid()
         val out = request.outTrack
         val incoming = request.inTrack
         if (out.analysisLevel == AnalysisLevel.NONE || incoming.analysisLevel == AnalysisLevel.NONE) {
@@ -200,6 +202,7 @@ object PairPlanner {
 
     /** Select an anchor once, then build a different native floor instead of retrying that plan. */
     fun planLastResortMusicalExit(request: PlannerRequest): MixOutcome<TransitionPlanV1> {
+        @Suppress("NAME_SHADOWING") val request = request.onTrueGrid()
         val out = request.outTrack
         val incoming = request.inTrack
         if (out.analysisLevel == AnalysisLevel.NONE || incoming.analysisLevel == AnalysisLevel.NONE) {

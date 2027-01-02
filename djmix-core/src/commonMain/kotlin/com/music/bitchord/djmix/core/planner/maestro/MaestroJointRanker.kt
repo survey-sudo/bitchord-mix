@@ -64,6 +64,7 @@ internal object MaestroJointRanker {
 
     private const val BAR_ALIGNED_LANDING_FIT = .72
     private const val MARRIED_AUDIBLE_SHARE = .5
+    private const val LATER_EXIT_MARGIN = .05
     private const val CUT_PEAK_FIT = .50
     /** Clean married arrangements within this score margin yield to the longer blend. */
     private const val MARRIED_LENGTH_MARGIN = .02
@@ -494,7 +495,30 @@ internal object MaestroJointRanker {
             compareByDescending<IndexedValue<Pair<TransitionPlanV1, CandidateScore>>> { tiers[it.index] }
                 .thenByDescending { it.value.second.total }
                 .thenByDescending { it.value.first.overlapDurationMs }).map { it.value }
+            .let { if (request.trueMoments) laterExitFirst(request.outTrack, it) else it }
         return if (orderCraft) craftOrder(request, ranked, fadeStartMs, trace) else ranked
+    }
+
+    /** The same move into the same landing, about as good from where a later part of A ends, lets more of A play. */
+    private fun laterExitFirst(out: TrackAnalysisV3, ranked: List<Pair<TransitionPlanV1, CandidateScore>>): List<Pair<TransitionPlanV1, CandidateScore>> {
+        val left = ranked.toMutableList()
+        fun leavesAt(plan: TransitionPlanV1) = plan.recipeParams[MusicalEventAlignment.OUT_SOURCE_MS]
+            ?: plan.outgoingRhythmAt((plan.swapDownbeatMs - plan.frozenExitMs).toDouble()).toDouble()
+        return buildList {
+            while (left.isNotEmpty()) {
+                val (plan, score) = left.first()
+                val pick = left.filter { (other, its) ->
+                    other.choreography?.technique == plan.choreography?.technique &&
+                        other.choreography?.craft?.move == plan.choreography?.craft?.move &&
+                        abs(other.incomingStrikeMs() - plan.incomingStrikeMs()) <= 60 &&
+                        its.total >= score.total - LATER_EXIT_MARGIN && (other === plan || leavesAt(other) > leavesAt(plan) + 60 &&
+                            out.structure.sections.any { abs(it.startMs - leavesAt(other)) <= 60 }) &&
+                        (its.parts["outgoingPhraseFit"] ?: 0.0) >= (score.parts["outgoingPhraseFit"] ?: 0.0)
+                }.maxBy { leavesAt(it.first) }
+                add(pick)
+                left.remove(pick)
+            }
+        }
     }
 
     private val TransitionPlanV1.isMarried get() =

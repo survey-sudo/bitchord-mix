@@ -62,6 +62,9 @@ internal object ClubEnginePlanner {
     const val KEY_CLASH_DRUM_LEAD_ENABLED = false
     const val MAX_TECHNIQUES = 20
     const val MAX_EVALUATED_PLACEMENTS = 720
+    private const val MOMENT_PLACEMENTS_PER_MOVE = 90
+    /** They choose their own landing (a verified drop in both songs) or are searched on section interiors. */
+    private val MOMENT_EXCLUDED = setOf(DjTechnique.DOUBLE_DROP, DjTechnique.CLEAN_PHRASE_HANDOVER)
     private const val RADIO_EDIT_DURATION_MS = 195_000L
     private const val MIN_BLEND_GRID_CONFIDENCE = .45f
     private const val LONG_SWEEP_ANCHORS = 4
@@ -134,8 +137,10 @@ internal object ClubEnginePlanner {
         val incoming = request.inTrack.withExternalLyrics(request.lyricsIn)
         val outBar = TrackSignalOps.barDurationMs(out)
         val incomingBar = TrackSignalOps.barDurationMs(incoming)
-        val outEnd = minOf(TrackSignalOps.safeOutEndMs(out), request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE) - 550
-        val inEnd = minOf(TrackSignalOps.safeInEndMs(incoming), request.inDecodeRangeMs?.endMs ?: Long.MAX_VALUE) - 550
+        val outEnd = minOf(TrackSignalOps.safeOutEndMs(out), request.outDecodeRangeMs?.endMs ?: Long.MAX_VALUE,
+            request.outSteadyMs?.endMs?.takeIf { it < out.beatsMs.last() } ?: Long.MAX_VALUE) - 550
+        val inEnd = minOf(TrackSignalOps.safeInEndMs(incoming), request.inDecodeRangeMs?.endMs ?: Long.MAX_VALUE,
+            request.inSteadyMs?.endMs?.takeIf { it < incoming.beatsMs.last() } ?: Long.MAX_VALUE) - 550
         val marks = loopDownbeats(out)
         val outPhraseMarks = phraseMarks(out, marks, outBar)
         val incomingMarks = loopDownbeats(incoming)
@@ -143,7 +148,8 @@ internal object ClubEnginePlanner {
         val outgoingArrivals = TrackSignalOps.musicalArrivals(out)
         val outgoingBuildEnds = TrackSignalOps.effectiveBuilds(out).map { it.endMs }
         val incomingArrivals = TrackSignalOps.musicalArrivals(incoming)
-        val openingFloor = maxOf(incoming.silentIntroEndMs, request.inDecodeRangeMs?.startMs ?: 0)
+        val openingFloor = maxOf(incoming.silentIntroEndMs, request.inDecodeRangeMs?.startMs ?: 0,
+            request.inSteadyMs?.startMs?.takeIf { it > incoming.beatsMs.first() } ?: 0)
         val baseInFloor = maxOf(openingFloor, incoming.recommendedCueInMs)
         val longAmbientIntroEnd = verifiedLongAmbientIntroEnd(incoming, openingFloor, incomingBar, inEnd)
         val longIntroCueCeiling = longAmbientIntroEnd?.plus(incomingBar) ?: 0L
@@ -321,6 +327,15 @@ internal object ClubEnginePlanner {
         val context = PlacementContext(request, fading)
         val budget = SearchBudget(searchStats)
 
+        fun moveFor(technique: DjTechnique) = when {
+            technique == DjTechnique.CLEAN_PHRASE_HANDOVER -> Vc108Choreography(technique)
+            technique == ratio?.technique -> ratio.copy(nativeDrop = true, harmonicWash = true)
+            glide != null -> Vc108Choreography(technique, glide.outgoingRate, approachSeconds = glide.approachSeconds,
+                incomingRate = glide.incomingRate, tempoGlide = glide, beatMatched = true,
+                requiresVocalStem = technique.isVocalStemMove)
+            else -> Vc108Choreography(technique, nativeDrop = true, harmonicWash = true)
+        }
+
         fun collectPass(relaxedAdmission: Boolean): List<TransitionPlanV1> = choices.flatMap { technique ->
             if (request.preferNoStemVariant && technique.isStemDependentMove) {
                 return@flatMap if (relaxedAdmission) emptyList() else why.skip(technique, "stem-pref")
@@ -334,14 +349,7 @@ internal object ClubEnginePlanner {
                 return@flatMap if (relaxedAdmission) emptyList() else why.skip(technique, "guard:" + it.substringBefore(':'))
             }
             val sectionHandover = technique == DjTechnique.CLEAN_PHRASE_HANDOVER
-            val move = when {
-                sectionHandover -> Vc108Choreography(technique)
-                technique == ratio?.technique -> ratio.copy(nativeDrop = true, harmonicWash = true)
-                glide != null -> Vc108Choreography(technique, glide.outgoingRate, approachSeconds = glide.approachSeconds,
-                    incomingRate = glide.incomingRate, tempoGlide = glide, beatMatched = true,
-                    requiresVocalStem = technique.isVocalStemMove)
-                else -> Vc108Choreography(technique, nativeDrop = true, harmonicWash = true)
-            }
+            val move = moveFor(technique)
             val rejected = mutableSetOf<Pair<Long, Long>>()
             val gates = PlacementGates()
             val straight = buildList {
@@ -475,7 +483,8 @@ internal object ClubEnginePlanner {
         } else emptyList()
         // Additive and strictly gated: only a song whose measured loudness really falls away to its end.
         val naturalFades = if (sweepRecipe != null && ForbiddenFxGuard.modeRefusal(request.djLevel, sweepRecipe.id) == null
-        ) naturalFadeOuts(request, context, sweepRecipe).map { plan ->
+        ) naturalFadeOuts(request, if (request.outSteadyMs == null) context
+            else PlacementContext(request.copy(outSteadyMs = null), fading), sweepRecipe).map { plan ->
             plan.copy(tasteAdjustment = PairPlanner.tasteAdjustment(request, sweepRecipe.id))
         } else emptyList()
         // Every pair that can share a beat also gets the married blend; the ranker decides whether it replaces anything.
@@ -491,9 +500,31 @@ internal object ClubEnginePlanner {
             why.hookDrop.hit(if (sweepRecipe == null) "no-sweep-recipe" else "sweep-mode-refused")
             emptyList()
         }
+        // Where first, how second: the best exits and landings, each tried with every move that suits the pair.
+        val moments = if (request.trueMoments) MixMoments.of(request, context.out, context.incoming, context.outEnd,
+            context.baseInFloor, context.entryCueCeiling) { fallsAwayAfter(context.incoming, it) } else null
+        val atMoments = if (moments == null) emptyList() else choices.filter { it !in MOMENT_EXCLUDED &&
+            !(request.preferNoStemVariant && it.isStemDependentMove) &&
+            !(it in setOf(DjTechnique.GROOVE_TRADE, DjTechnique.BASS_TRADE) && glide == null) &&
+            ForbiddenFxGuard.modeRefusal(request.djLevel, it.trueDjRecipeId) == null }.flatMap { technique ->
+            val recipe = recipes[technique.trueDjRecipeId] ?: return@flatMap emptyList()
+            // Each move has its own share, so the first ones cannot use up the search of the last.
+            val momentBudget = SearchBudget(searchStats, MOMENT_PLACEMENTS_PER_MOVE)
+            moments.pairs.flatMap { (a, b) -> listOf(16, 8).mapNotNull { bars ->
+                if (momentBudget.remaining() <= 0) null else place(request, recipe, moveFor(technique), context,
+                    budget = momentBudget, landOutMs = a, landInMs = b, longestBars = bars)?.let { keys?.qualify(it) ?: it }
+            }.distinctBy { it.overlapDurationMs } }
+        }
+        val marriedAtMoments = if (moments == null || sweepRecipe == null ||
+            ForbiddenFxGuard.modeRefusal(request.djLevel, sweepRecipe.id) != null) emptyList()
+            else marriedBlends(request, context, sweepRecipe, SearchBudget(searchStats), moments = moments)
+                .map { keys?.qualify(it) ?: it }
         // The guard records a dropped hook plan's own refusal code on the trace (see guardPlan).
         val guardedMarried = married.mapNotNull { ForbiddenFxGuard.guardPlan(request, it, why) }
-        val guardedCreative = (naturalFades + sweeps + existing).mapNotNull { ForbiddenFxGuard.guardPlan(request, it) } +
+        // Every move has had its try at the real landings, so one that brings B in mid-part is no longer needed.
+        val landed = atMoments + marriedAtMoments
+        val general = if (moments == null || landed.isEmpty()) existing else existing.filter(moments::landsOnPart)
+        val guardedCreative = (naturalFades + sweeps + general + atMoments + marriedAtMoments).mapNotNull { ForbiddenFxGuard.guardPlan(request, it) } +
             guardedMarried
         val guardedStructural = structural.mapNotNull { ForbiddenFxGuard.guardPlan(request, it) }
         if (guardedCreative.isNotEmpty()) {
@@ -708,7 +739,8 @@ internal object ClubEnginePlanner {
      * 8+8 bars, then 8+4 and 4+4 when the runway is too short. Never with a loop to make up the runway.
      */
     private fun marriedBlends(request: PlannerRequest, context: PlacementContext, recipe: RecipeCatalogEntry,
-        budget: SearchBudget, trace: PlanTrace? = null, relaxed: Boolean = false): List<TransitionPlanV1> {
+        budget: SearchBudget, trace: PlanTrace? = null, relaxed: Boolean = false,
+        moments: MixMoments? = null): List<TransitionPlanV1> {
         val ht = trace?.hookDrop
         val out = context.out
         val incoming = context.incoming
@@ -842,8 +874,11 @@ internal object ClubEnginePlanner {
                         songA.at(a.startMs, a.startMs - typical.outLeadMs, a.startMs + carry * context.outBar)
                             .takeIf { if (relaxed) it.usableRelaxed() else it.usable() }?.let { a to it }
                     }
-                    .let { all -> all.filter { it.first.startMs >= landingFloor - carry * context.outBar }.ifEmpty { all } }
-                    .let { all -> all.filter { it.first.startMs >= routineFloor }.ifEmpty { all } }
+                    .filter { moments == null || moments.leaves(it.first.startMs) }
+                    .let { all -> if (moments != null) all else
+                        all.filter { it.first.startMs >= landingFloor - carry * context.outBar }.ifEmpty { all } }
+                    .let { all -> if (moments != null) all else
+                        all.filter { it.first.startMs >= routineFloor }.ifEmpty { all } }
                     .let { all -> all.filter { beforeFade(it.first.startMs + carry * context.outBar) }.ifEmpty { all } }
                     .take(MARRIED_ANCHORS)
             }
@@ -860,7 +895,8 @@ internal object ClubEnginePlanner {
             val craftCueFloor = if (isHook)
                 maxOf(incoming.recommendedCueInMs, request.inDecodeRangeMs?.startMs ?: 0L)
             else context.baseInFloor
-            val inFloored = inAnchors.filter { it.startMs - typicalTeaseInLeadMs >= craftCueFloor }
+            val inFloored = inAnchors.filter { it.startMs - typicalTeaseInLeadMs >= craftCueFloor &&
+                (moments == null || moments.lands(it.startMs)) }
             val pulsesIn = inFloored
                 .filter { CraftPlanner.landing(incoming, it, kind, trace) }
                 .mapNotNull { b ->
@@ -1741,6 +1777,10 @@ internal object ClubEnginePlanner {
         // Derive a would-be placement geometry without the payoff gate (seed sourcing
         // only; the derived plan itself is never offered).
         deriveDiscardedGeometry: Boolean = false,
+        // A hands over exactly here and B lands exactly here (see MixMoments); nothing else is searched.
+        landOutMs: Long? = null,
+        landInMs: Long? = null,
+        longestBars: Int = 16,
     ): TransitionPlanV1? {
         // A pivot may hand us an already frozen blend. Reconstruct its legacy
         // seed from the track tempos; dividing its endpoint rates would square
@@ -1807,7 +1847,7 @@ internal object ClubEnginePlanner {
             PlacementGates(), blendClock = false, extendLoops = false, relaxedAdmission = relaxedAdmission, budget = budget,
             landOnArrival = landOnArrival, landOnSections = landOnSections,
             seededStartMs = seededStartMs, seededCueMs = seededCueMs,
-            deriveDiscardedGeometry = deriveDiscardedGeometry) else null
+            deriveDiscardedGeometry = deriveDiscardedGeometry, landOutMs = landOutMs, landInMs = landInMs, longestBars = longestBars) else null
         val establishedMove = established?.choreography
         if (establishedMove != null && (establishedMove.outgoingLoopStartSec != null ||
                 establishedMove.incomingLoopStartSec != null || establishedMove.bedCarry != null ||
@@ -1913,6 +1953,9 @@ internal object ClubEnginePlanner {
             request.outDecodeRangeMs?.startMs ?: 0)
         val minimum = if (trueDD) trueDDFloor else if (compact) hardFloor else maxOf(hardFloor, phraseMinimum,
             if (modern) 0 else minOf((economyFloor - lead).roundToLong(), preferredMaximum))
+        // Leaving before the final chorus is a choice the ranking weighs, not a limit of the search.
+        val atMoment = landOutMs != null && landInMs != null
+        val momentFloor = maxOf(trueDDFloor, request.outSteadyMs?.startMs ?: 0)
         val outEnd = context.outEnd
         val inEnd = context.inEnd
         val openingFloor = context.openingFloor
@@ -1959,7 +2002,7 @@ internal object ClubEnginePlanner {
         val phraseBlend = move.technique == DjTechnique.PHRASE_BLEND
         val maxBars = if (phraseBlend || move.technique in setOf(DjTechnique.STAGGERED_STEM_SHUFFLE,
                 DjTechnique.LOOP_EXTEND_RIDE, DjTechnique.INSTRUMENTAL_BED, DjTechnique.GROOVE_TRADE)) 16 else 8
-        val longest = if (openingTeaser != null && move.nativeDrop) minOf(maxBars, 8) else maxBars
+        val longest = minOf(longestBars, if (openingTeaser != null && move.nativeDrop) minOf(maxBars, 8) else maxBars)
         val lengths = when {
             trueDD -> listOf(20)
             sectionHandover -> if (compact) listOf(2, 1) else listOf(4, 2)
@@ -2106,6 +2149,12 @@ internal object ClubEnginePlanner {
                 // B's arrival is where the handover should finish, not where B should start. With a loud A the
                 // groove floor below keeps B out of its quiet intro, which spends the arrival underneath A.
                 // This pass counts back from the arrival instead, and the exit search requires A to hold until then.
+                if (landInMs != null) return if (baseTeaser != null) emptyList() else listOf(landInMs - strikeInAdvance)
+                    // B is brought up under A from the cue and takes over at the landing, so the landing is what a
+                    // listener hears begin: the song may be entered as deep as any mix is allowed to go.
+                    .filter { cue -> cue in baseInFloor..maxOf(entryCueCeiling,
+                        openingFloor + (MIX_MAX_ENTRY_SKIP_SECONDS * 1000).roundToLong()) && cue <= fitLimit &&
+                        TrackSignalOps.entryAllowed(incoming, cue, needsArrival) }
                 if (landOnSections) {
                     if (baseTeaser != null || incoming.gridConfidence < MIN_BLEND_GRID_CONFIDENCE) return emptyList()
                     return TrackSignalOps.sectionStarts(incoming)
@@ -2229,6 +2278,7 @@ internal object ClubEnginePlanner {
                 else minOf(naturalTarget, (outEnd - leadAndActive).coerceAtLeast(minimum.toDouble()))
             val phraseStarts = startsAt(outPhraseMarks).sortedBy { abs(it - target) }
             val allStarts = if (seededStartMs != null) listOf(seededStartMs)
+            else if (landOutMs != null) listOf(snapToBeatGrid(out, (landOutMs - sourceBeforeStrike).roundToLong(), outBeatMs))
             else if (landOnSections) TrackSignalOps.sectionEnds(out)
                 .filter { it >= minimum && !spent(out, it) }.sortedBy { abs(it - out.durationMs * .86) }
                 .map { snapToBeatGrid(out, (it - sourceBeforeStrike).roundToLong(), outBeatMs) }.distinct()
@@ -2247,7 +2297,7 @@ internal object ClubEnginePlanner {
                 if (checksInBar >= perBarCap || checksInMode >= modeCap || budget.remaining() <= 0) {
                     return@firstOrNull false
                 }
-                if (start < if (landOnSections) hardFloor else minimum) { gates.floor++; return@firstOrNull false }
+                if (start < if (atMoment) momentFloor else if (landOnSections) hardFloor else minimum) { gates.floor++; return@firstOrNull false }
                 if (start + lead >= outEnd) { gates.end++; return@firstOrNull false }
                 // This extra candidate pairs a complete instrumental passage with an intro.
                 // Keep the existing candidates and the recovery placement on their own paths.
@@ -2303,7 +2353,7 @@ internal object ClubEnginePlanner {
                 val runwayEnd = minOf(outEnd, collapse ?: outEnd)
                 val naturalRunway = runwayEnd - (start + lead)
                 val neededRunway = if (tempoClock != null) leadAndActive - lead else
-                    (if (modern) maxBars * 4 * beat else active.toDouble()) * move.outgoingRate
+                    (if (modern && !atMoment) maxBars * 4 * beat else active.toDouble()) * move.outgoingRate
                 // A runway a hair short of the blend at a collapse (rounding of a beat grid or dropout edge) is not a
                 // reason to stretch the outro: tolerate under half a beat (<= 250 ms) while the blend still ends inside A.
                 val subBeatTol = subBeatRunwayToleranceMs(outBeatMs)
@@ -2325,7 +2375,8 @@ internal object ClubEnginePlanner {
                     quantizedLoopReleaseMixMs(slice, startMix, release.toDouble(), move.outgoingRate)
                 }
                 val acousticEnd = (start + leadAndActive).roundToLong()
-                val protected = !request.outgoingPhraseAt(acousticEnd).exitBlocked
+                val protected = !request.outgoingPhraseAt(acousticEnd).exitBlocked ||
+                    landOutMs != null && !request.outgoingPhraseAt(landOutMs).exitBlocked
                 val loopEnd = autoOutro?.endMs
                 val loopRelease = loopReleaseMixMs
                 val loopFits = loopEnd != null && loopRelease != null &&

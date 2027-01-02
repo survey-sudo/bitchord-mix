@@ -29,6 +29,7 @@ object PlanSurvey {
     )
 
     fun explain(request: PlannerRequest, catalog: List<RecipeCatalogEntry> = BuiltInRecipeCatalog.entries): Result {
+        @Suppress("NAME_SHADOWING") val request = request.onTrueGrid()
         val trace = PlanTrace()
         val stats = ClubEnginePlanner.SearchStats()
         val generated = ClubEnginePlanner.generateCandidates(request, catalog, trace, stats)

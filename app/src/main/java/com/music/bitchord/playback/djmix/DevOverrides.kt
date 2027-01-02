@@ -33,6 +33,8 @@ object DevOverrides {
         val qaScnetGuardOff: Boolean = false,
         /** QA-only: the next pair's stems are worked on through a playing mix. Off until a phone run clears the audio path. */
         val qaStemsThroughMix: Boolean = false,
+        /** Plan on repaired beats and search the best exits and landings first (PlannerRequest.trueMoments). */
+        val trueMoments: Boolean = false,
     )
 
     /**
@@ -111,6 +113,7 @@ object DevOverrides {
                 } else null,
                 qaScnetGuardOff = json.optBoolean("qaScnetGuardOff", false),
                 qaStemsThroughMix = json.optBoolean("qaStemsThroughMix", false),
+                trueMoments = json.optBoolean("trueMoments", false),
             )
         }
     }

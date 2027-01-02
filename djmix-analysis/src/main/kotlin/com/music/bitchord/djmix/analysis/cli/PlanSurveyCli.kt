@@ -19,7 +19,7 @@ import java.io.PrintStream
 /**
  * Planning survey over many real pairs: every admitted candidate with its score parts.
  * Planning only (no render). Usage:
- *   --plan-survey --analysis-dir DIR --pairs FILE [--mix-energy N] [--position-ms N] [--assume-stems]
+ *   --plan-survey --analysis-dir DIR --pairs FILE [--mix-energy N] [--position-ms N] [--assume-stems] [--true-moments]
  * FILE holds one "outId inId" pair per line; DIR holds <id>.json TrackAnalysisV3 exports.
  * Prints one JSON object per pair. With --verify-wav-dir DIR, instead compile each top
  * dry portfolio selection against its verified 48 kHz WAVs. No acoustic repair or render.
@@ -57,6 +57,7 @@ object PlanSurveyCli {
                     generation = 1, outTrack = out, inTrack = inn, outTitle = outId, inTitle = inId,
                     djLevel = legacyLevelForEnergy(energy), mixEnergy = energy, positionMs = position,
                     preferNoStemVariant = "assume-stems" !in options, stemsExpected = "assume-stems" in options,
+                    trueMoments = "true-moments" in options,
                 )
                 if (verifier != null) return@runCatching verifier.checkPair(request, outId, inId)
                 val result = PlanSurvey.explain(request)

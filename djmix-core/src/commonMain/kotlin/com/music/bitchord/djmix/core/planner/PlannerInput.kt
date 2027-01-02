@@ -95,6 +95,11 @@ data class PlannerRequest(
     val previousHandoff: com.music.bitchord.djmix.core.contracts.TerminalHandoffState? = null,
     /** Six learned mix-shape weights; null keeps ranking exactly neutral. */
     val tasteShape: List<Double>? = null,
+    /** Developer switch: plan on [SongGrid]'s repaired beats and search the best exits and landings first. */
+    val trueMoments: Boolean = false,
+    /** Where each song keeps the speed its track states; set by [onTrueGrid]. */
+    val outSteadyMs: TimeRangeMs? = null,
+    val inSteadyMs: TimeRangeMs? = null,
 ) {
     init {
         mixEnergy = mixEnergy.coerceIn(0, 100)

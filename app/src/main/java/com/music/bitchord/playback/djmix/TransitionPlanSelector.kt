@@ -12,6 +12,7 @@ import com.music.bitchord.djmix.core.contracts.TrackAnalysisV3
 import com.music.bitchord.djmix.core.contracts.TransitionPlanV1
 import com.music.bitchord.djmix.core.planner.LyricSpanMs
 import com.music.bitchord.djmix.core.planner.PairPlanner
+import com.music.bitchord.djmix.core.planner.onTrueGrid
 import com.music.bitchord.djmix.core.planner.PlannerRequest
 import com.music.bitchord.djmix.core.contracts.RecipeV2
 import com.music.bitchord.djmix.core.contracts.defaultEnergyFor
@@ -156,16 +157,18 @@ class DefaultTransitionPlanSelector(
             return fallback
         }
 
-        val outV3 = toV3ForPlanner(input.outTrack.id, outA, PhraseMaps.get(input.outTrack.id), input.outSongMap, outDur)
-        val inV3 = toV3ForPlanner(input.inTrack.id, inA, PhraseMaps.get(input.inTrack.id), input.inSongMap, inDur)
-        val positionMs = (input.positionSec * 1000.0).roundToLong().coerceAtLeast(0L)
         val devOverrides = DevOverrides.snapshot()
+        val heardOut = toV3ForPlanner(input.outTrack.id, outA, PhraseMaps.get(input.outTrack.id), input.outSongMap, outDur,
+            keepFrames = devOverrides.trueMoments)
+        val heardIn = toV3ForPlanner(input.inTrack.id, inA, PhraseMaps.get(input.inTrack.id), input.inSongMap, inDur,
+            keepFrames = devOverrides.trueMoments)
+        val positionMs = (input.positionSec * 1000.0).roundToLong().coerceAtLeast(0L)
         val effectiveMixEnergy = devOverrides.forceMixEnergy ?: input.mixEnergy
         val effectiveStemsExpected = devOverrides.stemsEnabledOverride ?: input.stemsExpected
         val plannerReq = PlannerRequest(
             generation = input.machineGeneration.coerceAtLeast(0L),
-            outTrack = outV3,
-            inTrack = inV3,
+            outTrack = heardOut,
+            inTrack = heardIn,
             outTitle = input.outTrack.title,
             inTitle = input.inTrack.title,
             djLevel = toCoreDjLevel(input.djLevel),
@@ -192,7 +195,10 @@ class DefaultTransitionPlanSelector(
                 }
             } ?: input.stemReadiness,
             previousHandoff = input.previousHandoff,
-        )
+            trueMoments = devOverrides.trueMoments,
+        ).onTrueGrid()
+        val outV3 = plannerReq.outTrack
+        val inV3 = plannerReq.inTrack
 
         input.floorFrom?.let { anchor ->
             return when (val floor = PairPlanner.planFloor(floorRequest(plannerReq), anchor)) {
@@ -402,6 +408,7 @@ internal fun toV3ForPlanner(
     phraseMap: SongMap?,
     songMap: SongMap?,
     fallbackDurationSec: Double,
+    keepFrames: Boolean = false,
 ): TrackAnalysisV3 {
     val durSec = fallbackDurationSec.takeIf { it.isFinite() && it > 1.0 } ?: analysis.duration
     val normalizedAnalysis = if (durSec > 1.0 && durSec != analysis.duration) {
@@ -412,7 +419,7 @@ internal fun toV3ForPlanner(
         contentHash = "",
         // The planner reads stored craft features, never the band frames: drop them so a
         // restored analysis carrying frames does not pay a base64 re-encode here.
-        analysis = normalizedAnalysis.copy(craftBandFrames = null),
+        analysis = if (keepFrames) normalizedAnalysis else normalizedAnalysis.copy(craftBandFrames = null),
         phraseMap = phraseMap,
         songMap = songMap,
         modelVersions = emptyMap(),
