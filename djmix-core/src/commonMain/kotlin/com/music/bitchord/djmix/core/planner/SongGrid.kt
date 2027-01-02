@@ -50,6 +50,7 @@ internal object SongGrid {
     private const val ON_LINE_MS = 45.0
     private const val KEEP_FOUND_MS = 30.0
     private const val STEADY_SHARE = .8
+    private const val LEAN_BEATS = 8
 
     fun outgoing(track: TrackAnalysisV3, fromMs: Long): Repaired =
         repair(track) { s -> minOf(s.toMs, track.durationMs) - maxOf(s.fromMs, fromMs) }
@@ -114,10 +115,14 @@ internal object SongGrid {
         val to = if (after == null) track.durationMs else main.toMs
         val first = ceil((from - main.origin) / main.beat - .05).toInt()
         val last = floor((to - main.origin) / main.beat + .05).toInt()
+        // Detection places a beat to the nearest 20 ms. Where the playing leans off the line for bars, the beats
+        // around agree on it; what one beat strays alone is only that rounding.
+        val strays = main.found.groupBy { main.number(it.toDouble()) }.mapValues { (n, at) ->
+            at.map { it - main.origin - n * main.beat }.minBy { abs(it) } }.filterValues { abs(it) <= KEEP_FOUND_MS }
+        fun wander(n: Int): Double = (n - LEAN_BEATS..n + LEAN_BEATS).mapNotNull { strays[it] }
+            .let { if (it.size < LEAN_BEATS) 0.0 else it.average() }
         val grid = (first..last).map { n ->
-            val at = main.origin + n * main.beat
-            val near = nearest(beats, at)
-            (near?.takeIf { abs(it - at) <= KEEP_FOUND_MS } ?: at.roundToLong()).coerceIn(0, track.durationMs)
+            (main.origin + n * main.beat + wander(n)).roundToLong().coerceIn(0, track.durationMs)
         }
         val outside = { at: Long -> at < grid.first() - main.beat / 2 || at > grid.last() + main.beat / 2 }
         val head = beats.filter { outside(it) && it < grid.first() }
@@ -255,8 +260,6 @@ internal object SongGrid {
 
     private fun <T> perBeat(values: List<T>, from: List<Long>, to: List<Long>): List<T> =
         if (values.size != from.size || values.isEmpty()) values else to.map { values[nearestIndex(from, it)] }
-
-    private fun nearest(sorted: List<Long>, at: Double): Long? = if (sorted.isEmpty()) null else sorted[nearestIndex(sorted, at.roundToLong())]
 
     private fun nearestIndex(sorted: List<Long>, at: Long): Int {
         val i = sorted.binarySearch(at)

@@ -1,0 +1,8 @@
+import com.music.bitchord.djmix.core.planner.*;import com.music.bitchord.djmix.core.contracts.*;import java.nio.file.*;import java.util.*;
+/** Pick LIST(name out in energy) ON : the app's own pick for each pair, and the two analyses it was made on. */
+public class Pick{public static void main(String[] a)throws Exception{boolean on=a[1].equals("1");String W=System.getenv("W");for(var l:Files.readAllLines(Path.of(a[0]))){var q=l.trim().split("\\s+");if(q.length<4)continue;String n=q[0]+(on?"new":"old");
+ var r=Sw.req(Sw.rd(W+"/lyr/set/"+q[1]+".json"),Sw.rd(W+"/lyr/set/"+q[2]+".json"),Integer.parseInt(q[3]),on);if(on)r=(PlannerRequest)Class.forName("com.music.bitchord.djmix.core.planner.SongGridKt").getMethod("onTrueGrid",PlannerRequest.class).invoke(null,r);
+ var ps=PairPlanner.INSTANCE.planPortfolio(r,BuiltInRecipeCatalog.INSTANCE.getEntries(),3).getCandidates();int c=0;for(var p:ps){
+ Files.writeString(Path.of(n+".plan"+(c==0?"":"."+c)),Sw.J.encodeToString(TransitionPlanV1.Companion.serializer(),p));Files.createDirectories(Path.of("an",n));
+ Files.writeString(Path.of("an",n,q[1]+".json"),Sw.J.encodeToString(TrackAnalysisV3.Companion.serializer(),r.getOutTrack()));Files.writeString(Path.of("an",n,q[2]+".json"),Sw.J.encodeToString(TrackAnalysisV3.Companion.serializer(),r.getInTrack()));
+ var s=p.getScoreParts();System.out.printf("%s %s>%s %s %s exit %.2f entry %.2f len %.1f strike+%.1f stems %s both %.1f%n",n,q[1],q[2],p.getChoreography().getTechnique(),p.getChoreography().getCraft()==null?"-":p.getChoreography().getCraft().getMove(),p.getFrozenExitMs()/1000.,p.getFrozenEntryMs()/1000.,p.getOverlapDurationMs()/1000.,(p.getSwapDownbeatMs()-p.getFrozenExitMs())/1000.,p.getRequiredStems(),s.get("bothAudibleBars"));c++;}}}}
