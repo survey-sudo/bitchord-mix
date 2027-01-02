@@ -3,8 +3,8 @@ from pathlib import Path
 from scipy.signal import correlate
 from scipy.ndimage import maximum_filter1d
 SR=48000;OLD=Path(os.environ['OLD_CLIPS']);OUT=Path('../listen');OUT.mkdir(exist_ok=True)
-SETS={2:[('BitChord AUTO',OLD/'Pair2D.m4a'),('old pick 2A',OLD/'Pair2A.m4a'),('old pick 2B',OLD/'Pair2B.m4a'),('new: 14-bar blend, A 2:05 to B first verse','n1'),('new: staggered stems, A 2:19 to B chorus','n2'),('new: instrumental bed, A 2:05 to B chorus','n4')],
- 6:[('BitChord AUTO',OLD/'Pair6A.m4a'),('old pick 6B',OLD/'Pair6B.m4a'),('old pick 6C',OLD/'Pair6C.m4a'),('buried 14-bar blend exactly as planned (crosses SMB slowdown)','n6'),('same blend moved to A 1:26, before the slowdown','n7')]}
+SETS={1:[('AUTO today',OLD/'Pair1B.m4a'),('AUTO new','k1new')],3:[('AUTO today',OLD/'Pair3A.m4a'),('AUTO new','k3new')]}
+SETS.update({6+k:[('AUTO today',f'f{k}old'),('AUTO new',f'f{k}new')] for k in range(1,7)})
 def dec(f):return np.frombuffer(subprocess.check_output(['ffmpeg','-nostdin','-v','error','-i',str(f),'-ac','2','-ar','48000','-f','f32le','-']),'f4').reshape(-1,2)
 def enc(x,f):subprocess.run(['ffmpeg','-nostdin','-y','-v','error','-f','f32le','-ar','48000','-ac','2','-i','-','-map_metadata','-1','-c:a','aac','-b:a','256k','-aac_pns','0','-aac_tns','0','-threads','1','-movflags','+faststart',str(f)],input=x.astype('f4').tobytes(),check=True)
 def lufs(x):
@@ -20,7 +20,9 @@ def native(n):
  s=json.load(open(f'r{n}/{n}.s'));p=json.load(open(f'r{n}/{n}.p'));g=s['renderGeometry'];x=dec(f'r{n}/{n}.wav').copy();c=round((p['swapDownbeatMs']-p['frozenExitMs'])*48)
  pre=15*SR-c
  if pre>0:
-  src=dec(f"{s['outRegion']['trackId']}.wav");o,k,r=match(src,x[:4800],round(g['out']['regionStartSec']*SR+g['out']['knotPositions'][0]));print(' lead',round(r,3),round(k,2));x=join(src[o-pre:o+1440]*k,x)
+  # Song A's place is known and the two line up there; later the render is already changing tempo.
+  src=dec(f"{s['outRegion']['trackId']}.wav");o=round(g['out']['regionStartSec']*SR+g['out']['knotPositions'][0]);y=src[o:o+2400].mean(1);z=x[:2400].mean(1)
+  k=float(np.linalg.norm(z)/np.linalg.norm(y));print(' lead',round(float(z@y/np.linalg.norm(z)/np.linalg.norm(y)),2),round(k,2));x=join(src[o-pre:o+1440]*k,x)
  else:x=x[-pre:]
  if len(x)<30*SR:
   src=dec(f"{s['inRegion']['trackId']}.wav");h=g['inbound'];m=9600;tail=x[-m:];est=round(h['regionStartSec']*SR+h['knotPositions'][-1]+(len(x)-(15*SR-c)*(pre>0)+(0 if pre>0 else -pre)-h['knotFrames'][-1]))-m
@@ -38,6 +40,10 @@ for pair,items in SETS.items():
   if isinstance(f,str): # same number of encodes as the reused clips
    enc(x*.5,'tmp.m4a');x=dec('tmp.m4a')[:30*SR]*2
   A.append((name,x,*lufs(x)))
+  if isinstance(f,str):
+   p=json.load(open(f'r{f}/{f}.p'));q=15*SR-round((p['swapDownbeatMs']-p['frozenExitMs'])*48)
+   if q>SR:
+    e=lambda a:10*np.log10(np.mean(x[a:a+SR//2]**2)+1e-9);d=np.abs(np.diff(x[q-3000:q+3000].mean(1),2));print('  seam dB before/after',round(float(e(q-SR//2)),1),round(float(e(q)),1),'sharpest step there',round(float(d.max()),3),'vs usual',round(float(np.percentile(np.abs(np.diff(x[:q+SR].mean(1),2)),99.9)),3))
  target=min(-16.5,min(l-p-2.3 for _,_,l,p in A));order=secrets.SystemRandom().sample(range(len(A)),len(A));rep=[]
  for slot,j in enumerate(order):
   name,x,l,_=A[j];L='ABCDEF'[slot];f=OUT/f'Pair{pair}{L}.m4a';g=target-l
